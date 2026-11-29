@@ -125,16 +125,40 @@ class CampaignExecutor:
         self.recoveries = 0
         self.required_scan = '开局' if purpose == 'story' else None
         self.scan_fresh = False
+        self.scan_confirmed_tick = None
         self.scene_controller = owner.scene_controller
 
-    def plan_tick(self, snapshot, advance=True):
+    def plan_tick(self, snapshot, advance=True, *, observation_changes=None):
         """更新观测后优先恢复未完成目标，不让补视野和战后重规划覆盖已通过检查的 Boss。
 
         EX 中断目标优先于 Boss 续行，以保留临时清怪或机关的执行语义；实际执行前仍经过道路、侦察、
         光幕及 Boss 遗漏门禁。仅从目标成功、确认战斗结束或检查发现遗漏的分支释放对应引用。
         """
         preferred = self.interrupted_goal or self.terminal_destination
-        return self.owner.plan_tick(snapshot, advance=advance, preferred_goal=preferred)
+        return self.owner.plan_tick(snapshot, advance=advance, preferred_goal=preferred,
+                                    observation_changes=observation_changes)
+
+    def plan_current_view(self, snapshot, opening):
+        """合并本轮快照并进行终局续行检查，扫描收图后的同拍合并只保留一次确认。
+
+        终局检查需要先读取状态。它返回同一帧时直接用已合并的观测规划；返回新帧时照常合并。
+        """
+        scan_fresh, self.scan_fresh = self.scan_fresh, False
+        advance = not opening and not scan_fresh
+        state = self.owner.state
+        keep_confirmation = scan_fresh and self.scan_confirmed_tick == state.tick
+        self.scan_confirmed_tick = None
+        changes = state.update(snapshot, advance=False, keep_scan_confirmation=True) if keep_confirmation else None
+        if self.terminal_continuation is not None:
+            logger.info('恢复已保留 Boss 的遗漏检查。')
+            if changes is None:
+                state.update(snapshot, advance=False)
+            self.owner.cut.update(state.blocking())
+            observed = snapshot
+            _, snapshot = self.terminal_precheck(self.terminal_continuation, snapshot)
+            if snapshot is not observed:
+                changes = None
+        return self.plan_tick(snapshot, advance=advance, observation_changes=changes), snapshot
 
     def defer_ex(self, goal=None, evidence=None):
         """保存被 EX 中断且尚未完成的目标，将重新定位和绕行延迟到下一轮统一异常门禁内。
@@ -958,6 +982,8 @@ class CampaignExecutor:
         收尾输入独立统计，单轮扫描次数由各方向站数与拖回上限约束。安全异常（窗口、弹窗、取消）不捕获，
         与侦察一致：此时不补发收起地图的输入。
         """
+        self.scan_fresh = False
+        self.scan_confirmed_tick = None
         if not center_checked and (self.session.stationary_squad() is None
                                    or not centered(centering_frame(self.session))):
             logger.info(f'{scene}十字扫描缺少有效小队位置或镜头未居中，先执行回正与重新定位。')
@@ -983,6 +1009,7 @@ class CampaignExecutor:
         self.session.scout_end()
         if scanned > 0 and scene != '开局':
             self.scan_fresh = True
+            self.scan_confirmed_tick = self.owner.state.tick
         return scanned
 
     def recover(self, reason, goal=None):
@@ -1048,17 +1075,18 @@ class CampaignExecutor:
         logger.info(f'主线自动恢复完成：连续第 {self.recoveries}/{CAMPAIGN_RECOVERY_LIMIT} 次，'
                     '保留恢复计数与目标失败记录，下一轮重新选择目标。')
 
-    def confirm_barriers_safe(self, snapshot):
+    def confirm_barriers_safe(self, snapshot, *, update_state=True):
         """确认当前可见光幕；确认失败时保留原快照与既有路网，不终止推图。
 
         光幕确认失败只说明这一处暂时看不清（斜视角能量网隐身、配准不稳等），
         路网保持不变：若路线真的撞上没开的光幕，小队会在墙前停住，
         由移动闭环的停滞检测记失败并换目标，没有安全风险。
+        update_state 为假时只返回已验证的快照，供扫描后规划统一合并观测和刷新道路。
         """
         if not curtains(snapshot):
             return snapshot
         try:
-            return self.session.confirm_barriers(snapshot)
+            return self.session.confirm_barriers(snapshot, update_state=update_state)
         except BarrierUnconfirmed as exc:
             logger.warning(f'光幕确认未完成（{exc}）；路网保持不变，继续推图。')
             return snapshot
@@ -1170,17 +1198,12 @@ class CampaignExecutor:
                     else:
                         snapshot = self.session.snapshot(**camera_options)
                     if curtains(snapshot):
-                        snapshot = self.confirm_barriers_safe(snapshot)
+                        # 收图后的光幕复核会返回新的紧凑帧，和扫描确认一起只在规划前合并一次。
+                        keep_confirmation = self.scan_fresh and self.scan_confirmed_tick == self.owner.state.tick
+                        snapshot = self.confirm_barriers_safe(snapshot, update_state=not keep_confirmation)
                         camera_options = ({'known_squad': list(snapshot['squad'])}
                                           if located(snapshot) and snapshot.get('squad') is not None else {})
-                    if self.terminal_continuation is not None:
-                        logger.info('恢复已保留 Boss 的遗漏检查。')
-                        self.owner.state.update(snapshot, advance=False)
-                        self.owner.cut.update(self.owner.state.blocking())
-                        goal, snapshot = self.terminal_precheck(self.terminal_continuation, snapshot)
-                    advance = not opening and not self.scan_fresh
-                    self.scan_fresh = False
-                    goal = self.plan_tick(snapshot, advance=advance)
+                    goal, snapshot = self.plan_current_view(snapshot, opening)
                     gestures = self.session.gestures
                     if self.execute_visible_enemy(goal, snapshot):
                         camera_options = {}

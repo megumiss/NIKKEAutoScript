@@ -141,7 +141,7 @@ class RunState:
         self._sequence[kind] += 1
         return f'{kind}-{self._sequence[kind]}'
 
-    def update(self, snapshot, advance=True):
+    def update(self, snapshot, advance=True, *, keep_scan_confirmation=False):
         """把一帧快照并进状态，返回本帧的变更摘要。
 
         定位未被接受时直接返回：那种帧的底图坐标不可信，并进去会污染已记住的位置。
@@ -149,6 +149,7 @@ class RunState:
         所以展开帧只用来补敌人与已观测区域。
         advance 为假时只并入观测、不推进决策拍：移动闭环每走一步都要观测一次，同一拍内还有
         补视野与复核帧，这些帧不代表新一轮决策，不能使敌人记忆提前过期。
+        keep_scan_confirmation 仅供非开局扫描收图后的首次同拍紧凑合并，保留扫描已确认的漏检敌人。
         """
         if advance:
             self.tick += 1
@@ -164,8 +165,10 @@ class RunState:
         changes = {'observed_cells': self._absorb_observed(quad)}
         enemy_quad = panel_quad(snapshot, margin=ENEMY_VIEW_MARGIN)
         self._absorb_observed(enemy_quad, self.enemy_observed)
-        changes.update(self._absorb_enemies(snapshot.get('enemies') or [], enemy_quad))
         minimap = snapshot.get('minimap') or {}
+        changes.update(self._absorb_enemies(
+            snapshot.get('enemies') or [], enemy_quad,
+            keep_scan_confirmation=keep_scan_confirmation and not advance and minimap.get('mode') == 'compact'))
         if minimap.get('mode') == 'compact':
             changes.update(self._absorb_blocks(snapshot.get('blocks') or [], quad,
                                               can_clear=snapshot.get('barriers_observed', False),
@@ -204,7 +207,7 @@ class RunState:
         observed[inside] = 1
         return int(observed.sum()) - before
 
-    def _absorb_enemies(self, enemies, quad):
+    def _absorb_enemies(self, enemies, quad, *, keep_scan_confirmation=False):
         """以本帧检测替换覆盖区域的确认结果，历史位置仅作为待复核线索。
 
         纯观测和补视野不推进决策拍，因此同一拍中不同视野的可靠检测可共同参与规划；下一拍
@@ -217,6 +220,7 @@ class RunState:
         主线两帧已验证的 Boss 记录可纠正后续同位置 EX 漏分类；真实 EX 弹窗证据优先。
         25 像素近邻仅复用编号与失败状态，不依靠跨帧位移或远距合并来决定本帧有几只敌人。
         主线及执行目标由独立引用保留；每条旧记录在本帧最多复用一次。
+        收图后的单次漏检可保留同拍扫描确认，分类冲突和已清除记录沿用原处理。
         """
         groups = {}
         for index, item in enumerate(enemies):
@@ -265,7 +269,10 @@ class RunState:
                 ambiguous_ex |= any(item.get('kind') == 'ex'
                                     and np.linalg.norm(position - record['position']) <= ENEMY_MERGE_RADIUS
                                     for item, position in observations)
-            if covered or nearby or contour is None:
+            keep = (keep_scan_confirmation and covered and not ambiguous_ex
+                    and record['kind'] in COMBAT_ENEMY_KINDS and record['status'] != 'cleared'
+                    and not record.get('classification_ambiguous', False) and record.get('confirmed_at') == self.tick)
+            if (covered or nearby or contour is None) and not keep:
                 record['confirmed_at'] = None
             if covered and not ambiguous_ex:
                 record['reviewed_at'] = self.tick

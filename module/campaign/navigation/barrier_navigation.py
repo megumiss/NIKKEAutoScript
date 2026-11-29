@@ -85,7 +85,7 @@ def remembered_blocks(session, field, objects, drag=(0., 0.), gain=1., previous_
     return blocks, remaining
 
 
-def confirm_annotated(session, field, snapshot, squad):
+def confirm_annotated(session, field, snapshot, squad, *, update_state=True):
     """逐对象确认两帧稳定关联的光幕，使用标注封锁段而不拖动镜头精定位。
 
     两帧均须通过紧凑地图配准和对象检测，但只对各自唯一关联到同一编号的光幕发布存在证据。
@@ -123,8 +123,9 @@ def confirm_annotated(session, field, snapshot, squad):
                                     if item['block']['annotation_id'] not in identifiers]
     session.barrier_references.extend(references)
     snapshot['blocks'] = [item['block'] for item in references]
-    session.owner.state.update(snapshot, advance=False)
-    session.owner.cut.update(session.owner.state.blocking())
+    if update_state:
+        session.owner.state.update(snapshot, advance=False)
+        session.owner.cut.update(session.owner.state.blocking())
     session.owner.last_snapshot = snapshot
     session.remember_navigation(snapshot)
     session.record('barriers_annotated', field=field, force=True, snapshot=snapshot, unconfirmed=unconfirmed)
@@ -133,12 +134,13 @@ def confirm_annotated(session, field, snapshot, squad):
     return snapshot
 
 
-def confirm_visible(session, snapshot):
+def confirm_visible(session, snapshot, *, update_state=True):
     """连续两帧确认可见光幕的预标注编号，封锁几何只取标注且不拖动镜头寻找落点。
 
     存在实际光幕候选时必须有本章 ground_barrier 标注和已知小队坐标；缺失即拒绝确认，
     不回退到仿射吸附或居中定位。候选歧义、帧间关联变化和视觉失败保留既有封锁。
     窗口、取消、弹窗和输入预算异常原样传播，不追加清理输入。
+    update_state 为假时由调用方合并返回的快照并立即更新可行路网。
     """
     if not curtains(snapshot):
         return snapshot
@@ -152,7 +154,7 @@ def confirm_visible(session, snapshot):
     if not snapshot.get('objects_observed') or not curtains(snapshot):
         raise BarrierUnconfirmed('复核帧的光幕识别不可用；不将候选消失当成道路已畅通。')
     try:
-        return confirm_annotated(session, field, snapshot, squad)
+        return confirm_annotated(session, field, snapshot, squad, update_state=update_state)
     except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
         raise BarrierUnconfirmed(f'光幕预标注确认失败：{exc}；未发送移动点击。') from exc
 

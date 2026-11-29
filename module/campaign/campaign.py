@@ -366,17 +366,19 @@ class Campaign(ModuleBase):
         if offscreen is not None:
             logger.info(f"小队已离开画面：画面边缘标记中心 {offscreen['center']}，朝向 {offscreen['direction']}°")
 
-    def plan_tick(self, snapshot, advance=True, preferred_goal=None):
+    def plan_tick(self, snapshot, advance=True, preferred_goal=None, *, observation_changes=None):
         """一轮决策：把观测并进运行状态，按光幕刷新可行路网，选出下一个目标并打一行日志。
 
         不发送任何输入。返回目标描述或 None（章节地图底图不可用）。
         可行路网必须在选目标之前刷新：光幕集合变了还用上一轮的切开图，可达性判的就是过期事实。
         advance 为假用于同一轮内的补视野、复核帧与重新决策，不推进决策轮数（见 RunState.update）。
         preferred_goal 仅由执行层传入已确认的续行目标；仍刷新观测与路网，执行前照常经过侦察和 Boss 检查。
+        observation_changes 仅在执行层已将同一快照合入本拍时传入，以保留变更日志及避免重复合并。
         决策行带上本轮耗时：候选的行走距离要各自重算距离场，是这一步的主要开销，几次决策的耗时能直接对比。
         """
         watch = Stopwatch()
-        changes = self.state.update(snapshot, advance=advance)
+        changes = (self.state.update(snapshot, advance=advance)
+                   if advance or observation_changes is None else observation_changes)
         chart = self.ensure_chart(self.current_chapter)
         if chart is None or chart.road is None:
             self.last_goal, self.last_routes = None, None
