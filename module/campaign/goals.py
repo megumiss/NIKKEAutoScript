@@ -5,8 +5,9 @@
 可达性与行走距离一律走切开图，所以规划不会把小队送去撞光幕；原图只用来判断「这个目标是不是
 只被光幕挡住」——是的话就该去复核封锁或踩机关，而不是当成走不通换目标。
 优先处理机关关联的道路复核；剧情按机关、主线目的地逐段推进，无目的地才找全分量最近敌人。
-机关解封先到点、再回封锁口复核；电梯按有向航段和累计失败上限过滤。当前目标耗尽后，
-先用历史敌人位置规划跨区中转，没有历史目的地时直接乘电梯前往仍有未观测道路的分量。
+机关解封先到点、再回封锁口复核；电梯按有向航段和累计失败上限过滤。
+没有绑定的剧情目的地时，依次复核本区敌人线索、按跨区线索规划电梯，再检查本区近程及远程前沿，
+最后才为其他分量的未观测道路直接乘电梯。收集品只检查有限距离内的前沿。
 """
 
 import numpy as np
@@ -292,11 +293,12 @@ def choose_goal(state, chart, snapshot, cut, purpose='story'):
     if goal is None and purpose == 'story':
         goal = enemy_hint_goal(state, cut, squad)
     if goal is None and purpose == 'story':
-        hint_candidates = [item for item in state.enemy_hints() if item['kind'] in COMBAT_ENEMY_KINDS]
+        hint_candidates = [item for item in state.enemy_hints()
+                           if item['kind'] in COMBAT_ENEMY_KINDS or item.get('classification_ambiguous', False)]
         goal = elevator_goal(state, chart, cut, squad, hint_candidates)
     if goal is None:
         goal = frontier_point(state, cut, squad)
-    if goal is None:
+    if goal is None and purpose == 'story':
         goal = frontier_point(state, cut, squad, distance_limit=None)
     if goal is None and purpose == 'story':
         goal = direct_elevator_goal(state, chart, cut, squad)
