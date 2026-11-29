@@ -422,6 +422,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.localized_report = None
         # 最近一次侦察/扫描配准的失败原因与面板道路占比：供调用方区分普通失败与探索前沿。
         self.scout_failure = None
+        self.scout_drifted = False
         self.planned_enemy_click = None
         self.last_enemy_click = None
         self.planned_movement_click = None
