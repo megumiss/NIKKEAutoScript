@@ -1,8 +1,8 @@
 """小队离屏标记：白色圆环加一个朝外的小三角，出现即说明小队不在画面内，点圆心可把小队移回中央。
 
 不走 YOLO。环半径与三角形状固定，环内头像会变，所以只验证几何，不比对内容。
-亮背景会淹没三角，这种帧宁可漏报：标记会一直显示到小队回到画面，下一帧还有机会；
-而圆形场景物一旦被误认，后续逻辑就会去点它。
+亮背景连入环外一圈时，先分离延伸到头像外的白色背景，再验证三角窄尖和两侧暗隙。
+不确定时仍返回空，避免把圆形场景物当作可点击头像。
 """
 
 import cv2
@@ -38,6 +38,22 @@ _distance = np.hypot(_xx, _yy)
 SECTOR = (np.degrees(np.arctan2(_yy, _xx)) % 360 * SECTORS / 360).astype(int) % SECTORS
 RING = (_distance >= RADIUS - RING_BAND) & (_distance <= RADIUS + RING_BAND)
 OUTER = (_distance >= RADIUS + OUTER_BAND[0]) & (_distance <= RADIUS + OUTER_BAND[1])
+# 原生三角尖到圆心约 50px。取样延伸到 56px，区分有限的三角和延伸出取样区的背景亮边。
+BACKGROUND_REACH = 56
+_by, _bx = np.mgrid[-BACKGROUND_REACH:BACKGROUND_REACH + 1, -BACKGROUND_REACH:BACKGROUND_REACH + 1]
+_br = np.hypot(_bx, _by)
+BACKGROUND_ANNULUS = (_br >= RADIUS + RING_BAND) & (_br <= BACKGROUND_REACH)
+BACKGROUND_EDGE = BACKGROUND_ANNULUS & (_br >= BACKGROUND_REACH - np.sqrt(2))
+BACKGROUND_OUTER = (_br >= RADIUS + OUTER_BAND[0]) & (_br <= RADIUS + OUTER_BAND[1])
+BACKGROUND_SECTOR = (np.degrees(np.arctan2(_by, _bx)) % 360 * SECTORS / 360).astype(int) % SECTORS
+PORTRAIT_REACH = 23
+_py, _px = np.mgrid[-PORTRAIT_REACH:PORTRAIT_REACH + 1, -PORTRAIT_REACH:PORTRAIT_REACH + 1]
+PORTRAIT_INTERIOR = _px ** 2 + _py ** 2 <= (PORTRAIT_REACH - 1) ** 2
+# 在沿尾尖朝向的坐标中取样。亮芯逐行缩窄，尾巴和圆环之间以及亮芯两侧应留暗隙。
+_tip_r, _tip_t = np.mgrid[35:49, -10:11]
+TIP_CORE = (_tip_r >= 42) & (np.abs(_tip_t) <= np.maximum(1., 4.5 - (_tip_r - 42) * .7))
+TIP_GAP = (_tip_r <= 38) & (np.abs(_tip_t) <= 5)
+TIP_SIDES = (_tip_r >= 44) & (np.abs(_tip_t) >= 6)
 
 
 def annulus(radius, band):
@@ -70,10 +86,10 @@ INNER = disc((RADIUS - RING_BAND - 2) / SCALE)
 OUTER_KERNEL = annulus((RADIUS + sum(OUTER_BAND) / 2) / SCALE, (OUTER_BAND[1] - OUTER_BAND[0]) / 2 / SCALE)
 
 
-def bright(image):
-    """接近白色的掩码；环与三角都是高亮度低饱和，头像与场景一般不是。"""
+def bright(image, minimum=200):
+    """按亮度下限提取低饱和白像素；更高下限仅用于环外亮背景的连通分析。"""
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    return (hsv[:, :, 2] > 200) & (hsv[:, :, 1] < 60)
+    return (hsv[:, :, 2] > minimum) & (hsv[:, :, 1] < 60)
 
 
 def longest_run(flags):
@@ -134,11 +150,15 @@ def outward(score, cx, cy):
     return min(along) >= OUTWARD_BACK and max(along) >= OUTWARD_MIN
 
 
+def ring_verified(score):
+    """验证原始掩码的白环覆盖和亮像素占比；背景处理前后使用同一组判据。"""
+    return (score is not None and score['coverage'] >= RING_COVERAGE
+            and RING_FILL[0] <= score['fill'] <= RING_FILL[1])
+
+
 def accepted(score, cx, cy):
     """完整的细白环，带一段朝外的连续高亮尾巴，其余环外一圈都暗。"""
-    if score is None or score['coverage'] < RING_COVERAGE or not RING_FILL[0] <= score['fill'] <= RING_FILL[1]:
-        return False
-    return tail_verified(score) and outward(score, cx, cy)
+    return ring_verified(score) and tail_verified(score) and outward(score, cx, cy)
 
 
 def response_map(mask):
@@ -180,11 +200,99 @@ def refine(mask, cx, cy):
     return best
 
 
-def squad_offscreen(image):
+def separate_tail(mask, cx, cy):
+    """按亮区连通性区分三角与场景背景，返回原有扇区判据使用的三项证据。
+
+    白环不参与连通分析。只清除延伸到外缘的亮区，以保留三角及环外其余短亮斑供原门槛检查。
+    调用方需保证取样正方形在原图范围内。
+    """
+    reach = BACKGROUND_REACH
+    patch = mask[cy - reach:cy + reach + 1, cx - reach:cx + reach + 1]
+    count, labels = cv2.connectedComponents((patch & BACKGROUND_ANNULUS).astype(np.uint8), connectivity=8)
+    foreground = np.ones(count, bool)
+    foreground[0] = False
+    foreground[labels[BACKGROUND_EDGE]] = False
+    hits = np.zeros(SECTORS, bool)
+    hits[BACKGROUND_SECTOR[BACKGROUND_OUTER & foreground[labels]]] = True
+    run, start = longest_run(hits)
+    return dict(outer_coverage=float(hits.mean()), tail_run=run, tail_start=start)
+
+
+def triangular_tip(mask, cx, cy, direction):
+    """在原始像素上验证朝外窄尖和暗隙，约束亮背景分离后的尾巴不得来自圆形场景物。
+
+    从扇区估算的方向允许小角度误差，沿半径也允许圆心拟合及像素取整引入的小偏差。
+    匹配强度仅用于同一候选圆附近精定位，缺少亮芯或暗隙时返回 None。
+    """
+    angle = np.deg2rad(direction + np.arange(-10., 11., 5.))[:, None, None, None]
+    radius = _tip_r + np.array([-2., 0., 2.])[:, None, None]
+    cosine, sine = np.cos(angle), np.sin(angle)
+    x = np.rint(cx + cosine * radius - sine * _tip_t).astype(np.intp)
+    y = np.rint(cy + sine * radius + cosine * _tip_t).astype(np.intp)
+    samples = mask[y, x]
+    core = samples[..., TIP_CORE].mean(axis=-1)
+    surrounding = (samples[..., TIP_GAP].mean(axis=-1) + samples[..., TIP_SIDES].mean(axis=-1)) / 2
+    strong = (core >= .85) & (surrounding <= .25)
+    return float(np.max((core - surrounding)[strong])) if np.any(strong) else None
+
+
+def portrait_detail(gray, cx, cy):
+    """要求头像环内有分布广的灰度细节，排除凹槽和圆柱类近乎平坦的场景圆斑。
+
+    仅按内圈灰度的局部变化计数，不依赖角色配色、头像内容或历史参考。
+    """
+    reach = PORTRAIT_REACH
+    patch = gray[cy - reach:cy + reach + 1, cx - reach:cx + reach + 1]
+    detail = np.abs(cv2.Laplacian(patch, cv2.CV_16S))
+    return bool(np.mean(detail[PORTRAIT_INTERIOR] > 25) >= .35)
+
+
+def bright_background_marker(image, mask):
+    """在亮边压低环带对比时，用圆轮廓提名、原白环和分离后的三角共同确认。
+
+    半分辨率圆拟合只产生候选，既不能替代原判据，也不能直接作为点击点。
+    有两个不同位置通过全部验证时放弃本帧。原生回正仍会另取一帧复核。
+    """
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, None, fx=1 / SCALE, fy=1 / SCALE, interpolation=cv2.INTER_AREA)
+    circles = cv2.HoughCircles(small, cv2.HOUGH_GRADIENT, 1, RADIUS, param1=120, param2=18,
+                               minRadius=14, maxRadius=18)
+    if circles is None:
+        return None
+    # 环外使用稍高的白色亮度下限，先断开把三角边缘与背景连成一片的灰白细线。
+    outer = bright(image, minimum=210)
+    height, width = mask.shape
+    found = None
+    for x, y, _ in circles[0, :PEAKS] * SCALE:
+        cx, cy = round(float(x)), round(float(y))
+        best = None
+        for py in range(max(BACKGROUND_REACH, cy - 4), min(height - BACKGROUND_REACH, cy + 5)):
+            for px in range(max(BACKGROUND_REACH, cx - 4), min(width - BACKGROUND_REACH, cx + 5)):
+                score = measure(mask, px, py)
+                if not ring_verified(score):
+                    continue
+                score.update(separate_tail(outer, px, py))
+                if not accepted(score, px, py):
+                    continue
+                tip = triangular_tip(mask, px, py, tail_direction(score))
+                if tip is None or not portrait_detail(gray, px, py):
+                    continue
+                rank = (tip, score['coverage'], -abs(score['fill'] - FILL_TYPICAL))
+                if best is None or rank > best[0]:
+                    best = (rank, px, py, score)
+        if best is not None:
+            if found is not None:
+                return None
+            found = best
+    return found
+
+
+def squad_offscreen(image, *, retry_bright_background=False):
     """返回小队离屏标记，没有则 None。
 
     image 为 1776×999 的 BGR 客户区截图。返回 center（点击点）、radius、direction（三角指向，
     度，0 为正右、90 为正下）与 coverage、fill 证据；多个候选取环覆盖最高、占比最接近典型值的。
+    retry_bright_background 供找不到场景小队箭头的回正帧补查，普通观测保留原有识别路径。
     """
     if image is None or image.ndim != 3 or image.shape[1::-1] != CLIENT_SIZE:
         raise ValueError('小队离屏标记识别需要 1776×999 的 BGR 客户区截图。')
@@ -198,6 +306,8 @@ def squad_offscreen(image):
         if not accepted(score, x, y) or (best is not None and rank <= best[0]):
             continue
         best = (rank, x, y, score)
+    if best is None and retry_bright_background:
+        best = bright_background_marker(image, mask)
     if best is None:
         return None
     _, cx, cy, score = best

@@ -31,8 +31,8 @@ def centering_frame(session):
     panel = cv2.resize(field, (1920, 1080))[96:307, 25:243]
     players, _ = detect_markers(panel, np.eye(3), mode='compact')
     ground = None if arrow is None else np.asarray(arrow, float) + [0., goto.ARROW_GROUND_OFFSET]
-    evidence = dict(ground=ground, ring=players[0] if len(players) == 1 else None,
-                    offscreen=squad_offscreen(field))
+    offscreen = squad_offscreen(field, retry_bright_background=True) if arrow is None else squad_offscreen(field)
+    evidence = dict(ground=ground, ring=players[0] if len(players) == 1 else None, offscreen=offscreen)
     session.record('recovery_center_frame', field=field, **evidence)
     return evidence
 
@@ -91,8 +91,8 @@ def recenter_squad(session, mechanism_position=None):
     """短拖按箭头居中，长拖只用于寻找并点击离屏小队图标。
 
     初始箭头可见时持续按地面点短拖，双帧均以箭头居中且位移不超过 20 像素为准。需要定向
-    搜索时在场景安全区域按右、左、下、上长拖，途中不再按箭头微调；离屏图标出现后立即点击
-    并直接视为回正成功，不再复核。普通回正不展开地图，定向搜索用尽后抛 ValueError。
+    搜索时在场景安全区域按右、左、下、上长拖，途中不再按箭头微调。离屏图标连续两帧
+    中心相距不超过 12 像素时点击第二帧中心并返回。普通回正不展开地图，定向搜索用尽后抛 ValueError。
     回正前先确认野外并收起大地图，待背景遮罩消退后用新帧核对章节，避免暗化角标造成 OCR 空结果。
     全部输入经过原会话闸门，窗口、预算、取消及战斗异常不在此捕获。
     仅机关触发后可提供 mechanism_position，在两种小队标记均缺失时按新配准的视野执行
@@ -117,7 +117,7 @@ def recenter_squad(session, mechanism_position=None):
             current = checked['offscreen']
             if (current is not None
                     and np.linalg.norm(np.asarray(current['center']) - marker['center']) <= 12.):
-                session.click_client(current['center'])
+                session.click_client(current['center'], camera_only=True)
                 clicks += 1
                 logger.info(f"小队离屏图标已点击：客户区位置 {current['center']}，第 {clicks}/2 次。")
                 return True
