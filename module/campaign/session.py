@@ -1217,6 +1217,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         center = np.array([(left + right) / 2, (top + bottom) / 2])
         half = np.asarray(direction, float) * distance / 2
         self.check()
+        field = self.win.client()
+        self.identity(field)
+        if not self.owner.minimap_expanded(field):
+            raise WindowChanged('拖动前未确认展开地图面板。')
         base = np.asarray(self.win.client_origin(), float) + center
         start, end = np.rint(base - half).astype(int), np.rint(base + half).astype(int)
         self.win.handler.mouse_swipe(tuple(start.tolist()), tuple(end.tolist()))
