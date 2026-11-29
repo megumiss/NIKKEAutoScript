@@ -1390,7 +1390,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """按面板像素向量发送一次展开地图拖动，返回实际发送的偏移；过短不拖动返回 None。
 
         停稳等待随拖动长度伸缩：实测 300 像素长拖后地图惯性可超过 2 秒，固定等待不够。
-        拖动前检查停止与窗口。
+        拖动前复核当前帧的场景及展开态，避免面板收起后把拖动发给场景。
         """
         offset = np.asarray(offset, float)
         length = float(np.linalg.norm(offset))
@@ -1399,6 +1399,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         # 地图内容跟手移动：从 center - v/2 拖到 center + v/2，落点正好挪到面板中心。
         offset = offset * min(1., SCOUT_DRAG_MAX / length)
         self.check()
+        field = self.win.client()
+        self.identity(field)
+        if not self.owner.minimap_expanded(field):
+            raise WindowChanged('拖动前未确认展开地图面板。')
         left, top, right, bottom = EXPANDED_ROI
         center = np.array([(right - left) / 2, (bottom - top) / 2])
         base = np.asarray(self.win.client_origin(), float) + [left, top] + center
