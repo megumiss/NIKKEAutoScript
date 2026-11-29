@@ -90,13 +90,13 @@ def recenter_mechanism_edge(session, mechanism_position):
     session.pause(1.2)
 
 
-def _initial_center_gain(session):
-    """读取会话已测的镜头跟手比例并限制在安全区间，无效时退回 1.0。
+def _initial_center_gain(raw):
+    """将已测的正镜头跟手比例限制在安全区间，无效值退回 1.0。
 
     Mock 会话或未初始化场景可能返回非数值，必须做类型与有限值校验。
     """
-    raw = getattr(session, 'camera_gain', 1.)
-    if isinstance(raw, (int, float, np.floating)) and np.isfinite(raw):
+    if (isinstance(raw, (int, float, np.floating)) and not isinstance(raw, bool)
+            and np.isfinite(raw) and raw > 0.):
         return float(np.clip(raw, *CENTER_GAIN_BOUNDS))
     return 1.
 
@@ -117,12 +117,13 @@ def _measure_pan_gain(before, latest, commanded, responses, gain):
     return gain
 
 
-def recenter_squad(session, mechanism_position=None):
+def recenter_squad(session, mechanism_position=None, *, initial_gain=None):
     """回正小队并复核停稳，图标回正返回 True，视觉居中返回 False，缺少标记返回 None。
 
     未找到安全拖动起点时交由调用方在地图面板定位。每次微调前以两帧核对箭头和圆环，
     按实测拖距自适应估算镜头跟手比例；只要向中心存在明显收敛进展就重置停滞计数，
     小队仍在移动、未稳或无进展停滞达到上限才停止。已绑定机关的边缘回正只允许一次。
+    initial_gain 用于本次回正，供调用方在清除旧导航状态前传入已测比例；缺省读取当前会话比例。
     """
     session.check()
     session.await_field()
@@ -133,7 +134,7 @@ def recenter_squad(session, mechanism_position=None):
     if mechanism_position is not None and evidence['ground'] is None and evidence['offscreen'] is None:
         recenter_mechanism_edge(session, mechanism_position)
         evidence = centering_frame(session)
-    gain = _initial_center_gain(session)
+    gain = _initial_center_gain(getattr(session, 'camera_gain', 1.) if initial_gain is None else initial_gain)
     responses = []
     pending_pan = None
     stalls = 0

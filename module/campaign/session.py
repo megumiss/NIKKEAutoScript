@@ -1287,9 +1287,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """
         from module.campaign.navigation.recovery import centered, centering_frame, recenter_squad
 
+        initial_gain = getattr(self, 'camera_gain', 1.)
         self.reset_navigation()
         self.begin_target('recovery')
-        icon_clicked = recenter_squad(self, mechanism_position=mechanism_position)
+        icon_clicked = recenter_squad(self, mechanism_position=mechanism_position, initial_gain=initial_gain)
         self.reset_navigation()
         self.begin_target('position')
         snapshot = self.snapshot(retry_localization=not allow_unlocalized or icon_clicked is None)
