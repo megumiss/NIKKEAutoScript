@@ -1277,7 +1277,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         回正与重新定位各使用一个单目标输入窗口；前者不发送小队移动。
         默认要求新快照来自实际小队圆环并通过既有配准门限；短拖回正后仍须居中，图标回正信任游戏结果。
         mechanism_position 仅供已确定中央解锁光幕的机关触发后回正，允许一次有界边缘小队镜头短拖；
-        普通恢复不提供此参数；缺少画面标记时按既有定向搜索拖动，跳过小队避让但保留端点检查。
+        普通恢复缺少画面标记时改在地图内实测定位，不再做场景居中复核。
         allow_unlocalized 仅供执行层已通过近敌门禁的普通恢复使用：回正后只取单帧、不展开重试，
         可返回未定位快照供纯画面近敌检查，但不能据此恢复地图规划。回正失败与安全异常仍直接传播。
         机关与扫描调用方默认保持严格定位要求，不能降级使用已知或失败坐标。
@@ -1292,13 +1292,13 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         icon_clicked = recenter_squad(self, mechanism_position=mechanism_position)
         self.reset_navigation()
         self.begin_target('position')
-        snapshot = self.snapshot(retry_localization=not allow_unlocalized)
+        snapshot = self.snapshot(retry_localization=not allow_unlocalized or icon_clicked is None)
         position = self.stationary_squad()
         confirmed = (position is not None and located(snapshot)
                      and np.array_equal(np.asarray(snapshot.get('squad')), np.asarray(position)))
-        if not allow_unlocalized and not confirmed:
+        if not confirmed and (not allow_unlocalized or icon_clicked is None):
             raise ValueError('小队回正后的实测定位未通过，不能恢复地图规划。')
-        if not icon_clicked and not centered(centering_frame(self)):
+        if icon_clicked is False and not centered(centering_frame(self)):
             raise ValueError('重新定位后镜头偏离小队，不能恢复地图规划或实景近敌检查。')
         snapshot['recovery_position_confirmed'] = confirmed
         self.record('recovery_position_result', snapshot=snapshot, confirmed=confirmed)
