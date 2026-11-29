@@ -398,7 +398,8 @@ class CampaignExecutor:
                 self.session.move_interrupt_check = previous_interrupt
         except TargetTriggered:
             raise
-        except (SceneRequired, WindowChanged, NavigationStalled, ClickUnconfirmed, ExBypassUnavailable):
+        except (SceneRequired, WindowChanged, NavigationStalled, ClickUnconfirmed, ExBypassUnavailable,
+                ChapterTransitionTimeout):
             self.owner.state.execution_target = None
             raise
         except (RuntimeError, ValueError) as exc:
@@ -732,7 +733,12 @@ class CampaignExecutor:
         return True
 
     def move_interrupt_reason(self, goal, observation):
-        """步行期间发现同屏可达未开启机关，或探索途中新确认可达普通敌人时返回中断原因。"""
+        """在剧情探索或分段推进的实测停稳位置检查是否提前结束步行。
+
+        机关须同屏、未开启且有道路可达；推进到已绑定机关时继续原目标，待复核光幕优先。
+        普通敌人只在无路线、续行或 EX 绕行约束的探索阶段接管，须本拍确认且道路可达。
+        返回非空原因后暂停进展监视，交回决策层，保留原目标的路线历史。
+        """
         if self.purpose != 'story' or goal is None:
             return None
         kind = goal.get('kind')

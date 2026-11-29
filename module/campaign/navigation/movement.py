@@ -4,6 +4,8 @@ import time
 
 import numpy as np
 
+from module.logger import logger
+
 
 LOCALIZATION_FAILURE_LIMIT = 3
 
@@ -34,12 +36,18 @@ def navigate(
     enemy_kind 为 normal 或 boss，实时位置只从同类标记吸附；Boss 不读取旧的普通敌人列表。
     """
     from module.campaign.navigation.controls import SQUAD_REACH
+    from module.campaign.navigation.ex_bypass import ExBypassUnavailable
     from module.campaign.navigation.movement_feedback import (
         AnchorUnresolved,
+        ClickUnconfirmed,
         SquadPositionChanged,
+        TargetTriggered,
         resolve_anchor,
         wake_arrow_click,
     )
+    from module.campaign.navigation.progress import NavigationStalled
+    from module.campaign.noncombat import ChapterTransitionTimeout, SceneRequired
+    from module.campaign.window import WindowChanged
 
     if purpose == 'enemy' and enemy_kind not in ('normal', 'boss'):
         raise ValueError('自动战斗目标只支持普通敌人和 Boss。')
@@ -137,7 +145,13 @@ def navigate(
         if clicks > 0 and callable(interrupt_check):
             interrupt_reason = interrupt_check(observation)
             if interrupt_reason:
-                session.finish_view()
+                try:
+                    session.finish_view()
+                except (TargetTriggered, WindowChanged, NavigationStalled, ClickUnconfirmed,
+                        SceneRequired, ChapterTransitionTimeout, ExBypassUnavailable):
+                    raise
+                except (RuntimeError, ValueError) as exc:
+                    logger.warning(f'步行已提前中断，视野收尾失败（{exc}），返回决策层重新观测。')
                 return {
                     'state': 'interrupted',
                     'reason': interrupt_reason,
