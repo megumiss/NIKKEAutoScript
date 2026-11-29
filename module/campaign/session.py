@@ -17,7 +17,9 @@ from module.campaign.navigation.session import NavigationSession
 from module.campaign.report import (ANCHOR_METHODS, ANCHOR_RESULTS, BATTLE_STATES, CAMERA_TRACKING,
                                     CORRECTION_REASONS, LOCALIZATION, MINIMAP_MODES, MOVE_STATES,
                                     NAVIGATION_METHODS, POSITION_KINDS, label, points_text)
-from module.campaign.run_state import MAX_FAILURES, describe_changes, located
+from module.campaign.run_state import MAX_FAILURES, describe_changes, located, panel_quad
+from module.campaign.route_planning import ADVANCE_DISTANCE
+from module.campaign.map.map_state import GRID
 from module.campaign.timing import Stopwatch
 from module.campaign.trace import CampaignTrace
 from module.campaign.navigation.ex_bypass import ExBypass, ExBypassUnavailable
@@ -268,6 +270,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         # 场景手势序号只使镜头/小队定位缓存失效，地图控件点击另计实际 inputs。
         self.gestures = 0
         self.squad_inputs = 0
+        self.enemy_waypoint_input = None
         self.popup_handling = False
         # 战斗接管中：准备弹窗不再是终态，允许会话自己点它上面的按钮。
         self.battle_mode = False
@@ -291,6 +294,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.planned_movement_click = None
         self.movement_progress = {}
         self.active_movement_progress = None
+        self.enemy_step_distance = ADVANCE_DISTANCE
         self.collectible_mode = owner.config.task.command == 'auto_main_collectible'
         self.localizer.record = self.record
 
@@ -374,7 +378,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.count_input()
         self.record('map_input_sent', point=list(point), coordinate_space='client')
 
-    def begin_move_target(self, goal, target):
+    def begin_move_target(self, goal, target, *, max_moves=None):
         """按稳定执行编号选择路线进展历史，EX 续行或同目标恢复不重新取得失败额度。
 
         target 使用地图坐标，在首次派发时冻结；后来标记位置微调不能刷新剩余路程基准。
@@ -384,6 +388,11 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         if key not in self.movement_progress:
             self.movement_progress[key] = MovementProgress(target)
         self.active_movement_progress = self.movement_progress[key]
+        self.enemy_step_distance = ADVANCE_DISTANCE
+        if goal['kind'] == 'enemy' and max_moves is not None and max_moves > 1:
+            # 预算留一次终点复核。路点向下取网格节点，预留一条对角边的取整误差。
+            distance = goal.get('distance') or 0.
+            self.enemy_step_distance = max(ADVANCE_DISTANCE, distance / (max_moves - 1) + GRID * np.sqrt(2.))
 
     def complete_move_target(self, goal):
         """真实到点或战斗胜利后释放该目标的路线快照，不把失败或切换用途当作完成。
@@ -831,12 +840,12 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         闭环更新起点。窗口、弹窗和路线停滞异常不捕获，也不补发清理输入。
         纯镜头找敌人后的已知起点不进入实时小队定位回退；规划器在首拖前独立建立视野校正基准，
         仍不足以规划时直接停止，不以旧小队坐标替代镜头位置。
-        enemy_kind 传递原目标类型，Boss 脚圈辅助不得关联成普通敌人。
+        远敌在当前紧凑视野外时先走一段切开道路，停稳重定位后继续追同一敌人。
+        中继点不启用脚圈辅助，也不登记为对原敌人的直点。EX 绕行使用独立的避让路点。
         """
         from module.campaign.navigation.barrier_navigation import BarrierUnconfirmed, curtains
         self.planned_enemy_click = None
         self.planned_movement_click = None
-        options = {'enemy_kind': enemy_kind} if enemy_kind != 'normal' else {}
         field = self.win.client()
         self.identity(field)
         snapshot = self.observe_frame(field, known_squad=observation['position'])
@@ -863,30 +872,32 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
                         f'原目标 {points_text(target)}，本次落点 {points_text(waypoint)}。')
             target = waypoint
             enemy_assist = False
+        split_enemy = self.request['purpose'] == 'enemy' and not self.ex_bypass.obstacles
+        in_view = (split_enemy and snapshot.get('localization') == 'accepted'
+                   and (snapshot.get('minimap') or {}).get('mode') == 'compact'
+                   and self.owner.state._inside(panel_quad(snapshot), target))
         try:
-            click = super().plan(observation, target, enemy_assist=enemy_assist, **options)
+            click, landing = self.plan_road_click(observation, target, enemy_assist, enemy_kind,
+                                                  self.enemy_step_distance if split_enemy and not in_view else None)
         except ValueError as exc:
             if observation.get('squad_source') == 'known':
                 raise RuntimeError(f'当前镜头无法完成移动规划：{exc}；停止执行，不重新寻找小队圆环。') from exc
             if observation.get('minimap_mode') != 'compact':
                 raise
             logger.info(f'紧凑定位不足以完成镜头规划，按需展开重新定位一次：{exc}')
-        else:
-            self.prepare_move_progress(observation, target, click)
-            self.planned_enemy_click = dict(click=np.asarray(click).tolist(),
-                                           target=np.asarray(target).tolist(),
-                                           direct=np.array_equal(target, original_target))
-            return click
-        self.localized_report = None
-        updated = self.observe()
-        if np.linalg.norm(np.asarray(updated['position']) - np.asarray(observation['position'])) > 12:
-            raise SquadPositionChanged(observation['position'], updated['position'])
-        if self.ex_bypass.obstacles:
-            target = self.ex_bypass.waypoint(self.owner.cut.road, updated['position'], original_target)
-        click = super().plan(updated, target, enemy_assist=enemy_assist, **options)
-        self.prepare_move_progress(updated, target, click)
-        self.planned_enemy_click = dict(click=np.asarray(click).tolist(), target=np.asarray(target).tolist(),
-                                       direct=np.array_equal(target, original_target))
+            self.localized_report = None
+            updated = self.observe()
+            if np.linalg.norm(np.asarray(updated['position']) - np.asarray(observation['position'])) > 12:
+                raise SquadPositionChanged(observation['position'], updated['position'])
+            observation = updated
+            if self.ex_bypass.obstacles:
+                target = self.ex_bypass.waypoint(self.owner.cut.road, observation['position'], original_target)
+            # 已经重新开图定位，先前紧凑帧的同屏判定失效。
+            click, landing = self.plan_road_click(observation, target, enemy_assist, enemy_kind,
+                                                  self.enemy_step_distance if split_enemy else None)
+        self.prepare_move_progress(observation, landing, click)
+        self.planned_enemy_click = dict(click=np.asarray(click).tolist(), target=np.asarray(landing).tolist(),
+                                        direct=np.array_equal(landing, original_target))
         return click
 
     def prepare_move_progress(self, observation, waypoint, click):
@@ -973,8 +984,12 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.last_enemy_click = None
         planned, self.planned_enemy_click = self.planned_enemy_click, None
         identifier = self.owner.state.execution_target
-        if (not is_final or planned is None or not planned['direct'] or identifier is None
-                or not np.array_equal(click, planned['click']) or not np.array_equal(target, planned['target'])):
+        if not is_final or planned is None or identifier is None or not np.array_equal(click, planned['click']):
+            return
+        if not planned['direct']:
+            self.enemy_waypoint_input = self.squad_inputs
+            return
+        if not np.array_equal(target, planned['target']):
             return
         self.last_enemy_click = dict(id=identifier, target=np.asarray(target).tolist(),
                                     click=np.asarray(click).tolist(), squad_inputs=self.squad_inputs)

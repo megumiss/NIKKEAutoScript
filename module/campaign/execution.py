@@ -352,7 +352,7 @@ class CampaignExecutor:
             target = goal['leg']['exit']
             kwargs['elevators'] = single_transfer_annotations(goal['leg'])
         progress_target = goal['leg']['entry'] if kind == 'elevator' else target
-        self.session.begin_move_target(goal, progress_target)
+        self.session.begin_move_target(goal, progress_target, max_moves=TARGET_MOVES)
         confirmed_transfers = []
 
         def progress(**values):
@@ -1191,11 +1191,15 @@ class CampaignExecutor:
                         continue
                     if exc.evidence.get('kind') != 'battle_popup':
                         raise
+                    # 最近成功发送的是道路中继点击，途中遭遇不能归到远端敌人（含 Boss）。
+                    waypoint_input = self.session.enemy_waypoint_input
+                    on_waypoint = waypoint_input is not None and waypoint_input == self.session.squad_inputs
+                    battle_goal = None if on_waypoint else self.last_executed
                     logger.info(f'战斗闸门已触发，开始接管；关联最近执行目标：'
-                                f'{goal_brief(self.last_executed)}')
+                                f'{goal_brief(battle_goal)}')
                     camera_options = {}
                     try:
-                        self.battle(self.last_executed)
+                        self.battle(battle_goal)
                     except TargetTriggered as battle_exc:
                         if battle_exc.evidence.get('kind') != 'ex_stage_closed':
                             raise

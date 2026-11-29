@@ -14,12 +14,28 @@ class NavigationSession:
         enemy_assist 只由已确认的敌人目标启用；普通到点、收集品与附近试点默认不用脚圈替换落点。
         enemy_kind 保留普通／Boss 身份，仅限制脚圈对应关系，不改变道路连通性。
         """
+        click, _ = self.plan_road_click(observation, target, enemy_assist, enemy_kind)
+        return click
+
+    def plan_road_click(self, observation, target, enemy_assist, enemy_kind, step_distance=None):
+        """返回本段客户区点击和对应的底图落点；中继道路点只用道路配准规划。"""
         from module.campaign.navigation.camera_navigation import plan_world_move_compact
 
-        _, path = self.localizer.route(np.asarray(observation['position']), np.asarray(target))
-        self.emit(road_remaining=float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum()))
+        position = np.asarray(observation['position'], float)
+        target = np.asarray(target, float)
+        _, path = self.localizer.route(position, target)
+        lengths = np.linalg.norm(np.diff(path, axis=0), axis=1)
+        self.emit(road_remaining=float(lengths.sum()))
+        if step_distance is not None:
+            distances = np.linalg.norm(path[0] - position) + np.r_[0., np.cumsum(lengths)]
+            index = int(np.searchsorted(distances, step_distance, side='right')) - 1
+            if 0 <= index < len(path) - 1:
+                target = path[index]
+                enemy_assist = False
+                self.emit(road_waypoint=target.tolist(), message=f'沿道路分段接近敌人，本段 {distances[index]:.0f} 地图像素')
         options = {'enemy_kind': enemy_kind} if enemy_kind != 'normal' else {}
-        return plan_world_move_compact(self, observation, target, enemy_assist=enemy_assist, **options)
+        click = plan_world_move_compact(self, observation, target, enemy_assist=enemy_assist, **options)
+        return click, target
 
     def wait_stopped(self):
         """等待紧凑小地图道路连续四帧稳定，返回最后一帧客户区图像。
