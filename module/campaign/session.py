@@ -17,7 +17,7 @@ from module.campaign.navigation.session import NavigationSession
 from module.campaign.report import (ANCHOR_METHODS, ANCHOR_RESULTS, BATTLE_STATES, CAMERA_TRACKING,
                                     CORRECTION_REASONS, LOCALIZATION, MINIMAP_MODES, MOVE_STATES,
                                     NAVIGATION_METHODS, POSITION_KINDS, label, points_text)
-from module.campaign.run_state import MAX_FAILURES, describe_changes, located
+from module.campaign.run_state import MAX_FAILURES, OBSERVED_CELL, describe_changes, located
 from module.campaign.timing import Stopwatch
 from module.campaign.trace import CampaignTrace
 from module.campaign.navigation.ex_bypass import ExBypass, ExBypassUnavailable
@@ -41,7 +41,7 @@ from module.logger import logger
 SCOUT_DRAGS = 3
 SCOUT_CENTER_TOLERANCE = 60.
 SCOUT_DRAG_MAX = 300.
-SCOUT_SETTLE_SECONDS = 1.0
+SCOUT_SETTLE_SECONDS = .6
 # 展开地图只渲染已探索区域（实测见 doc/campaign-auto-flow.md）：面板道路占比低于该值说明
 # 视口已到探索前沿，那边既没有道路可配准也没有敌人标记，平移重试无益，按前沿失败处理。
 FRONTIER_BLUE_MAX = 18.
@@ -49,10 +49,17 @@ FRONTIER_BLUE_MAX = 18.
 # 直接平移会白白丢掉一个本来能用的视野。
 STABLE_RESAMPLES = 2
 STABLE_RESAMPLE_SECONDS = 0.6
-# 开局扫描：中心一屏加四向各两站。步进是面板尺寸的倍数（内容跟手，与章节缩放无关），
-# 每臂两站把覆盖扩到小队周围约两个面板步距，主线剧情提示一般都在这个范围内。
+# 周围扫描：中心一屏加沿静态道路选出的有路方向（最多四臂、每臂最多两站）。
+# 步进是面板尺寸的倍数（内容跟手，与章节缩放无关）；预估下一站落点时按展开拖动实测响应折算，
+# 道路像素占比低于阈值或过半落出地图范围即跳过，避免拖进全黑界外导致失配与复位。
 SCAN_ARM_STEP = 0.6
 SCAN_ARM_STOPS = 2
+SCAN_ARM_LIMIT = 4
+SCAN_ARM_DIRECTIONS = ((1., 0.), (-1., 0.), (0., 1.), (0., -1.))
+SCAN_PAN_RESPONSE = 0.75
+SCAN_MIN_ROAD_RATIO = 0.085
+SCAN_MIN_IN_MAP = 0.45
+SCAN_MIN_NEW_CELLS = 4
 # 定位未被接受时最多再观测几轮：尚未展开时先展开回正，已展开则首轮只换新帧，
 # 之后每轮在面板内换一段视野。只用来救「配准差一点没过线」，连续失败仍按定位不可用处理。
 LOCALIZE_RETRIES = 3
@@ -172,6 +179,135 @@ def describe_snapshot(snapshot):
     detail.append(f"光幕 {len(snapshot.get('barriers') or [])} 处")
     detail.append(f"挡路光幕 {len(snapshot.get('blocks') or [])} 处")
     return '，'.join(detail)
+
+
+def _scan_panel_footprint(panel_shape, matrix):
+    """计算当前展开面板的视口中心、中心局部雅可比及有效采样点相对中心的地图偏移。
+
+    使用中心局部线性化近似平移，避免向上拖图时直接外推单应矩阵跨越透视地平线。
+    矩阵奇异、数值无效或有效采样点过少时返回 None。
+    """
+    height, width = panel_shape[:2]
+    center = np.array([width / 2., height / 2.], float)
+    matrix = np.asarray(matrix, float)
+    if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
+        return None
+    origin = project(matrix, center)
+    if not np.isfinite(origin).all():
+        return None
+    jacobian = np.column_stack([
+        project(matrix, center + [1., 0.]) - origin,
+        project(matrix, center + [0., 1.]) - origin,
+    ])
+    if not np.isfinite(jacobian).all():
+        return None
+    u = np.linspace(0., max(1., width - 1.), 17)
+    v = np.linspace(0., max(1., height - 1.), 17)
+    uu, vv = np.meshgrid(u, v)
+    homogeneous = np.column_stack([uu.ravel(), vv.ravel(), np.ones(uu.size)]) @ matrix.T
+    valid = np.isfinite(homogeneous[:, 2]) & (homogeneous[:, 2] > 1e-6)
+    if int(np.count_nonzero(valid)) < 16:
+        return None
+    points = homogeneous[valid, :2] / homogeneous[valid, 2:3]
+    offsets = points - origin
+    if not np.isfinite(offsets).all():
+        return None
+    return origin, jacobian, offsets
+
+
+def _evaluate_scan_view(road, offsets, center_map):
+    """按平移后的视口中心评估面板内地图占比、静态道路占比及命中的粗网格集合。"""
+    xs = np.rint(offsets[:, 0] + center_map[0]).astype(int)
+    ys = np.rint(offsets[:, 1] + center_map[1]).astype(int)
+    height, width = road.shape
+    inside = (xs >= 0) & (xs < width) & (ys >= 0) & (ys < height)
+    in_ratio = float(np.mean(inside))
+    on_road = np.zeros(len(xs), dtype=bool)
+    on_road[inside] = road[ys[inside], xs[inside]] > 0
+    road_ratio = float(np.mean(on_road))
+    cells = set(zip((ys[on_road] // OBSERVED_CELL).tolist(), (xs[on_road] // OBSERVED_CELL).tolist()))
+    return in_ratio, road_ratio, cells
+
+
+def _scan_step_on_road(road, panel_shape, matrix, vector):
+    """判断按面板向量拖动一站后，预估视口是否仍留在静态地图道路有效范围内。
+
+    缺少可靠矩阵或透视采样无效时不阻断原有扫描流程（返回 True）。
+    """
+    footprint = _scan_panel_footprint(panel_shape, matrix)
+    if footprint is None:
+        return True
+    origin, jacobian, offsets = footprint
+    delta_map = -(jacobian @ np.asarray(vector, float)) * SCAN_PAN_RESPONSE
+    in_ratio, road_ratio, _ = _evaluate_scan_view(road, offsets, origin + delta_map)
+    return in_ratio >= SCAN_MIN_IN_MAP and road_ratio >= SCAN_MIN_ROAD_RATIO
+
+
+def plan_scan_arms(road, observed, matrix, panel_shape):
+    """结合静态道路与中心帧视野从八方向中贪心挑选最多四条有效扫描臂与站数。
+
+    对每个方向按 SCAN_PAN_RESPONSE 折算站位中心，在首个低于 SCAN_MIN_IN_MAP 或
+    SCAN_MIN_ROAD_RATIO 的站位前截断，跳过全黑界外方向；优先覆盖中心屏尚未覆盖且
+    尚未观测的道路粗格，末尾冗余站位自动裁剪。若矩阵无法解析则退回正交四向全量扫描。
+    """
+    footprint = _scan_panel_footprint(panel_shape, matrix)
+    if footprint is None:
+        return [(np.asarray(direction, float), SCAN_ARM_STOPS) for direction in SCAN_ARM_DIRECTIONS]
+    origin, jacobian, offsets = footprint
+    _, _, covered = _evaluate_scan_view(road, offsets, origin)
+    step = np.array([panel_shape[1], panel_shape[0]], float) * SCAN_ARM_STEP
+    raw_directions = (*SCAN_ARM_DIRECTIONS, (1., 1.), (1., -1.), (-1., 1.), (-1., -1.))
+    candidates = []
+    for dx, dy in raw_directions:
+        direction = np.array([dx, dy], float)
+        direction /= np.linalg.norm(direction)
+        delta_map = -(jacobian @ (step * direction)) * SCAN_PAN_RESPONSE
+        stop_cells = []
+        for stop in range(1, SCAN_ARM_STOPS + 1):
+            in_ratio, road_ratio, cells = _evaluate_scan_view(road, offsets, origin + stop * delta_map)
+            if in_ratio < SCAN_MIN_IN_MAP or road_ratio < SCAN_MIN_ROAD_RATIO:
+                break
+            stop_cells.append((road_ratio, cells))
+        if stop_cells:
+            candidates.append((direction, stop_cells))
+
+    chosen = []
+    obs_h, obs_w = observed.shape if observed is not None else (0, 0)
+    while candidates and len(chosen) < SCAN_ARM_LIMIT:
+        best = None
+        for index, (direction, stop_cells) in enumerate(candidates):
+            effective = len(stop_cells)
+            while effective > 1:
+                prev_union = set().union(*(item[1] for item in stop_cells[:effective - 1]))
+                if len(stop_cells[effective - 1][1] - covered - prev_union) >= 2:
+                    break
+                effective -= 1
+            union_cells = set().union(*(item[1] for item in stop_cells[:effective]))
+            new_cells = union_cells - covered
+            if len(new_cells) < SCAN_MIN_NEW_CELLS:
+                continue
+            score = sum(2 if (observed is None or (0 <= cy < obs_h and 0 <= cx < obs_w
+                        and observed[cy, cx] == 0)) else 1 for cy, cx in new_cells)
+            ortho_bonus = 0.5 if (abs(direction[0]) < 1e-6 or abs(direction[1]) < 1e-6) else 0.0
+            key = (score + ortho_bonus, sum(item[0] for item in stop_cells[:effective]))
+            if best is None or key > best[0]:
+                best = (key, index, direction, effective, union_cells)
+        if best is None:
+            break
+        _, index, direction, effective, union_cells = best
+        chosen.append((direction, effective))
+        covered |= union_cells
+        candidates.pop(index)
+    return chosen
+
+
+def _scan_road_source(owner):
+    """提取静态道路二值掩码及已观测粗网格，缺失静态层时返回 (None, None)。"""
+    cut = getattr(owner, 'cut', None)
+    chart = getattr(cut, 'chart', None)
+    road = getattr(chart, 'road', None)
+    observed = getattr(getattr(owner, 'state', None), 'observed', None)
+    return road, observed
 
 
 class CampaignLocalizer:
@@ -1013,7 +1149,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         被接受的定位之后没有再发过手势时，可以直接沿用：
         紧凑面板配准没过线时重新展开大地图只会得到同一个坐标，白花一次开合与几秒配准。
         每帧都打一行观测摘要（见 describe_snapshot）与这一段耗时：推图的等待绝大部分花在这里。
-        keep_expanded 仅用于 expanded=True 后直接衔接侦察；调用方负责正常结束时收起。
+        keep_expanded 保留显式展开或定位重试中打开的面板，供紧接的侦察使用。
         展开帧收起后重新识别紧凑画面，不能把暗化场景里缺失的主线指引和机关传给规划器。
         收起前将可信展开帧并入历史观测，保留本次补充视野；紧凑配准仍失败时只保留未移动的
         小队坐标，标为 reused，不把旧展开矩阵、敌人或覆盖附到新紧凑快照。
@@ -1028,8 +1164,6 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         retry_localization=False 只返回本帧结果，不展开重试或复用旧定位；供主循环先尝试
         无底图坐标的可见近敌。失败仍标为未定位，不允许写入路网、覆盖或用于机关／电梯规划。
         """
-        if keep_expanded and not expanded:
-            raise ValueError('保留展开面板要求 expanded=True。')
         self.check()
         watch = Stopwatch()
         self.await_field()
@@ -1064,7 +1198,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             else:
                 logger.info('紧凑地图视野配准未通过，展开地图复核当前视野；保留未移动的小队坐标。')
                 self.record('viewport_expanded_retry', snapshot=snapshot, known_squad=known_squad)
-                return self.snapshot(expanded=True, known_squad=known_squad)
+                return self.snapshot(expanded=True, known_squad=known_squad, keep_expanded=keep_expanded)
         elif retry_localization and not located(snapshot):
             why = self.reuse_reason()
             snapshot = (self.reuse_registration(snapshot, why) if why is not None
@@ -1206,7 +1340,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             return None
         return dict(cached['report'])
 
-    def pan_expanded(self, direction, distance=PAN_PIXELS):
+    def pan_expanded(self, direction, distance=PAN_PIXELS, settle=PAN_SETTLE_SECONDS):
         """在展开面板里沿客户区方向拖一次换视野；起止点以面板中心对称，拖动经输入闸门发送。
 
         只平移地图视图，小队本身不动：原本道路证据太少、配准差一点没过线的视野会换成另一段，
@@ -1220,7 +1354,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         base = np.asarray(self.win.client_origin(), float) + center
         start, end = np.rint(base - half).astype(int), np.rint(base + half).astype(int)
         self.win.handler.mouse_swipe(tuple(start.tolist()), tuple(end.tolist()))
-        self.pause(PAN_SETTLE_SECONDS)
+        self.pause(settle)
 
     def retry_localization(self, snapshot, expanded=False, keep_expanded=False):
         """定位未被接受时利用展开面板有限重试，返回最后一次快照。
@@ -1271,13 +1405,14 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.scout_failure = None
         self.owner.last_snapshot = None
 
-    def recover_center(self, mechanism_position=None, allow_unlocalized=False):
+    def recover_center(self, mechanism_position=None, allow_unlocalized=False, *, for_scan=False):
         """独立回正小队并取得全新实测定位；失败时不把旧位置降级为可用。
 
         回正与重新定位各使用一个单目标输入窗口；前者不发送小队移动。
         默认要求新快照来自实际小队圆环并通过既有配准门限；短拖回正后仍须居中，图标回正信任游戏结果。
         mechanism_position 仅供已确定中央解锁光幕的机关触发后回正，允许一次有界边缘小队镜头短拖；
-        普通恢复不提供此参数；缺少画面标记时按既有定向搜索拖动，跳过小队避让但保留端点检查。
+        普通恢复不提供机关位置。for_scan 可保留定位重试中打开的可信展开视野；
+        扫描只使用独立实测的位置与视口，不需要把实景镜头强制拖向小队。
         allow_unlocalized 仅供执行层已通过近敌门禁的普通恢复使用：回正后只取单帧、不展开重试，
         可返回未定位快照供纯画面近敌检查，但不能据此恢复地图规划。回正失败与安全异常仍直接传播。
         机关与扫描调用方默认保持严格定位要求，不能降级使用已知或失败坐标。
@@ -1292,13 +1427,14 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         icon_clicked = recenter_squad(self, mechanism_position=mechanism_position)
         self.reset_navigation()
         self.begin_target('position')
-        snapshot = self.snapshot(retry_localization=not allow_unlocalized)
+        snapshot = self.snapshot(keep_expanded=for_scan,
+                                 retry_localization=not allow_unlocalized)
         position = self.stationary_squad()
         confirmed = (position is not None and located(snapshot)
                      and np.array_equal(np.asarray(snapshot.get('squad')), np.asarray(position)))
-        if not allow_unlocalized and not confirmed:
+        if not confirmed and (not allow_unlocalized or (snapshot.get('minimap') or {}).get('mode') == 'expanded'):
             raise ValueError('小队回正后的实测定位未通过，不能恢复地图规划。')
-        if not icon_clicked and not centered(centering_frame(self)):
+        if not (for_scan and confirmed) and not icon_clicked and not centered(centering_frame(self)):
             raise ValueError('重新定位后镜头偏离小队，不能恢复地图规划或实景近敌检查。')
         snapshot['recovery_position_confirmed'] = confirmed
         self.record('recovery_position_result', snapshot=snapshot, confirmed=confirmed)
@@ -1310,53 +1446,69 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         小队位置由调用方可信快照提供，侦察用每帧配准定位视口，不要求面板中心就是小队。
         """
         self.check()
+        self.scout_drifted = False
         goto.map_open(self.win, reset=False)
 
     def scout_end(self):
         """侦察结束收回紧凑小地图；调用方保留侦察前小队坐标，并重新配准当前视野。"""
         goto.map_close(self.win)
 
-    def scout_locate(self, tag):
+    def scout_locate(self, tag, *, scan_origin=False):
         """只配准展开侦察视口，不检测或约束小队圆环，独立道路配准通过后才采用本帧敌人。
 
         成功返回 (panel, report)；失败返回 None，原因与面板道路占比存 self.scout_failure，
         由调用方按类型降级（记录失败或前沿标记），不再直接终止侦察与目标选择。
         稳定性检查失败先原地换帧复验（最多 STABLE_RESAMPLES 次），仍不稳才小幅平移重试：
         长拖后的惯性滚动往往换一帧就稳，直接平移会丢掉本来可用的视野。
-        面板道路占比低于 FRONTIER_BLUE_MAX 说明视口已出已探索区域，平移重试无益，立即返回。
+        普通支路道路过少时按探索前沿返回。扫描首屏没有可回退的可信视野，允许有限的异向换位。
         截图、窗口、取消和输入异常不捕获；不在异常后补发地图收起动作。
         """
         self.scout_failure = None
-        for attempt in range(2):
+        if getattr(self, 'scout_drifted', False) and not scan_origin:
+            goto.map_open(self.win, reset=True)
+            self.scout_drifted = False
+        retries = ((PAN_PIXELS, 0.), (-PAN_PIXELS, PAN_PIXELS)) if scan_origin else ((EXPANDED_RETRY_PIXELS, 0.),)
+        for attempt in range(len(retries) + 1):
             if attempt:
-                self.win.capture()
-                self.pan_expanded((1., 0.), distance=EXPANDED_RETRY_PIXELS)
+                offset = np.asarray(retries[attempt - 1], float)
+                length = np.linalg.norm(offset)
+                self.pan_expanded(offset / length, distance=length)
+                self.scout_drifted = True
             panel = self.win.capture()
-            blue = float(np.mean(terrain(panel)))
-            try:
-                report = self.localizer.locate(panel, tag, require_player=False, locate_player=False)
-            except (RuntimeError, ValueError) as exc:
-                reason = str(exc)
-            else:
-                for _ in range(STABLE_RESAMPLES + 1):
-                    if np.mean(terrain(panel) != terrain(self.win.capture())) <= .03:
-                        return panel, report
-                    self.pause(STABLE_RESAMPLE_SECONDS)
-                reason = '道路画面尚未稳定'
+            road = terrain(panel)
+            reason = '道路画面尚未稳定'
+            for _ in range(STABLE_RESAMPLES + 1):
+                self.pause(STABLE_RESAMPLE_SECONDS)
+                fresh = self.win.capture()
+                current = terrain(fresh)
+                stable = np.mean(road != current) <= .03
+                panel, road = fresh, current
+                if not stable:
+                    continue
+                try:
+                    report = self.localizer.locate(panel, tag, require_player=False, locate_player=False)
+                except (RuntimeError, ValueError) as exc:
+                    reason = str(exc)
+                    break
+                if np.mean(road != terrain(self.win.capture())) <= .03:
+                    self.scout_failure = None
+                    self.scout_drifted = False
+                    return panel, report
+            blue = float(np.mean(road))
             self.scout_failure = {'reason': reason, 'blue_ratio': blue}
             self.record('scout_localization_failed', field=self.trace.last_field, force=True,
                         tag=tag, attempt=attempt + 1, reason=reason, blue_ratio=round(blue, 1))
-            if blue < FRONTIER_BLUE_MAX:
+            if blue < FRONTIER_BLUE_MAX and not scan_origin:
                 logger.info(f'侦察定位未通过：{reason}；面板道路占比 {blue:.0f}%，'
                             f'视口已出已探索区域，按探索前沿处理。')
                 return None
-            if not attempt:
-                logger.info(f'侦察定位未通过：{reason}；小幅平移 '
-                            f'{EXPANDED_RETRY_PIXELS:.0f} 客户区像素后重试（1/1）。')
+            if attempt < len(retries):
+                logger.info(f'侦察定位未通过：{reason}；面板换位 {retries[attempt]} 后重试'
+                            f'（{attempt + 1}/{len(retries)}）。')
         return None
 
-    def scout_drag(self, panel, report, point):
-        """把展开地图向 point（底图坐标）拖一次；返回实际发送的面板像素偏移，已到位返回 None。
+    def scout_offset(self, panel, report, point):
+        """按可信视口计算向底图目标拖动的面板像素偏移，已到位返回 None。
 
         地图内容跟随拖动：实测剩余偏移按本帧配准换算，单次拖动不超过 SCOUT_DRAG_MAX，
         闭环调用方在拖动后重新配准。逆投影的齐次分母以当前视口中心归一化；远处目标跨越
@@ -1380,12 +1532,12 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         offset /= max(float(homogeneous[2]), length / SCOUT_DRAG_MAX)
         if homogeneous[2] <= 0:
             logger.info(f'侦察目标超出当前投影范围，采用分段拖动：目标 {points_text(point)}。')
-        return self.drag_expanded_offset(offset)
+        return offset
 
     def drag_expanded_offset(self, offset):
         """按面板像素向量发送一次展开地图拖动，返回实际发送的偏移；过短不拖动返回 None。
 
-        停稳等待随拖动长度伸缩：实测 300 像素长拖后地图惯性可超过 2 秒，固定等待不够。
+        先等待拖动响应；后续 scout_locate 比较连续道路帧，惯性未停时有限换帧复核。
         拖动前检查停止与窗口。
         """
         offset = np.asarray(offset, float)
@@ -1393,15 +1545,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         if length < 3:
             return None
         # 地图内容跟手移动：从 center - v/2 拖到 center + v/2，落点正好挪到面板中心。
-        offset = offset * min(1., SCOUT_DRAG_MAX / length)
-        self.check()
-        left, top, right, bottom = EXPANDED_ROI
-        center = np.array([(right - left) / 2, (bottom - top) / 2])
-        base = np.asarray(self.win.client_origin(), float) + [left, top] + center
-        start, end = np.rint(base - offset / 2).astype(int), np.rint(base + offset / 2).astype(int)
-        self.win.handler.mouse_swipe(tuple(start.tolist()), tuple(end.tolist()))
-        self.pause(SCOUT_SETTLE_SECONDS + min(length, SCOUT_DRAG_MAX) / SCOUT_DRAG_MAX)
-        return offset
+        distance = min(length, SCOUT_DRAG_MAX)
+        direction = offset / length
+        self.pan_expanded(direction, distance=distance, settle=SCOUT_SETTLE_SECONDS)
+        return direction * distance
 
     def scout_view(self, point, tag, check_enemies=False, enemy_id=None):
         """把展开地图拖向 point（底图坐标），沿途可信帧均记录敌人与覆盖；返回是否记录过可信帧。
@@ -1423,64 +1570,87 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
                        else self.owner.state.is_observed(point))
             if covered or attempt == SCOUT_DRAGS:
                 return True
-            if self.scout_drag(located[0], located[1], point) is None:
+            offset = self.scout_offset(*located, point)
+            if offset is None or self.drag_expanded_offset(offset) is None:
                 break
             located = self.scout_locate(f'{tag}_{attempt + 1}')
             if located is None:
+                self.scout_drifted = True
                 return recorded
         return recorded
 
-    def scan_explored(self):
-        """开局扫描小队周围：中心一屏加四向各 SCAN_ARM_STOPS 站，返回成功配准的屏数。
+    def scan_explored(self, stop_when=None):
+        """开局或恢复扫描小队周围：中心一屏加沿静态道路的有路方向（最多四臂），返回成功配准的屏数。
 
-        向外拖动用固定面板向量（面板尺寸的 SCAN_ARM_STEP 倍），每臂逐站配准吸收，失败就不再深入。
+        先参考 StaticMap.road 从八方向中选出不落入全黑界外的有效扫描臂，每臂逐站按
+        SCAN_ARM_STEP 拖动并在发拖前动态复核下一站仍在道路范围内；配准失败就不再深入。
         拖回以未移动的小队底图坐标为目标，每帧按实测配准计算相对偏移，最多拖 SCOUT_DRAGS 次；
-        地图边缘造成斜向位移时因此仍能回到小队附近。向外配准失败使用最后可信视野拖回，
-        拖回失败或超过次数只跳过当前方向，其余方向仍按序尝试。最后一个方向结束后不再拖回，
+        地图边缘造成斜向位移时仍按实际视口回到小队附近，不使用失败拖动前的矩阵。
+        开局可在首次确认可达普通敌人时转入前置道路侦察。拖回失去配准时重开面板取得新中心；
+        若仍无法定位则结束本批。最后一个方向结束后不再拖回，
         由调用方直接收起展开地图；纯地图拖动不改变扫描前的小队坐标。安全异常照常传播。
         """
         squad = self.stationary_squad()
         if squad is None:
             raise ValueError('十字扫描缺少可信的小队位置，不能按相对位置拖回。')
-        located = self.scout_locate('scan_00')
+        located = self.scout_locate('scan_00', scan_origin=True)
         if located is None:
             return 0
-        panel = located[0]
+        panel, report = located
         step = np.array([panel.shape[1], panel.shape[0]], float) * SCAN_ARM_STEP
-        scanned = 0
-        directions = ((0., 0.), (1., 0.), (-1., 0.), (0., 1.), (0., -1.))
-        for index, direction in enumerate(directions):
-            if index == 0:
-                self.absorb_view(*located)
-                scanned += 1
-                continue
+        self.absorb_view(*located)
+        scanned = 1
+        if stop_when and stop_when(squad):
+            return scanned
+        road, observed = _scan_road_source(self.owner)
+        if road is not None and report.get('roi_to_map') is not None:
+            plan = plan_scan_arms(road, observed, np.asarray(report['roi_to_map'], float), panel.shape)
+            if plan:
+                logger.info(f'周围扫描规划：{len(plan)} 个有路方向（共 {sum(stops for _, stops in plan)} 站）。')
+            else:
+                logger.info('周围扫描跳过外扩：中心视野已覆盖周边静态道路。')
+        else:
+            plan = [(np.asarray(direction, float), SCAN_ARM_STOPS) for direction in SCAN_ARM_DIRECTIONS]
+        for index, (direction, stops) in enumerate(plan, 1):
             vector = step * np.asarray(direction, float)
             sent = 0
-            for stop in range(SCAN_ARM_STOPS):
+            for stop in range(stops):
+                if road is not None and located is not None and located[1].get('roi_to_map') is not None:
+                    if not _scan_step_on_road(road, located[0].shape,
+                                              np.asarray(located[1]['roi_to_map'], float), vector):
+                        logger.info(f'周围扫描第 {index} 臂第 {stop + 1} 站预计超出道路区域，提前结束本方向。')
+                        break
                 if self.drag_expanded_offset(vector) is None:
                     break
                 sent += 1
-                previous = located
                 located = self.scout_locate(f'scan_{index:02}_{stop}')
                 if located is None:
-                    logger.info('当前扫描方向配准未通过，停止深入并使用最后可信视野拖回小队。')
-                    located = previous
                     break
                 self.absorb_view(*located)
                 scanned += 1
-            if not sent or index == len(directions) - 1:
+                if stop_when and stop_when(squad):
+                    return scanned
+            if not sent or index == len(plan):
                 continue
             returned = False
             for attempt in range(SCOUT_DRAGS + 1):
-                if located is not None and self.scout_drag(located[0], located[1], squad) is None:
+                if located is None:
+                    break
+                offset = self.scout_offset(*located, squad)
+                if offset is None:
                     returned = True
                     break
-                if located is None or attempt == SCOUT_DRAGS:
+                if attempt == SCOUT_DRAGS:
                     break
+                self.drag_expanded_offset(offset)
                 located = self.scout_locate(f'scan_{index:02}_back_{attempt}')
             if not returned:
-                logger.warning('十字扫描未能按相对位置拖回小队附近，跳过当前方向并继续下一方向。')
-                continue
+                logger.info('十字扫描未取得可信返回视野，复位展开面板。')
+                goto.map_open(self.win, reset=True)
+                self.scout_drifted = False
+                located = self.scout_locate(f'scan_{index:02}_reset', scan_origin=True)
+                if located is None:
+                    break
         return scanned
 
 
