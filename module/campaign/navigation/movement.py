@@ -19,6 +19,8 @@ def navigate(
     arrival_radius 缺省取 goto.SQUAD_REACH（圆环覆盖半径）：点击放行残差与到点判定必须同源，
     否则镜头认为已到而到点循环不认，会空转触发停滞。
     生产会话可提供 review_move_progress，在真实点击后的可信定位检查同道路历史最优路程。
+    可选的 session.move_interrupt_check 在至少一次移动后的可信观测上运行；
+    返回非空原因时结束导航并返回 interrupted，由调用方决定下一目标。
     每次点击后等待停稳再定位；无进展、max_moves 用尽或十分钟超时抛错，实际触发由会话异常传给入口处理。
     展开地图定位连续三轮未通过才报错；首轮失败后最多追加一次开阔道路短移，成功定位即清零失败计数。
     镜头观测提示小队位置变化时先清除旧导航缓存，再最多两次等待停稳并重新定位；
@@ -131,6 +133,19 @@ def navigate(
         review_progress = getattr(session, 'review_move_progress', None)
         if review_progress is not None:
             review_progress(observation)
+        interrupt_check = getattr(session, 'move_interrupt_check', None)
+        if clicks > 0 and callable(interrupt_check):
+            interrupt_reason = interrupt_check(observation)
+            if interrupt_reason:
+                session.finish_view()
+                return {
+                    'state': 'interrupted',
+                    'reason': interrupt_reason,
+                    'message': interrupt_reason,
+                    'movement_clicks': clicks,
+                    'position': position.tolist(),
+                    'distance': float(np.linalg.norm(target - position)),
+                }
         transferring = bool(legs)
         approach = target
         if transferring:

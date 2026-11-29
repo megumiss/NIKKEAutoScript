@@ -385,6 +385,11 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             self.movement_progress[key] = MovementProgress(target)
         self.active_movement_progress = self.movement_progress[key]
 
+    def pause_move_target(self):
+        """步行中途打断时暂停当前进展监控，保留同一目标的历史失败计数与最优路程。"""
+        self.active_movement_progress = None
+        self.planned_movement_click = None
+
     def complete_move_target(self, goal):
         """真实到点或战斗胜利后释放该目标的路线快照，不把失败或切换用途当作完成。
 

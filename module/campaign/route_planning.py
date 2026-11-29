@@ -4,13 +4,16 @@ import numpy as np
 
 from module.campaign.run_state import COMBAT_ENEMY_KINDS
 
+from module.campaign.navigation.controls import SQUAD_REACH_WIDE
 from module.campaign.navigation.ex_bypass import segment_clear
 from module.campaign.navigation.pathfinding import NoConnectedRoad
 from module.campaign.navigation.targets import ROAD_TOLERANCE, walking_distance
 from module.campaign.subgoals import RoadView
 
-# 路段推进距离使用章节底图像素；沿途敌人范围由当前道路截面决定，不设固定半径。
+# 路段推进距离使用章节底图像素；沿途敌人允许的绕行上限按两倍圆环长轴计，
+# 保留宽路横向偏差与贴近起点的拦路敌，排除沿直道反方向长距离回溯的敌人。
 ADVANCE_DISTANCE = 200.
+ROUTE_DETOUR_LIMIT = 2 * SQUAD_REACH_WIDE
 
 
 def route_path(cut, squad, target):
@@ -142,37 +145,50 @@ def route_road_section(cut, point, path):
     road_point = points[nearest].astype(float)
     if len(path) == 1:
         route_point = path[0]
+        along = 0.
     else:
         segments = np.diff(path, axis=0)
         squared = np.sum(segments * segments, axis=1)
         ratios = np.divide(np.sum((road_point - path[:-1]) * segments, axis=1), squared,
                            out=np.zeros(len(segments)), where=squared > 0)
-        projected = path[:-1] + np.clip(ratios, 0, 1)[:, None] * segments
-        route_point = projected[int(np.argmin(np.linalg.norm(projected - road_point, axis=1)))]
+        clipped = np.clip(ratios, 0, 1)
+        projected = path[:-1] + clipped[:, None] * segments
+        best = int(np.argmin(np.linalg.norm(projected - road_point, axis=1)))
+        route_point = projected[best]
+        cumulative = np.r_[0., np.cumsum(np.sqrt(squared))]
+        along = float(cumulative[best] + clipped[best] * np.sqrt(squared[best]))
     if not segment_clear(road, road_point, route_point):
         return None
     return dict(road_point=road_point.tolist(), route_point=route_point.tolist(),
-                length=round(float(np.linalg.norm(route_point - road_point)), 1))
+                length=round(float(np.linalg.norm(route_point - road_point)), 1),
+                along=along)
 
 
 def route_enemy_candidates(cut, squad, target, path, distances, enemies):
     """按道路距离排列实际路径上的敌人记录，不赋予历史记录可战斗状态。
 
-    仅接受敌人所在道路截面与 A* 路径相交、且到敌人与目的地都有可行道路的记录。
-    道路边界决定截面范围，实际路程只排序，不使用固定走廊半径或额外绕行门限。
-    执行目标和历史线索复核共用此几何条件；调用方负责类型、确认状态与失败上限检查。
+    仅接受敌人所在道路截面与 A* 路径相交、到敌人与目的地都有可行道路，且绕行增程
+    不超过 ROUTE_DETOUR_LIMIT 的记录；超出目的地总路程时仅保留投影落在终点前方的
+    微侧偏拦路敌，排除起点后方或越过目标的远距绕行敌人。执行目标和历史线索复核共用此几何条件。
     """
     candidates = []
     home = cut.component(squad)
+    direct = float(distances[-1])
+    path_total = float(np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1))) if len(path) > 1 else 0.
     for enemy in enemies:
         point = np.asarray(enemy['position'], float)
-        if route_road_section(cut, point, path) is None:
+        section = route_road_section(cut, point, path)
+        if section is None:
             continue
         if home and cut.component(point) != home:
             continue
         first = walking_distance(cut.road, cut.regions, squad, point)
         last = walking_distance(cut.road, cut.regions, point, target)
         if not np.isfinite(first + last):
+            continue
+        if (first + last) - direct > ROUTE_DETOUR_LIMIT:
+            continue
+        if first > direct and section['along'] >= path_total - 1.:
             continue
         candidates.append((first, enemy))
     return sorted(candidates, key=lambda pair: pair[0])
@@ -181,7 +197,7 @@ def route_enemy_candidates(cut, squad, target, path, distances, enemies):
 def route_enemy(state, cut, squad, target, path, distances):
     """选路程前方的第一个普通敌人或 Boss，忽略别条支路上的全局最近敌人。
 
-    候选所在连续道路截面必须与实际路径相交；不因道路较宽或敌人在路径起点后方就按距离排除。
+    候选所在连续道路截面必须与实际路径相交，并满足绕行增程和终点边界；
     截面遇到背景、墙或光幕立即停止，小队分量为零时仍以 A* 复核。失败到上限的敌人返回明确暂停目标。
     仍有可处理普通敌人时 Boss 被跳过，主线路径不能绕过 boss_ready 门禁。
     """
