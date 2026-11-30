@@ -18,7 +18,12 @@ class NavigationSession:
         return click
 
     def plan_road_click(self, observation, target, enemy_assist, enemy_kind, step_distance=None):
-        """返回本段客户区点击和对应的底图落点；中继道路点只用道路配准规划。"""
+        """返回本段客户区点击和对应的底图落点。
+
+        step_distance 以底图像素计，包含从实测小队位置到首个道路网格点的距离。
+        在步长内选中原目标之前的网格点时使用中继落点并停用脚圈辅助。
+        未设置步长或找不到符合条件的中继点时，沿用原目标和传入的脚圈辅助选项。
+        """
         from module.campaign.navigation.camera_navigation import plan_world_move_compact
 
         position = np.asarray(observation['position'], float)

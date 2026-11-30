@@ -1191,7 +1191,7 @@ class CampaignExecutor:
                         continue
                     if exc.evidence.get('kind') != 'battle_popup':
                         raise
-                    # 最近成功发送的是道路中继点击，途中遭遇不能归到远端敌人（含 Boss）。
+                    # 道路中继和 EX 绕行期间可能遭遇别的敌人。换目标或用途后，仍以最近实际移动为准。
                     waypoint_input = self.session.enemy_waypoint_input
                     on_waypoint = waypoint_input is not None and waypoint_input == self.session.squad_inputs
                     battle_goal = None if on_waypoint else self.last_executed

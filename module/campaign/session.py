@@ -973,13 +973,12 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             self.active_movement_progress.sent()
 
     def remember_enemy_click(self, click, target, is_final):
-        """记录实际成功发送的敌人目标直点，供重新定位后核对实际 EX 与原执行编号。
+        """记录实际发出的敌人直点或中途落点，供后续战斗核对归属。
 
-        仅由导航在 move 成功后调用；target 是本次选定的敌人落点，click 为客户区落点。
-        附近试点、箭头恢复短移和 EX 绕行路点不记录为原目标直点。只消费匹配本次规划结果的
-        直点，记录发送后的移动输入计数；后续其他移动输入或切换目标会使该记录失效。
-        本记录不证明已经到达或选中敌人，弹窗可能由途中 EX 触发，须另取得实际触发编号。
-        此处坐标相等仅核对同一规划与输入，不用于重新推断 EX 与 Boss 的空间身份。
+        仅由导航在 move 成功后调用。target 是敌人落点，click 为客户区落点。
+        道路中继和偏离原目标的 EX 绕行落点只记录小队输入序号。换目标后、下一次实际移动前，
+        途中弹窗仍无可靠敌人归属。避开 EX 后落点恢复为原目标时，按直点保留候选编号。
+        直点记录只核对真实发送的移动目的地。若出现 EX 弹窗，仍须通过重新定位核对实际触发编号。
         """
         self.last_enemy_click = None
         planned, self.planned_enemy_click = self.planned_enemy_click, None
