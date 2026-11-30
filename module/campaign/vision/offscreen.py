@@ -49,7 +49,13 @@ BACKGROUND_SECTOR = (np.degrees(np.arctan2(_by, _bx)) % 360 * SECTORS / 360).ast
 PORTRAIT_REACH = 23
 _py, _px = np.mgrid[-PORTRAIT_REACH:PORTRAIT_REACH + 1, -PORTRAIT_REACH:PORTRAIT_REACH + 1]
 PORTRAIT_INTERIOR = _px ** 2 + _py ** 2 <= (PORTRAIT_REACH - 1) ** 2
+# 内圈缺少纹理时，绕整圈以 2.5° 采样验证细白线及其外侧暗隙。
+_ring_angles = np.linspace(0., 2. * np.pi, 4 * SECTORS, endpoint=False)[:, None]
+_ring_radii = np.r_[np.arange(31.5, 34., .5), np.arange(35.5, 39., .5)]
+_ring_x = np.rint(np.cos(_ring_angles) * _ring_radii).astype(np.intp)
+_ring_y = np.rint(np.sin(_ring_angles) * _ring_radii).astype(np.intp)
 # 在沿尾尖朝向的坐标中取样。亮芯逐行缩窄，尾巴和圆环之间以及亮芯两侧应留暗隙。
+TIP_REACH = 52
 _tip_r, _tip_t = np.mgrid[35:49, -10:11]
 TIP_CORE = (_tip_r >= 42) & (np.abs(_tip_t) <= np.maximum(1., 4.5 - (_tip_r - 42) * .7))
 TIP_GAP = (_tip_r <= 38) & (np.abs(_tip_t) <= 5)
@@ -203,17 +209,30 @@ def refine(mask, cx, cy):
 def separate_tail(mask, cx, cy):
     """按亮区连通性区分三角与场景背景，返回原有扇区判据使用的三项证据。
 
-    白环不参与连通分析。只清除延伸到外缘的亮区，以保留三角及环外其余短亮斑供原门槛检查。
-    调用方需保证取样正方形在原图范围内。
+    白环不参与连通分析。延伸到取样外缘或实际画面边缘的亮区不计入尾巴证据。
+    调用方须保证原白环和环外扇区均在画面内；只裁掉超出画面的远端背景取样。
     """
     reach = BACKGROUND_REACH
-    patch = mask[cy - reach:cy + reach + 1, cx - reach:cx + reach + 1]
-    count, labels = cv2.connectedComponents((patch & BACKGROUND_ANNULUS).astype(np.uint8), connectivity=8)
+    height, width = mask.shape
+    left, top = max(0, cx - reach), max(0, cy - reach)
+    right, bottom = min(width, cx + reach + 1), min(height, cy + reach + 1)
+    sample = np.s_[top - cy + reach:bottom - cy + reach, left - cx + reach:right - cx + reach]
+    patch = mask[top:bottom, left:right] & BACKGROUND_ANNULUS[sample]
+    edge = BACKGROUND_EDGE[sample].copy()
+    if top == 0:
+        edge[0] = True
+    if bottom == height:
+        edge[-1] = True
+    if left == 0:
+        edge[:, 0] = True
+    if right == width:
+        edge[:, -1] = True
+    count, labels = cv2.connectedComponents(patch.astype(np.uint8), connectivity=8)
     foreground = np.ones(count, bool)
     foreground[0] = False
-    foreground[labels[BACKGROUND_EDGE]] = False
+    foreground[labels[edge]] = False
     hits = np.zeros(SECTORS, bool)
-    hits[BACKGROUND_SECTOR[BACKGROUND_OUTER & foreground[labels]]] = True
+    hits[BACKGROUND_SECTOR[sample][BACKGROUND_OUTER[sample] & foreground[labels]]] = True
     run, start = longest_run(hits)
     return dict(outer_coverage=float(hits.mean()), tail_run=run, tail_start=start)
 
@@ -223,16 +242,26 @@ def triangular_tip(mask, cx, cy, direction):
 
     从扇区估算的方向允许小角度误差，沿半径也允许圆心拟合及像素取整引入的小偏差。
     匹配强度仅用于同一候选圆附近精定位，缺少亮芯或暗隙时返回 None。
+    贴边时要求该方向的尖端及全部取样像素仍在画面内，避免用屏外像素填补暗隙。
     """
     angle = np.deg2rad(direction + np.arange(-10., 11., 5.))[:, None, None, None]
     radius = _tip_r + np.array([-2., 0., 2.])[:, None, None]
     cosine, sine = np.cos(angle), np.sin(angle)
     x = np.rint(cx + cosine * radius - sine * _tip_t).astype(np.intp)
     y = np.rint(cy + sine * radius + cosine * _tip_t).astype(np.intp)
+    height, width = mask.shape
+    visible = True
+    if min(cx, cy, width - 1 - cx, height - 1 - cy) < BACKGROUND_REACH:
+        in_frame = (0 <= x) & (x < width) & (0 <= y) & (y < height)
+        end_x = np.rint(cx + TIP_REACH * cosine[:, :, 0, 0])
+        end_y = np.rint(cy + TIP_REACH * sine[:, :, 0, 0])
+        visible = (in_frame.all(axis=(-2, -1)) & (0 <= end_x) & (end_x < width)
+                   & (0 <= end_y) & (end_y < height))
+        x, y = x.clip(0, width - 1), y.clip(0, height - 1)
     samples = mask[y, x]
     core = samples[..., TIP_CORE].mean(axis=-1)
     surrounding = (samples[..., TIP_GAP].mean(axis=-1) + samples[..., TIP_SIDES].mean(axis=-1)) / 2
-    strong = (core >= .85) & (surrounding <= .25)
+    strong = visible & (core >= .85) & (surrounding <= .25)
     return float(np.max((core - surrounding)[strong])) if np.any(strong) else None
 
 
@@ -247,6 +276,18 @@ def portrait_detail(gray, cx, cy):
     return bool(np.mean(detail[PORTRAIT_INTERIOR] > 25) >= .35)
 
 
+def fine_ring(mask, cx, cy):
+    """用窄白线和外侧暗隙复核低纹理头像，避免把宽白边或椭圆凹槽当作头像。
+
+    至少 95% 的方向须在实测环半径附近见白，且至少六成方向同时有暗隙。
+    该证据只替代头像内圈细节检查，调用方仍须通过原有环带和三角验证。
+    """
+    samples = mask[cy + _ring_y, cx + _ring_x]
+    narrow = samples[:, :5].any(axis=1)
+    outside = samples[:, 5:].any(axis=1)
+    return bool(narrow.mean() >= RING_COVERAGE and (narrow & ~outside).mean() >= .60)
+
+
 def bright_background_marker(image, mask):
     """在亮边压低环带对比时，用圆轮廓提名、原白环和分离后的三角共同确认。
 
@@ -255,7 +296,7 @@ def bright_background_marker(image, mask):
     """
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     small = cv2.resize(gray, None, fx=1 / SCALE, fy=1 / SCALE, interpolation=cv2.INTER_AREA)
-    circles = cv2.HoughCircles(small, cv2.HOUGH_GRADIENT, 1, RADIUS, param1=120, param2=18,
+    circles = cv2.HoughCircles(small, cv2.HOUGH_GRADIENT, 1, RADIUS / SCALE, param1=120, param2=18,
                                minRadius=14, maxRadius=18)
     if circles is None:
         return None
@@ -266,8 +307,8 @@ def bright_background_marker(image, mask):
     for x, y, _ in circles[0, :PEAKS] * SCALE:
         cx, cy = round(float(x)), round(float(y))
         best = None
-        for py in range(max(BACKGROUND_REACH, cy - 4), min(height - BACKGROUND_REACH, cy + 5)):
-            for px in range(max(BACKGROUND_REACH, cx - 4), min(width - BACKGROUND_REACH, cx + 5)):
+        for py in range(max(REACH, cy - 4), min(height - REACH, cy + 5)):
+            for px in range(max(REACH, cx - 4), min(width - REACH, cx + 5)):
                 score = measure(mask, px, py)
                 if not ring_verified(score):
                     continue
@@ -275,7 +316,7 @@ def bright_background_marker(image, mask):
                 if not accepted(score, px, py):
                     continue
                 tip = triangular_tip(mask, px, py, tail_direction(score))
-                if tip is None or not portrait_detail(gray, px, py):
+                if tip is None or not (portrait_detail(gray, px, py) or fine_ring(mask, px, py)):
                     continue
                 rank = (tip, score['coverage'], -abs(score['fill'] - FILL_TYPICAL))
                 if best is None or rank > best[0]:
