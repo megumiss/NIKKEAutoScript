@@ -568,25 +568,32 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
                           tick=getattr(state, 'tick', None), inputs=self.inputs,
                           target_inputs=self.target_inputs, gestures=self.gestures, **details)
 
-    def observe_frame(self, field, *, expanded_retry=None, **options):
-        """观测既有客户区截图并保存同帧识别与定位结果，失败帧强制留证。
+    def observe_frame(self, field, **options):
+        """观测既有客户区截图，保存同帧识别与定位结果；业务调用者只消费快照。"""
+        snapshot, _ = self._observe_frame(field, **options)
+        return snapshot
 
-        只在同一展开面板的换视野重试中转交上一帧。跨帧复核成功后再检查当前视野已停稳，
-        若仍在变化则用新帧独立观测。旧面板只参与定位计算，不写入观测记录。
+    def _observe_frame(self, field, *, expanded_retry=None, **options):
+        """返回快照与生成它的客户区帧，确保下一次展开重试不会引用替换前的截图。
+
+        只在同一展开面板的换视野重试中转交上一帧。跨帧复核成功后再检查当前视野是否停稳；
+        若面板已切换或仍在变化，用同一张新帧独立观测。旧面板只参与定位，不写入观测记录。
         """
         observer = self.owner.observer
         snapshot = observer.observe(field, self.expected_identity, time.time(),
                                     expanded_retry=expanded_retry, **options)
         if 'cross_frame_overlap' in snapshot.get('localization_diagnostics', {}) and located(snapshot):
+            latest = self.win.client()
+            self.identity(latest)
+            mode, new_panel = observer.minimap_mode_and_panel(latest)
             left, top, right, bottom = EXPANDED_ROI
             panel = field[top:bottom, left:right]
-            if np.mean(terrain(panel) != terrain(self.win.capture())) > .03:
-                field = self.win.client()
-                self.identity(field)
+            if mode != 'expanded' or np.mean(terrain(panel) != terrain(new_panel)) > .03:
+                field = latest
                 snapshot = observer.observe(field, self.expected_identity, time.time(), **options)
         self.record('observation', field=field, force=not located(snapshot), snapshot=snapshot,
                     options=options)
-        return snapshot
+        return snapshot, field
 
     def emit(self, **values):
         """将共享闭环的进度写入任务日志，电梯和移动结果仍由执行层回写状态。
@@ -1068,7 +1075,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             drag = self.pan_expanded((1., 0.), distance=EXPANDED_RETRY_PIXELS)
             field = self.win.client()
             self.identity(field)
-            snapshot = self.observe_frame(field, expanded_retry=(previous, drag), **options)
+            snapshot, field = self._observe_frame(field, expanded_retry=(previous, drag), **options)
             if snapshot.get('localization') != 'accepted':
                 self.owner.last_snapshot = snapshot
                 self.preview(field)
@@ -1265,7 +1272,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
                 if previous is not None:
                     retry = (previous, drag)
             field = self.win.client()
-            snapshot = self.observe_frame(field, expanded_retry=retry)
+            snapshot, field = self._observe_frame(field, expanded_retry=retry)
             if snapshot['localization'] == 'accepted':
                 logger.info(f"第 {attempt + 1}/{LOCALIZE_RETRIES} 次展开视野重试定位成功："
                             f"小队位置 {points_text(snapshot['squad'])}，耗时 {watch}")
