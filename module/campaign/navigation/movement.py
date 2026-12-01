@@ -10,7 +10,7 @@ LOCALIZATION_FAILURE_LIMIT = 3
 
 def navigate(
     session, target, emit, max_moves=24, arrival_radius=None, required_near=3, purpose='position', elevators=None,
-    enemy_kind='normal'
+    enemy_kind='normal', *, short_advance=False
 ):
     """有限步执行并重新定位，连续三次近点观测才算到达，无进展或移动次数耗尽明确失败。
 
@@ -30,14 +30,17 @@ def navigate(
     敌人模式仅在原目标附近有唯一小地图标记时启用两帧脚圈辅助；一次 navigate 至多辅助直点一次，
     附近试点始终保持原落点，不复用脚圈；辅助结果不会修改目标身份或战斗归属。
     enemy_kind 为 normal 或 boss，实时位置只从同类标记吸附；Boss 不读取旧的普通敌人列表。
+    short_advance 只传给主线中途路点规划，缩短单步落点后仍按原路点确认到达。
     """
     from module.campaign.navigation.controls import SQUAD_REACH
+    from module.campaign.navigation.ex_bypass import segment_clear
     from module.campaign.navigation.movement_feedback import (
         AnchorUnresolved,
         SquadPositionChanged,
         resolve_anchor,
         wake_arrow_click,
     )
+    from module.campaign.navigation.progress import MovementProgress
 
     if purpose == 'enemy' and enemy_kind not in ('normal', 'boss'):
         raise ValueError('自动战斗目标只支持普通敌人和 Boss。')
@@ -152,7 +155,11 @@ def navigate(
             distance=float(np.linalg.norm(target - position)) if transferring else distance,
             iou=observation['iou'],
         )
-        if distance <= arrival_radius and purpose == 'position' and not transferring:
+        near_position = distance <= arrival_radius and purpose == 'position' and not transferring
+        if near_position and short_advance and not segment_clear(session.localizer.road, position, target):
+            # 短移可能停在目标隔壁的弯道上，直线够近时仍需沿当前道路到得了原路点。
+            near_position = MovementProgress.remaining(session.localizer.road, position, target) <= arrival_radius
+        if near_position:
             if elevators is not None:
                 session.localizer.route(position, target)
             near += 1
@@ -226,6 +233,8 @@ def navigate(
                 options = {'enemy_assist': True} if use_ring else {}
                 if enemy_kind != 'normal':
                     options['enemy_kind'] = enemy_kind
+                if short_advance and purpose == 'position' and not transferring:
+                    options['short_advance'] = True
                 click = session.plan(observation, approach, **options)
                 # 一次导航至多试一次脚圈：未触发后继续原有移动，不能让附近试点反复吸到同一脚圈。
                 if getattr(session, 'last_plan_enemy_ring', False) is True:
