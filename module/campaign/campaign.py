@@ -206,9 +206,16 @@ class Campaign(ModuleBase):
 
         direction 是客户区方向向量（1,0 表示向右拖），起终点以面板中心对称，位移为
         MINIMAP_PAN_PIXELS。拖动只平移地图视图，小队本身不动：这样原本只露出一小块路的视图
-        会换成道路更完整的一段，配准的道路 IoU 与候选分差通常都会变好。拖动后等待视图停稳，
-        调用方负责重新截图并观测。
+        会换成道路更完整的一段。输入前取新截图确认展开态，拖动后等待视图停稳，
+        由调用方重新截图并观测。
         """
+        self.device.screenshot()
+        image = cv2.cvtColor(self.device.image, cv2.COLOR_RGB2BGR)
+        controller = getattr(self, 'scene_controller', None)
+        if controller is not None:
+            controller.raise_if_needed(image, known_only=True)
+        if not self.minimap_expanded(image):
+            raise RuntimeError('拖动前未确认展开地图面板。')
         left, top, right, bottom = EXPANDED_ROI
         center = ((left + right) // 2, (top + bottom) // 2)
         half = MINIMAP_PAN_PIXELS // 2

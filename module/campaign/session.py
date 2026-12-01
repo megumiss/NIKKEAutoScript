@@ -716,6 +716,66 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             return target
         raise ValueError(f'附近道路均无法生成短移落点：{failure}')
 
+    def plan_scout_advance(self, goal, pending):
+        """重新实测小队与道路，只有可见的已确认路段才产生一个侦察短移落点。
+
+        侦察可能刚改变过镜头，使用本次展开报告和静止箭头，并用采样后新帧复核道路和敌情。
+        过期疑点、光幕或投影出界时留在原地。
+        返回定位、底图落点和客户区落点，地面输入由执行层发送。
+        """
+        from module.campaign.navigation.barrier_navigation import curtains
+        from module.campaign.navigation.camera_navigation import (
+            DIRECT_CLICK_MIN, FIELD_BOUNDS, field_chart, inside, target_projection,
+        )
+        from module.campaign.navigation.movement_feedback import resolve_anchor
+        from module.campaign.scouting import scout_advance_point, scout_focus
+
+        self.localized_report = None
+        observation = self.observe()
+        if (observation.get('player_roi') is None or observation.get('status') != 'accepted'
+                or observation.get('position_kind') != 'squad' or observation.get('squad_source') == 'known'):
+            return None
+        squad = np.asarray(observation['position'], float)
+        goto.map_close(self.win)
+        field = self.win.client()
+        self.identity(field)
+        self.check_collectible(field)
+        try:
+            anchor = resolve_anchor(self, field, observation, allow_scene=False)
+            chart = field_chart(self.localizer, observation, anchor)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        field = self.win.client()
+        self.identity(field)
+        self.check_collectible(field)
+        fresh = self.observe_frame(field, known_squad=squad)
+        if fresh['localization'] != 'accepted' or curtains(fresh):
+            return None
+        state, cut = self.owner.state, self.owner.cut
+        state.update(fresh, advance=False)
+        cut.update(state.blocking())
+        current = scout_focus(state, cut, squad, include_unavailable=True, goal=goal)
+        if current is None or current['id'] != pending['id']:
+            return None
+        point = scout_advance_point(state, cut, squad, goal, current)
+        if point is None:
+            return None
+        try:
+            roi, click = target_projection(chart, observation, point)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        margin = ENEMY_VIEW_MARGIN
+        left, top, right, bottom = EXPANDED_ROI
+        bounds = (margin, margin, right - left - margin, bottom - top - margin)
+        coverage = observation.get('coverage_bounds')
+        anchor_depth = float(chart[2] @ [*observation['player_roi'], 1.])
+        landing_depth = float(chart[2] @ [*roi, 1.])
+        if (not inside(roi, bounds) or (coverage is not None and not inside(roi, coverage))
+                or anchor_depth * landing_depth <= 0 or not inside(click, FIELD_BOUNDS)
+                or np.linalg.norm(click - anchor) < DIRECT_CLICK_MIN):
+            return None
+        return observation, point, click
+
     def confirm_barriers(self, snapshot):
         """只平移镜头确认当前可见光幕，返回已有小队坐标与新视口配准，不发送地面点击。"""
         from module.campaign.navigation.barrier_navigation import confirm_visible
@@ -1273,6 +1333,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         center = np.array([(left + right) / 2, (top + bottom) / 2])
         half = np.asarray(direction, float) * distance / 2
         self.check()
+        field = self.win.client()
+        self.identity(field)
+        if not self.owner.minimap_expanded(field):
+            raise WindowChanged('拖动前未确认展开地图面板。')
         base = np.asarray(self.win.client_origin(), float) + center
         start, end = np.rint(base - half).astype(int), np.rint(base + half).astype(int)
         self.win.handler.mouse_swipe(tuple(start.tolist()), tuple(end.tolist()))
@@ -1442,7 +1506,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """按面板像素向量发送一次展开地图拖动，返回实际发送的偏移；过短不拖动返回 None。
 
         停稳等待随拖动长度伸缩：实测 300 像素长拖后地图惯性可超过 2 秒，固定等待不够。
-        拖动前检查停止与窗口。
+        拖动前复核当前帧的场景及展开态，避免面板收起后把拖动发给场景。
         """
         offset = np.asarray(offset, float)
         length = float(np.linalg.norm(offset))
@@ -1451,6 +1515,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         # 地图内容跟手移动：从 center - v/2 拖到 center + v/2，落点正好挪到面板中心。
         offset = offset * min(1., SCOUT_DRAG_MAX / length)
         self.check()
+        field = self.win.client()
+        self.identity(field)
+        if not self.owner.minimap_expanded(field):
+            raise WindowChanged('拖动前未确认展开地图面板。')
         left, top, right, bottom = EXPANDED_ROI
         center = np.array([(right - left) / 2, (bottom - top) / 2])
         base = np.asarray(self.win.client_origin(), float) + [left, top] + center
