@@ -382,7 +382,12 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """
         key = (goal['kind'], goal['id'])
         if key not in self.movement_progress:
-            self.movement_progress[key] = MovementProgress(target)
+            route_goal = self.owner.state.route_goal
+            destination = None
+            if (goal['kind'] == 'advance' and goal.get('reason') == 'advance_on_route'
+                    and route_goal is not None and route_goal['id'] == goal.get('for_target')):
+                destination = (route_goal['id'], tuple(route_goal['position']))
+            self.movement_progress[key] = MovementProgress(target, destination=destination)
         self.active_movement_progress = self.movement_progress[key]
 
     def complete_move_target(self, goal):
@@ -410,8 +415,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         score = observation.get('iou')
         if score is None or not np.isfinite(score):
             return
+        route_goal = self.owner.state.route_goal
+        destination = (route_goal['id'], tuple(route_goal['position'])) if route_goal is not None else None
         try:
-            result = progress.observe(observation['position'])
+            result = progress.observe(observation['position'], current_cut=self.owner.cut, destination=destination)
         except NavigationStalled:
             self.record('movement_progress', **progress.last_result)
             raise
@@ -419,6 +426,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             self.record('movement_progress', **result)
             logger.info(f"移动路线进展：阶段 {result['stage']}，剩余路程 {result['remaining']} 地图像素，"
                         f"有效推进 {result['progressed']}，连续无进展 {result['failures']} 次。")
+        return result
 
     def popup(self, field):
         """战斗闸门：弹窗、战斗中、结算与可跳过剧情都抛给执行层，接管之内放行按钮点击。
