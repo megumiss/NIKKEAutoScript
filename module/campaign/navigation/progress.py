@@ -16,7 +16,10 @@ class NavigationStalled(RuntimeError):
 
 
 def continues_toward_destination(cut, start, observed_waypoint, position, destination):
-    """比较出发、经过路点和停稳三个实测位置到同一目的地的道路距离。"""
+    """比较出发、经过路点和停稳位置的剩余路程，确认通过后继续朝原目的地推进。
+
+    通过路点已由移动中的实测帧确认。这里的寻路结果仅用来比较距离。
+    """
     before = route_path(cut, start, destination)
     at_waypoint = route_path(cut, observed_waypoint, destination)
     after = route_path(cut, position, destination)
@@ -90,6 +93,9 @@ class MovementProgress:
             self.circles = circles
             self.checkpoint = checkpoint
             self.best_remaining = remaining
+            # 新的路网或绕行阶段不能复用上一条实际移动的经过证据，即使新计划尚未发送。
+            self.sent_start = None
+            self.observed_waypoint = None
         self.planned_start = position.copy() if self.destination is not None and not circles else None
 
     def replan_after_barrier(self, road):
