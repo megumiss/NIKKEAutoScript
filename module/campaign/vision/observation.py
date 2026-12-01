@@ -10,6 +10,7 @@ from module.campaign.vision.minimap import map_visible, minimap_control_visible
 from module.campaign.vision.frame import EXPANDED_ROI as EXPANDED_ROI, frame_inputs, observation_frame
 from module.campaign.vision.matching import (ACCEPT_COARSE_MARGIN, ACCEPT_PARAMETER_SPREAD_PX,
                                              ACCEPT_ROAD_IOU, MapMatcher)
+from module.campaign.vision.expanded_registration import match_expanded_panel
 from module.campaign.vision.barriers import affine_project, project_barriers, scene_anchor
 from module.campaign.map.map_state import StaticMap
 from module.campaign.map.catalog import chapter_map
@@ -65,16 +66,19 @@ class CampaignObserver:
             return (icon[:, :, 2] < 130).mean() > 0.5
         return False
 
-    def observe(self, image, identity, captured_at=None, objects=True, expected_squad=None, known_squad=None):
+    def observe(self, image, identity, captured_at=None, objects=True, expected_squad=None, known_squad=None,
+                *, expanded_retry=None):
         """在一个截图作用域内生成完整观测，所有消费者共享场景和当前小地图的原始推理。
 
         模式由本帧确定，缩略与展开互斥；异常退出也清理作用域，不能把结果交给下一帧。
-        其余定位、对象筛选与已知小队参数保持原语义。
+        expanded_retry 是同一展开面板上一帧和单次拖动向量，只在本帧为展开时用于复核。
         """
         with observation_frame(image) as inputs:
-            return self._observe(inputs.image, identity, captured_at, objects, expected_squad, known_squad)
+            return self._observe(inputs.image, identity, captured_at, objects, expected_squad, known_squad,
+                                 expanded_retry)
 
-    def _observe(self, image, identity, captured_at=None, objects=True, expected_squad=None, known_squad=None):
+    def _observe(self, image, identity, captured_at=None, objects=True, expected_squad=None,
+                 known_squad=None, expanded_retry=None):
         """观测一帧 1776×999 BGR 客户区截图，返回界面与导航共用的章节快照。
 
         identity 是已确认的（章节号, 难度）；章节变化会丢掉地图缓存并重新加载，加载失败只告警，
@@ -160,6 +164,8 @@ class CampaignObserver:
                     road, valid, player = expanded_minimap_masks(panel)
                 options = ({'expected_position': expected_squad}
                            if mode == 'expanded' and expected_squad is not None else {})
+            if mode == 'expanded' and expanded_retry is not None:
+                options['expanded_retry'] = expanded_retry
             registration = self.locate(snapshot, chapter, panel, road, valid, player, enemies, **options)
             # 屏障投影链（barriers.scene_chart）按「紧凑面板 × a 后钉在展开 ROI 中心」标定，
             # 而展开形态的面板是原始展开 ROI 的坐标系，与那套标定不同源，
@@ -221,7 +227,7 @@ class CampaignObserver:
         return players, enemies
 
     def locate(self, snapshot, chapter, panel, road, valid, player, markers, expected_position=None,
-               known_squad=None):
+               known_squad=None, *, expanded_retry=None):
         """对一份已裁好的小地图面板做底图配准并把结果写进快照。
 
         panel/road/valid/player/markers 必须同属这一份面板的像素坐标系（紧凑与展开形态各调一次），
@@ -229,16 +235,18 @@ class CampaignObserver:
         锚点并返回该锚点；未被接受（判据不足或小队投影越界）时按原因去重告警并返回 None，
         调用方据此决定是否换形态重试。
         expected_position 仅约束当前实测圆环的底图位置，不改变道路接受阈值。
+        expanded_retry 只用于复核原始展开面板，返回的坐标、标记和范围仍来自当前帧。
         known_squad 模式中的 player 是面板视口种子，不代表小队；配准不施加小队坐标约束，
         小队坐标由调用方提供，viewport、敌人及覆盖均由当前面板的独立配准生成。两种模式都
         验证实际小队属于静态路网，不能将图内但道路外的坐标标为 accepted；视口中心可在道路外。
         """
-        options = {'expected_position': expected_position} if expected_position is not None else {}
-        result = self.matcher.match_panel(panel, road, valid, player, **options)
+        result = match_expanded_panel(self.matcher, panel, road, valid, player, expected_position=expected_position,
+                                      retry=expanded_retry, locate_player=known_squad is None)
         snapshot['localization'] = result['status']
         snapshot['localization_diagnostics'] = {
-            name: result[name] for name in ('road_iou', 'coarse_margin', 'parameter_spread_px', 'anchor_error')
-            if name in result}
+            name: value for name, value in result.items()
+            if name in ('road_iou', 'coarse_margin', 'parameter_spread_px', 'anchor_error')
+            or name.startswith('cross_frame_')}
         if result['status'] != 'accepted':
             failed = [name for name, passed in
                       (('road_iou', result['road_iou'] >= ACCEPT_ROAD_IOU),
