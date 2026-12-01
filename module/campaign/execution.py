@@ -601,7 +601,7 @@ class CampaignExecutor:
         step = dict(kind='advance', id=f"scout-advance-{destination['id']}", position=point.tolist(),
                     for_target=destination['id'], reason='advance_on_route')
         self.session.begin_target('position')
-        self.session.begin_move_target(step, destination['position'])
+        self.session.begin_move_target(destination, destination['position'])
         progress = self.session.active_movement_progress
         self.session.review_move_progress(observation)
         if progress.pending:
@@ -616,8 +616,6 @@ class CampaignExecutor:
         self.session.review_move_progress(self.session.observe())
         if progress.pending:
             raise RuntimeError('侦察短移停稳后未取得可信的小队位置。')
-        if progress.last_result is not None and progress.last_result['progressed']:
-            self.session.complete_move_target(step)
         return True
 
     def terminal_region_enemies(self, squad):

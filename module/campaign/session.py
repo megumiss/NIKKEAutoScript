@@ -719,7 +719,8 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
     def plan_scout_advance(self, goal, pending):
         """重新实测小队与道路，只有可见的已确认路段才产生一个侦察短移落点。
 
-        侦察可能刚改变过镜头，使用本次展开报告和静止箭头；过期疑点、光幕或投影出界时留在原地。
+        侦察可能刚改变过镜头，使用本次展开报告和静止箭头，并用采样后新帧复核道路和敌情。
+        过期疑点、光幕或投影出界时留在原地。
         返回定位、底图落点和客户区落点，地面输入由执行层发送。
         """
         from module.campaign.navigation.barrier_navigation import curtains
@@ -735,21 +736,31 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
                 or observation.get('position_kind') != 'squad' or observation.get('squad_source') == 'known'):
             return None
         squad = np.asarray(observation['position'], float)
-        state, cut = self.owner.state, self.owner.cut
-        current = scout_focus(state, cut, squad, include_unavailable=True, goal=goal)
-        point = None if current is None or current['id'] != pending['id'] else scout_advance_point(
-            state, cut, squad, goal, current)
         goto.map_close(self.win)
-        if point is None:
+        field = self.win.client()
+        self.identity(field)
+        self.check_collectible(field)
+        try:
+            anchor = resolve_anchor(self, field, observation, allow_scene=False)
+            chart = field_chart(self.localizer, observation, anchor)
+        except (ValueError, np.linalg.LinAlgError):
             return None
         field = self.win.client()
         self.identity(field)
         self.check_collectible(field)
-        if curtains(self.observe_frame(field, known_squad=squad)):
+        fresh = self.observe_frame(field, known_squad=squad)
+        if fresh['localization'] != 'accepted' or curtains(fresh):
+            return None
+        state, cut = self.owner.state, self.owner.cut
+        state.update(fresh, advance=False)
+        cut.update(state.blocking())
+        current = scout_focus(state, cut, squad, include_unavailable=True, goal=goal)
+        if current is None or current['id'] != pending['id']:
+            return None
+        point = scout_advance_point(state, cut, squad, goal, current)
+        if point is None:
             return None
         try:
-            anchor = resolve_anchor(self, field, observation, allow_scene=False)
-            chart = field_chart(self.localizer, observation, anchor)
             roi, click = target_projection(chart, observation, point)
         except (ValueError, np.linalg.LinAlgError):
             return None
