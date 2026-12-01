@@ -397,7 +397,8 @@ class CampaignExecutor:
         except (RuntimeError, ValueError) as exc:
             self.session.identity(self.session.win.client())
             self.owner.state.execution_target = None
-            if self.purpose == 'story' and isinstance(exc, CameraPlanningStalled):
+            if isinstance(exc, CameraPlanningStalled) and self.purpose == 'story':
+                # 紧凑规划及展开重试都无地面落点时，由主循环统一执行限次恢复。
                 raise
             if kind == 'mechanism' and isinstance(exc, SquadOffscreen):
                 self.complete_mechanism(goal)

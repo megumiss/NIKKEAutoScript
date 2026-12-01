@@ -36,8 +36,11 @@ class CameraRegistrationError(ValueError):
     """展开道路配准未通过；仅用于区分可报告的视觉失败与不能捕获的窗口、取消及输入异常。"""
 
 
-class CameraPlanningStalled(ValueError):
-    """镜头拖动预算耗尽或无法继续平移，本次规划未产生地面落点。"""
+class CameraPlanningStalled(RuntimeError):
+    """镜头拖动预算耗尽或无法继续平移，本次规划未产生地面落点。
+
+    附近候选和定位恢复短移用 ValueError 跳过无效落点，镜头停滞需直接交给主线恢复流程。
+    """
 
 
 class SquadOffscreen(RuntimeError):

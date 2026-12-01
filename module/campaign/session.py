@@ -831,6 +831,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         闭环更新起点。窗口、弹窗和路线停滞异常不捕获，也不补发清理输入。
         纯镜头找敌人后的已知起点不进入实时小队定位回退；规划器在首拖前独立建立视野校正基准，
         仍不足以规划时直接停止，不以旧小队坐标替代镜头位置。
+        展开重试仍只有镜头停滞时保留对应异常，展开阶段发现的道路不可达等错误照常上报。
         enemy_kind 传递原目标类型，Boss 脚圈辅助不得关联成普通敌人。
         """
         from module.campaign.navigation.barrier_navigation import BarrierUnconfirmed, curtains
@@ -866,7 +867,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             enemy_assist = False
         try:
             click = super().plan(observation, target, enemy_assist=enemy_assist, **options)
-        except ValueError as exc:
+        except (ValueError, CameraPlanningStalled) as exc:
             if observation.get('squad_source') == 'known':
                 if isinstance(exc, CameraPlanningStalled):
                     raise
