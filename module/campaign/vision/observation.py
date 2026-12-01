@@ -96,10 +96,16 @@ class CampaignObserver:
                         barriers=[], blocks=[], mechanisms=[], barriers_observed=False, barrier_checks=[],
                         offscreen=None, viewport=None, roi_to_map=None,
                         objects_observed=False, story_markers=[], minimap_closed=self.minimap_closed(image))
+        mode, panel = self.minimap_mode_and_panel(image)
         if objects:
             detected = self.observe_objects(image)
             snapshot['objects'] = detected or []
             snapshot['objects_observed'] = detected is not None
+            if mode == 'expanded':
+                left, top, right, bottom = EXPANDED_ROI
+                snapshot['objects'] = [item for item in snapshot['objects']
+                                       if not (left <= item['position'][0] < right
+                                               and top <= item['position'][1] < bottom)]
         snapshot['offscreen'] = self.observe_offscreen(image)
         if chapter != self.chapter:
             self.chapter, self.map_info, self.matcher = chapter, None, None
@@ -111,7 +117,6 @@ class CampaignObserver:
             except (OSError, ValueError, KeyError) as exc:
                 logger.warning(f'第 {chapter} 章地图资源不可用，无法定位：{exc}')
         snapshot['map'] = self.map_info
-        mode, panel = self.minimap_mode_and_panel(image)
         if mode is None:
             return snapshot
         if objects:
