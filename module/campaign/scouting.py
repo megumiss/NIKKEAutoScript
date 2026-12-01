@@ -10,11 +10,51 @@ from scipy.sparse.csgraph import dijkstra
 
 from module.campaign.goals import nearest_enemy
 from module.campaign.map.map_state import GRID
-from module.campaign.route_planning import route_enemy, route_enemy_candidates, route_path
+from module.campaign.navigation.controls import SQUAD_REACH
+from module.campaign.navigation.ex_bypass import EX_ASSOCIATION_LIMIT, segment_clear
+from module.campaign.route_planning import ADVANCE_DISTANCE, route_enemy, route_enemy_candidates, route_path
 from module.campaign.run_state import OBSERVED_CELL
 
 # 一个已观测粗格每边包含的 8 像素路网格数。
 CELLS = OBSERVED_CELL // GRID
+
+
+def scout_advance_point(state, cut, squad, goal, focus):
+    """在待复核道路之前选取一段已检查敌情、可直线通过的路面。
+
+    只使用既定主线目标及当前切开图。落点与待查格和原目标均留出到点半径。
+    A* 前段和实际直线都需要覆盖，并且不能接近已确认敌人、EX 或未复核的历史线索。
+    """
+    if (goal is None or focus.get('source') != 'route_road'
+            or goal['kind'] not in ('advance', 'enemy', 'story')
+            or (goal['kind'] == 'enemy' and goal.get('enemy_kind', 'normal') != 'normal')
+            or state.is_unavailable(focus['id'])):
+        return None
+    route = route_path(cut, squad, goal['position'])
+    if route is None:
+        return None
+    path, distances = route
+    limit = min(ADVANCE_DISTANCE / 2, focus['distance'] - SQUAD_REACH, distances[-1] - SQUAD_REACH)
+    indices = np.flatnonzero((distances >= 2 * SQUAD_REACH) & (distances <= limit))
+    enemies = state.confirmed_enemies() + state.enemy_hints()
+    for index in indices[::-1]:
+        point = path[index]
+        span = float(np.linalg.norm(point - squad))
+        if (span < 2 * SQUAD_REACH or np.linalg.norm(point - focus['position']) <= SQUAD_REACH
+                or not segment_clear(cut.road, squad, point)):
+            continue
+        prefix = path[:index + 1]
+        midpoints = (prefix[:-1] + prefix[1:]) / 2
+        line = np.linspace(squad, point, int(np.ceil(2 * span)) + 1)
+        if not all(state.is_enemy_observed(sample) for sample in np.vstack((prefix, midpoints, line))):
+            continue
+        if any(distance <= length + (EX_ASSOCIATION_LIMIT if enemy['kind'] == 'ex' else SQUAD_REACH)
+               for segment, steps, length in ((prefix, distances[:index + 1], distances[index]),
+                                              (line, np.linspace(0., span, len(line)), span))
+               for distance, enemy in route_enemy_candidates(cut, squad, point, segment, steps, enemies)):
+            continue
+        return point
+    return None
 
 
 def walking_field(cut, squad):

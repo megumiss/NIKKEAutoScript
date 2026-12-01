@@ -17,7 +17,7 @@ from module.campaign.navigation.session import NavigationSession
 from module.campaign.report import (ANCHOR_METHODS, ANCHOR_RESULTS, BATTLE_STATES, CAMERA_TRACKING,
                                     CORRECTION_REASONS, LOCALIZATION, MINIMAP_MODES, MOVE_STATES,
                                     NAVIGATION_METHODS, POSITION_KINDS, label, points_text)
-from module.campaign.run_state import MAX_FAILURES, describe_changes, located
+from module.campaign.run_state import ENEMY_VIEW_MARGIN, MAX_FAILURES, describe_changes, located
 from module.campaign.timing import Stopwatch
 from module.campaign.trace import CampaignTrace
 from module.campaign.navigation.ex_bypass import ExBypass, ExBypassUnavailable
@@ -715,6 +715,55 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             self.wait_stopped()
             return target
         raise ValueError(f'附近道路均无法生成短移落点：{failure}')
+
+    def plan_scout_advance(self, goal, pending):
+        """重新实测小队与道路，只有可见的已确认路段才产生一个侦察短移落点。
+
+        侦察可能刚改变过镜头，使用本次展开报告和静止箭头；过期疑点、光幕或投影出界时留在原地。
+        返回定位、底图落点和客户区落点，地面输入由执行层发送。
+        """
+        from module.campaign.navigation.barrier_navigation import curtains
+        from module.campaign.navigation.camera_navigation import (
+            DIRECT_CLICK_MIN, FIELD_BOUNDS, field_chart, inside, target_projection,
+        )
+        from module.campaign.navigation.movement_feedback import resolve_anchor
+        from module.campaign.scouting import scout_advance_point, scout_focus
+
+        self.localized_report = None
+        observation = self.observe()
+        if (observation.get('player_roi') is None or observation.get('status') != 'accepted'
+                or observation.get('position_kind') != 'squad' or observation.get('squad_source') == 'known'):
+            return None
+        squad = np.asarray(observation['position'], float)
+        state, cut = self.owner.state, self.owner.cut
+        current = scout_focus(state, cut, squad, include_unavailable=True, goal=goal)
+        point = None if current is None or current['id'] != pending['id'] else scout_advance_point(
+            state, cut, squad, goal, current)
+        goto.map_close(self.win)
+        if point is None:
+            return None
+        field = self.win.client()
+        self.identity(field)
+        self.check_collectible(field)
+        if curtains(self.observe_frame(field, known_squad=squad)):
+            return None
+        try:
+            anchor = resolve_anchor(self, field, observation, allow_scene=False)
+            chart = field_chart(self.localizer, observation, anchor)
+            roi, click = target_projection(chart, observation, point)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        margin = ENEMY_VIEW_MARGIN
+        left, top, right, bottom = EXPANDED_ROI
+        bounds = (margin, margin, right - left - margin, bottom - top - margin)
+        coverage = observation.get('coverage_bounds')
+        anchor_depth = float(chart[2] @ [*observation['player_roi'], 1.])
+        landing_depth = float(chart[2] @ [*roi, 1.])
+        if (not inside(roi, bounds) or (coverage is not None and not inside(roi, coverage))
+                or anchor_depth * landing_depth <= 0 or not inside(click, FIELD_BOUNDS)
+                or np.linalg.norm(click - anchor) < DIRECT_CLICK_MIN):
+            return None
+        return observation, point, click
 
     def confirm_barriers(self, snapshot):
         """只平移镜头确认当前可见光幕，返回已有小队坐标与新视口配准，不发送地面点击。"""
