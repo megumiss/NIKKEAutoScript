@@ -9,7 +9,7 @@ from module.campaign.goals import describe, frontier_point, nearest_enemy, unobs
 from module.campaign.report import (BATTLE_OUTCOMES, BATTLE_STATES, EVIDENCE_KINDS, GOAL_KINDS, GOAL_REASONS,
                                     RESULT_STATES, label, points_text)
 from module.campaign.route_planning import planning_routes, route_path
-from module.campaign.scouting import scout_focus
+from module.campaign.scouting import scout_advance_point, scout_focus
 from module.campaign.session import DEFEAT_BACK_POINT, DEFEAT_RETRY_POINT, SETTLE_TAP_INTERVAL
 from module.campaign.navigation.progress import NavigationStalled
 from module.campaign.timing import Stopwatch
@@ -578,6 +578,45 @@ class CampaignExecutor:
             logger.info(f"侦察后目标 {goal_brief(goal)} 的前置道路仍待检查，"
                         f"继续同轮侦察：焦点 {self.scout_pending['id']}，剩余 {remaining} 屏。")
         return goal, snapshot
+
+    def advance_scout_frontier(self, goal, snapshot):
+        """单次短移到仍已确认的道路，停稳后重新进入普通侦察。
+
+        同一个最终目标沿用原有移动进展计数。本次只执行地面移动，不完成原目标或清除待查疑点。
+        """
+        pending = self.scout_pending
+        if (pending is None or self.purpose != 'story' or self.session.ex_bypass.obstacles or not located(snapshot)
+                or snapshot.get('squad') is None):
+            return False
+        state, cut = self.owner.state, self.owner.cut
+        if scout_advance_point(state, cut, np.asarray(snapshot['squad'], float), goal, pending) is None:
+            return False
+        planned = self.session.plan_scout_advance(goal, pending)
+        if planned is None:
+            return False
+        observation, point, click = planned
+        destination = state.route_goal
+        if destination is None or destination['id'] != goal.get('for_target'):
+            destination = goal
+        step = dict(kind='advance', id=f"scout-advance-{destination['id']}", position=point.tolist(),
+                    for_target=destination['id'], reason='advance_on_route')
+        self.session.begin_target('position')
+        self.session.begin_move_target(destination, destination['position'])
+        progress = self.session.active_movement_progress
+        self.session.review_move_progress(observation)
+        if progress.pending:
+            return False
+        self.session.prepare_move_progress(observation, point, click)
+        self.session.record('scout_frontier_advance', step=step, focus=pending, goal=goal, click=click.tolist())
+        logger.info(f"沿已确认道路短移到 {points_text(point)}，停稳后继续复核 {pending['id']}。")
+        state.execution_target = None
+        self.last_executed = step
+        self.session.move(click)
+        self.session.wait_stopped()
+        self.session.review_move_progress(self.session.observe())
+        if progress.pending:
+            raise RuntimeError('侦察短移停稳后未取得可信的小队位置。')
+        return True
 
     def terminal_region_enemies(self, squad):
         """返回当前连通分量内可处理的普通敌人，Boss 与 EX 不参与遗漏清扫。"""
@@ -1160,6 +1199,12 @@ class CampaignExecutor:
                             logger.warning(f"前置道路 {pending['id']} 累计 {failures} 次未能确认，停止推图并请求人工接管。")
                             return {'state': 'needs_review', 'reason': 'scouting_incomplete',
                                     'goal': goal, 'focus': pending}
+                        gestures = self.session.gestures
+                        if self.advance_scout_frontier(goal, snapshot):
+                            camera_options = {}
+                            continue
+                        if self.session.gestures != gestures:
+                            camera_options = {}
                         logger.info(f"前置道路尚未确认（{pending['id']}），小队保持原位，下一轮继续侦察。")
                         continue
                     if (goal is not None and goal['kind'] == 'enemy' and goal.get('enemy_kind') == 'boss'):
