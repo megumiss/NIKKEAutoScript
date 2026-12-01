@@ -30,7 +30,7 @@ def navigate(
     敌人模式仅在原目标附近有唯一小地图标记时启用两帧脚圈辅助；一次 navigate 至多辅助直点一次，
     附近试点始终保持原落点，不复用脚圈；辅助结果不会修改目标身份或战斗归属。
     enemy_kind 为 normal 或 boss，实时位置只从同类标记吸附；Boss 不读取旧的普通敌人列表。
-    主线传入 recover_camera_stall 时，候选试点的镜头停滞向上传给限次恢复。
+    主线传入 recover_camera_stall 时，首次镜头停滞及候选试点中同类异常向上传给限次恢复。
     """
     from module.campaign.navigation.camera_navigation import CameraPlanningStalled
     from module.campaign.navigation.controls import SQUAD_REACH
@@ -46,6 +46,10 @@ def navigate(
     if arrival_radius is None:
         arrival_radius = SQUAD_REACH
     target = np.asarray(target, float)
+    camera_options = {'recover_camera_stall': True} if recover_camera_stall else {}
+    plan_options = dict(camera_options)
+    if enemy_kind != 'normal':
+        plan_options['enemy_kind'] = enemy_kind
     clicks, near, stagnant, replans = 0, 0, 0, 0
     previous = None
     probes = None
@@ -73,9 +77,8 @@ def navigate(
                 raise
             if not localization_short_move:
                 localization_short_move = True
-                options = {'recover_camera_stall': True} if recover_camera_stall else {}
                 try:
-                    recovery_target = session.short_move_for_localization(**options)
+                    recovery_target = session.short_move_for_localization(**camera_options)
                 except (ValueError, CameraPlanningStalled) as recovery_error:
                     if recover_camera_stall and isinstance(recovery_error, CameraPlanningStalled):
                         raise
@@ -207,8 +210,7 @@ def navigate(
                     candidate = probes[probe_index]
                     probe_index += 1
                     try:
-                        options = {'enemy_kind': enemy_kind} if enemy_kind != 'normal' else {}
-                        click = session.plan(observation, candidate, **options)
+                        click = session.plan(observation, candidate, **plan_options)
                         break
                     except AnchorUnresolved:
                         raise
@@ -230,9 +232,7 @@ def navigate(
                 # 复用紧凑定位时远目标可能尚未入屏；只开放两帧验证，不拿旧记忆补造当前标记。
                 use_ring = (purpose == 'enemy' and not ring_attempted
                             and (len(markers) == 1 or (not markers and observation.get('minimap_mode') == 'compact')))
-                options = {'enemy_assist': True} if use_ring else {}
-                if enemy_kind != 'normal':
-                    options['enemy_kind'] = enemy_kind
+                options = dict(plan_options, enemy_assist=True) if use_ring else plan_options
                 click = session.plan(observation, approach, **options)
                 # 一次导航至多试一次脚圈：未触发后继续原有移动，不能让附近试点反复吸到同一脚圈。
                 if getattr(session, 'last_plan_enemy_ring', False) is True:
