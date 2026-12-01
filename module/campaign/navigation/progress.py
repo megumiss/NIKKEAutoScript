@@ -15,45 +15,12 @@ class NavigationStalled(RuntimeError):
     """同一目标连续真实移动未取得可靠路线进展，交执行层停止或按邻近光幕标注推定封锁。"""
 
 
-def close_to_route_end(cut, point, node):
-    """端点偏出底图道路时，只允许半格内、邻域唯一且未被切掉的道路。"""
-    if segment_clear(cut.road, point, node):
-        return True
-    radius = GRID // 2
-    x, y = np.rint(point).astype(int)
-    height, width = cut.road.shape
-    if (np.linalg.norm(point - node) > radius or not (0 <= x < width and 0 <= y < height)
-            or cut.chart.road[y, x]):
-        return False
-    window = cut.road[max(0, y - radius):y + radius + 1, max(0, x - radius):x + radius + 1]
-    return cv2.connectedComponents(window, connectivity=8)[0] == 2
-
-
-def passed_route_waypoint(cut, start, waypoint, position, destination):
-    """用本次起止实测位置复核是否经过路点，且沿当前路网缩短到原目的地的路程。
-
-    坐标使用底图像素。经过证据来自起点到停稳位置的道路，避免宽路上实际走线与远端 A* 不同。
-    路点必须通过连续路面贴合该段，越过后至少前进一个到点半径，且仍朝同一目的地取得进展。
-    从停稳位置续行时若要折回已走过的路段，不能据此前的路程下降判定通过。
-    """
-    travelled = route_path(cut, start, position)
-    if travelled is None:
-        return False
-    path, distances = travelled
-    if (not close_to_route_end(cut, start, path[0]) or not close_to_route_end(cut, position, path[-1])):
-        return False
-    gaps = np.linalg.norm(path - waypoint, axis=1)
-    index = int(np.argmin(gaps))
-    advance = distances[-1] - distances[index]
-    if (index == 0 or gaps[index] > GRID or not SQUAD_REACH <= advance <= ADVANCE_DISTANCE
-            or not segment_clear(cut.road, waypoint, path[index])):
-        return False
+def continues_toward_destination(cut, start, waypoint, position, destination):
+    """路点已经由移动中的实测帧确认，停稳位置还需要缩短去往同一目的地的道路距离。"""
     before = route_path(cut, start, destination)
     at_waypoint = route_path(cut, waypoint, destination)
     after = route_path(cut, position, destination)
     if before is None or at_waypoint is None or after is None:
-        return False
-    if not set(map(tuple, path[index:-1])).isdisjoint(map(tuple, after[0][1:])):
         return False
     return bool(before[1][-1] - after[1][-1] > SQUAD_REACH and at_waypoint[1][-1] - after[1][-1] > GRID)
 
@@ -84,6 +51,7 @@ class MovementProgress:
         self.destination = destination
         self.planned_start = None
         self.sent_start = None
+        self.waypoint_seen = False
 
     @staticmethod
     def remaining(road, position, target):
@@ -142,6 +110,19 @@ class MovementProgress:
         """成功发送与当前规划匹配的地面点击后，允许下一次可靠停稳定位检查一次进展。"""
         self.pending = self.road is not None
         self.sent_start = self.planned_start
+        self.waypoint_seen = False
+
+    def observe_waypoint(self, position):
+        """用地面点击后的真实小队帧确认经过路点附近，拒绝沿另一侧道路靠近的坐标。"""
+        if not self.pending or self.sent_start is None:
+            return False
+        position = np.asarray(position, float)
+        if (position.shape == (2,) and np.isfinite(position).all()
+                and np.linalg.norm(position - self.sent_start) > SQUAD_REACH
+                and np.linalg.norm(position - self.target) <= SQUAD_REACH
+                and segment_clear(self.road, position, self.target)):
+            self.waypoint_seen = True
+        return self.waypoint_seen
 
     def interrupt(self):
         """实际弹窗中断尚未走完的路段，不把途中位置记失败，也不清空已有失败历史。"""
@@ -154,7 +135,7 @@ class MovementProgress:
         已在目标到点范围内的有限触发试点交给原试点上限管理，不假装取得路线推进。
         达到既有 MAX_FAILURES 上限抛 NavigationStalled，拒绝下一次移动。
         尚未建立有效基准时明确报错，不把缺少历史路程当作一次推进或执行空值运算。
-        只有实际发送的中途路点点击，且当前道路和最终目的地与派发时一致，才复核越过路点。
+        越过路点须有移动中实测帧，而且当前道路和最终目的地与派发时一致。
         """
         if not self.pending:
             return None
@@ -177,10 +158,10 @@ class MovementProgress:
             else:
                 exited = True
         passed = (
-            self.sent_start is not None and destination is not None and self.destination == destination
-            and remaining is not None and remaining > SQUAD_REACH and current_cut is not None
+            self.waypoint_seen and destination is not None and self.destination == destination
+            and remaining is not None and SQUAD_REACH < remaining <= ADVANCE_DISTANCE and current_cut is not None
             and np.array_equal(current_cut.road, self.road)
-            and passed_route_waypoint(current_cut, self.sent_start, self.target, position, destination[1])
+            and continues_toward_destination(current_cut, self.sent_start, self.target, position, destination[1])
         )
         progressed = (passed or exited or (remaining is not None and previous - remaining > SQUAD_REACH)
                       or (remaining is not None and remaining <= SQUAD_REACH < previous))

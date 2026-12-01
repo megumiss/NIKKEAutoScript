@@ -2,6 +2,7 @@
 
 import sys
 import time
+from copy import copy
 from pathlib import Path
 
 import cv2
@@ -1001,13 +1002,32 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         普通移动和机关切镜共用道路停稳检测，不要求圆环连续出现或位置稳定。
         停稳后只识别一次圆环；不是唯一圆环时抛 SquadOffscreen，不重启等待、不追加移动，
         机关目标交已有中央光幕确认分支，其余目标交既有失败处理，不能据道路停稳推断到达。
+        对已发送的中途路点点击，用独立匹配缓存记录移动中的实测圆环。
         """
-        from module.campaign.navigation.camera_navigation import SquadOffscreen
+        from module.campaign.navigation.camera_navigation import SquadOffscreen, wait_for_squad
         from module.campaign.vision.frame import frame_inputs
-        from module.campaign.vision.perception import detect_markers
+        from module.campaign.vision.perception import detect_markers, minimap_masks
 
         watch = Stopwatch()
-        field = super().wait_stopped()
+        progress = self.active_movement_progress
+        observe_motion = None
+        if progress is not None and progress.pending and progress.sent_start is not None:
+            matcher = copy(self.compact_matcher)
+
+            def observe_motion(image):
+                """只从本帧圆环和通过的紧凑道路配准取得经过证据。"""
+                try:
+                    panel, road, valid, player = minimap_masks(image)
+                    report = matcher.match_panel(panel, road, valid, player)
+                except (ValueError, cv2.error):
+                    return False
+                if report['status'] != 'accepted' or not progress.observe_waypoint(report['position']):
+                    return False
+                self.record('waypoint_observed_in_motion', waypoint=progress.target.tolist(),
+                            position=report['position'])
+                return True
+
+        field = wait_for_squad(self, observe_motion=observe_motion)
         logger.info(f'停稳等待结束（小地图道路已稳定），耗时 {watch}')
         players, _ = detect_markers(frame_inputs(field).compact, np.eye(3), mode='compact')
         if len(players) != 1:
