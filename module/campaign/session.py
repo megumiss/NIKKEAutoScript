@@ -834,6 +834,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         enemy_kind 传递原目标类型，Boss 脚圈辅助不得关联成普通敌人。
         """
         from module.campaign.navigation.barrier_navigation import BarrierUnconfirmed, curtains
+        from module.campaign.navigation.camera_navigation import CameraPlanningStalled
         self.planned_enemy_click = None
         self.planned_movement_click = None
         options = {'enemy_kind': enemy_kind} if enemy_kind != 'normal' else {}
@@ -867,6 +868,8 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             click = super().plan(observation, target, enemy_assist=enemy_assist, **options)
         except ValueError as exc:
             if observation.get('squad_source') == 'known':
+                if isinstance(exc, CameraPlanningStalled):
+                    raise
                 raise RuntimeError(f'当前镜头无法完成移动规划：{exc}；停止执行，不重新寻找小队圆环。') from exc
             if observation.get('minimap_mode') != 'compact':
                 raise

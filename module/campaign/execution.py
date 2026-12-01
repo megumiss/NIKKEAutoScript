@@ -18,7 +18,7 @@ from module.campaign.window import WindowChanged
 from module.base.timer import Timer
 from module.campaign.navigation.movement import navigate
 from module.campaign.navigation.ex_bypass import ExBypassUnavailable
-from module.campaign.navigation.camera_navigation import SquadOffscreen, wait_for_squad
+from module.campaign.navigation.camera_navigation import CameraPlanningStalled, SquadOffscreen, wait_for_squad
 from module.campaign.navigation.movement_feedback import ClickUnconfirmed, TargetTriggered
 from module.campaign.navigation.recovery import centered, centering_frame
 from module.campaign.navigation.story_navigation import (
@@ -334,6 +334,7 @@ class CampaignExecutor:
 
         导航报错与战斗弹窗可能前后脚出现，记目标失败前必须重查当前画面；确认为战斗时
         直接交既有接管链路，保留未完成目标，避免战后把机关等位置目标误当成已失败而跳过。
+        镜头拖动停滞时只消耗主线恢复次数，保留执行目标原有的移动失败记录。
         电梯只以入口建立步行进展基准，跨区域出口由共享闭环独立确认，不作为步行路程目标。
         派发与结束各一行，带上落点、预计距离、移动次数、本目标消耗的输入次数与耗时：
         同一个目标在共享闭环里会打十几行进度，这两行是把它们括起来的边界。
@@ -396,6 +397,8 @@ class CampaignExecutor:
         except (RuntimeError, ValueError) as exc:
             self.session.identity(self.session.win.client())
             self.owner.state.execution_target = None
+            if self.purpose == 'story' and isinstance(exc, CameraPlanningStalled):
+                raise
             if kind == 'mechanism' and isinstance(exc, SquadOffscreen):
                 self.complete_mechanism(goal)
                 return
