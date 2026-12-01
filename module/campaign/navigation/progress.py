@@ -15,10 +15,10 @@ class NavigationStalled(RuntimeError):
     """同一目标连续真实移动未取得可靠路线进展，交执行层停止或按邻近光幕标注推定封锁。"""
 
 
-def continues_toward_destination(cut, start, waypoint, position, destination):
-    """路点已经由移动中的实测帧确认，停稳位置还需要缩短去往同一目的地的道路距离。"""
+def continues_toward_destination(cut, start, observed_waypoint, position, destination):
+    """比较出发、经过路点和停稳三个实测位置到同一目的地的道路距离。"""
     before = route_path(cut, start, destination)
-    at_waypoint = route_path(cut, waypoint, destination)
+    at_waypoint = route_path(cut, observed_waypoint, destination)
     after = route_path(cut, position, destination)
     if before is None or at_waypoint is None or after is None:
         return False
@@ -51,7 +51,7 @@ class MovementProgress:
         self.destination = destination
         self.planned_start = None
         self.sent_start = None
-        self.waypoint_seen = False
+        self.observed_waypoint = None
 
     @staticmethod
     def remaining(road, position, target):
@@ -110,19 +110,19 @@ class MovementProgress:
         """成功发送与当前规划匹配的地面点击后，允许下一次可靠停稳定位检查一次进展。"""
         self.pending = self.road is not None
         self.sent_start = self.planned_start
-        self.waypoint_seen = False
+        self.observed_waypoint = None
 
     def observe_waypoint(self, position):
         """用地面点击后的真实小队帧确认经过路点附近，拒绝沿另一侧道路靠近的坐标。"""
         if not self.pending or self.sent_start is None:
             return False
         position = np.asarray(position, float)
-        if (position.shape == (2,) and np.isfinite(position).all()
+        if (self.observed_waypoint is None and position.shape == (2,) and np.isfinite(position).all()
                 and np.linalg.norm(position - self.sent_start) > SQUAD_REACH
                 and np.linalg.norm(position - self.target) <= SQUAD_REACH
                 and segment_clear(self.road, position, self.target)):
-            self.waypoint_seen = True
-        return self.waypoint_seen
+            self.observed_waypoint = position.copy()
+        return self.observed_waypoint is not None
 
     def interrupt(self):
         """实际弹窗中断尚未走完的路段，不把途中位置记失败，也不清空已有失败历史。"""
@@ -158,10 +158,11 @@ class MovementProgress:
             else:
                 exited = True
         passed = (
-            self.waypoint_seen and destination is not None and self.destination == destination
+            self.observed_waypoint is not None and destination is not None and self.destination == destination
             and remaining is not None and SQUAD_REACH < remaining <= ADVANCE_DISTANCE and current_cut is not None
             and np.array_equal(current_cut.road, self.road)
-            and continues_toward_destination(current_cut, self.sent_start, self.target, position, destination[1])
+            and continues_toward_destination(
+                current_cut, self.sent_start, self.observed_waypoint, position, destination[1])
         )
         progressed = (passed or exited or (remaining is not None and previous - remaining > SQUAD_REACH)
                       or (remaining is not None and remaining <= SQUAD_REACH < previous))
