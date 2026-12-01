@@ -10,7 +10,7 @@ LOCALIZATION_FAILURE_LIMIT = 3
 
 def navigate(
     session, target, emit, max_moves=24, arrival_radius=None, required_near=3, purpose='position', elevators=None,
-    enemy_kind='normal'
+    enemy_kind='normal', *, recover_camera_stall=False
 ):
     """有限步执行并重新定位，连续三次近点观测才算到达，无进展或移动次数耗尽明确失败。
 
@@ -30,7 +30,9 @@ def navigate(
     敌人模式仅在原目标附近有唯一小地图标记时启用两帧脚圈辅助；一次 navigate 至多辅助直点一次，
     附近试点始终保持原落点，不复用脚圈；辅助结果不会修改目标身份或战斗归属。
     enemy_kind 为 normal 或 boss，实时位置只从同类标记吸附；Boss 不读取旧的普通敌人列表。
+    主线传入 recover_camera_stall 时，候选试点的镜头停滞向上传给限次恢复。
     """
+    from module.campaign.navigation.camera_navigation import CameraPlanningStalled
     from module.campaign.navigation.controls import SQUAD_REACH
     from module.campaign.navigation.movement_feedback import (
         AnchorUnresolved,
@@ -71,9 +73,12 @@ def navigate(
                 raise
             if not localization_short_move:
                 localization_short_move = True
+                options = {'recover_camera_stall': True} if recover_camera_stall else {}
                 try:
-                    recovery_target = session.short_move_for_localization()
-                except ValueError as recovery_error:
+                    recovery_target = session.short_move_for_localization(**options)
+                except (ValueError, CameraPlanningStalled) as recovery_error:
+                    if recover_camera_stall and isinstance(recovery_error, CameraPlanningStalled):
+                        raise
                     emit(message=f'定位恢复短移不可用：{recovery_error}；继续重新定位。')
                 else:
                     clicks += 1
@@ -207,7 +212,9 @@ def navigate(
                         break
                     except AnchorUnresolved:
                         raise
-                    except ValueError as exc:
+                    except (ValueError, CameraPlanningStalled) as exc:
+                        if recover_camera_stall and isinstance(exc, CameraPlanningStalled):
+                            raise
                         emit(message=f'附近落点不可用：{exc}')
                 if click is None:
                     session.finish_view()

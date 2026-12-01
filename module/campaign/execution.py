@@ -347,6 +347,8 @@ class CampaignExecutor:
             self.session.target_inputs = self.interrupted_inputs
         target = goal['position']
         kwargs = dict(max_moves=TARGET_MOVES, purpose=purpose)
+        if self.purpose == 'story':
+            kwargs['recover_camera_stall'] = True
         if kind == 'enemy' and goal.get('enemy_kind', 'normal') != 'normal':
             kwargs['enemy_kind'] = goal['enemy_kind']
         if kind == 'elevator':
