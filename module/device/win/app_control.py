@@ -11,6 +11,7 @@ from module.config.server import set_server
 from module.device.win.game_control import WinClient, Window
 from module.device.win.login import Login
 from module.device.win.vdd import vdd_auto_start, vdd_auto_stop, vdd_find_screen_n
+from module.device.win.window_restore import restore_window_state, save_window_state
 from module.device.win.world import set_game_world
 from module.exception import AccountError, RequestHumanTakeover
 from module.logger import logger
@@ -126,6 +127,13 @@ class AppControl(WinClient, Login):
         # （回填只作用于内存，不落盘）
         vdd_auto_started = False
         try:
+            # 游戏若已在运行，在虚拟屏或旋转屏幕改变显示拓扑前先记录原始窗口矩形
+            if self.config.PCClient_AutoRestoreResolution:
+                self.current_window = self.game
+                existing_hwnd = self.find_program_window()
+                if existing_hwnd:
+                    save_window_state(self.config.config_name, existing_hwnd, self.target_resolution)
+
             if self.config.Vdd_VddScreen:
                 if self.config.Vdd_VddAutoManage:
                     screen_n = vdd_auto_start(self.config, self.target_resolution)
@@ -169,6 +177,14 @@ class AppControl(WinClient, Login):
                     logger.warning(
                         'Failed to clean up auto-managed VDD after device initialization failed: '
                         f'{cleanup_error}'
+                    )
+            if self.config.PCClient_AutoRestoreResolution:
+                try:
+                    restore_window_state(self.config.config_name)
+                except Exception as restore_error:
+                    logger.warning(
+                        'Failed to restore game window geometry after device initialization failed: '
+                        f'{restore_error}'
                     )
             raise
 
@@ -232,6 +248,8 @@ class AppControl(WinClient, Login):
                 # 检查是否已进入游戏
                 if self.switch_to_program():
                     logger.info('Game is already running, verifying resolution')
+                    if self.config.PCClient_AutoRestoreResolution:
+                        save_window_state(self.config.config_name, self.get_current_window_hwnd(), (width, height))
                     self.ensure_resolution(
                         self.config.PCClient_ScreenNumber, width, height, self.config.PCClient_GameWindowPosition
                     )
@@ -265,6 +283,8 @@ class AppControl(WinClient, Login):
                     logger.error('Timeout while switching to game')
                     raise RequestHumanTakeover
                 # 设置游戏分辨率
+                if self.config.PCClient_AutoRestoreResolution:
+                    save_window_state(self.config.config_name, self.get_current_window_hwnd(), (width, height))
                 self.ensure_resolution(
                     self.config.PCClient_ScreenNumber, width, height, self.config.PCClient_GameWindowPosition
                 )

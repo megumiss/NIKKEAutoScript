@@ -279,22 +279,33 @@ class NikkeAutoScript:
 
     def _post_action(self):
         """
-        Perform post-task actions, such as restoring screen orientation and sound.
+        Perform post-task actions, such as restoring screen orientation, sound, and window geometry.
         """
         if 'device' not in self.__dict__ or self.config.Client_Platform != 'win':
             return
         if self.driver_control_required() and not self.driver_control_owned():
             return
+        display_changed = False
         # 还原屏幕方向
         if self.config.PCClient_ScreenRotate:
             self.device.screen_rotate(self.config.PCClient_ScreenNumber)
+            display_changed = True
         # 恢复声音
         if self.config.PCClient_DisableVoice:
             self.device.mute_window(False)
         # 自动管理 VDD 虚拟屏：任务结束后禁用
         if self.config.Vdd_VddScreen and self.config.Vdd_VddAutoManage:
             from module.device.win.vdd import vdd_auto_stop
+
             vdd_auto_stop(self.config)
+            display_changed = True
+        # 还原游戏窗口尺寸（须在屏幕方向与 VDD 拓扑恢复后执行）
+        if self.config.PCClient_AutoRestoreResolution:
+            if display_changed:
+                time.sleep(1.0)
+            from module.device.win.window_restore import restore_window_state
+
+            restore_window_state(self.config_name)
 
     def save_error_log(self):
         """
@@ -786,6 +797,9 @@ class NikkeAutoScript:
                 self.device.sleep(1)
                 if self.config.Client_Platform == 'win':
                     self.device.app_stop('Launcher')
+                    from module.device.win.window_restore import clear_window_state
+
+                    clear_window_state(self.config_name)
         elif method == 'goto_main':
             logger.info('Goto main page during wait')
             if 'device' in self.__dict__ and not self.is_independent_task(task):
@@ -798,7 +812,10 @@ class NikkeAutoScript:
             logger.info('Stay there during wait')
         release_resources()
         self._post_action()
-        if method == 'close_game' and self.config.Client_Platform == 'win':
+        # 窗口已还原或游戏已关闭时释放 device 缓存，下次定时唤醒会重新走 app_start 调整分辨率
+        if self.config.Client_Platform == 'win' and (
+            method == 'close_game' or self.config.PCClient_AutoRestoreResolution
+        ):
             del_cached_property(self, 'device')
         if method == 'run_script':
             from module.device.win.script_runner import run_script

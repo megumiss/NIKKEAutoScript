@@ -467,6 +467,7 @@ class ProcessManager:
             return
         if config.Client_Platform != 'win':
             return
+        display_changed = False
         if config.PCClient_ScreenRotate:
             # 实例进程被 kill，内存里回填的屏幕序号不会带过来；此刻 VDD 仍开着，
             # 先按 VddType 重新解析一次，解析失败时不能用旧序号旋转实体屏
@@ -487,14 +488,24 @@ class ProcessManager:
                 try:
                     from module.device.win.game_control import WinClient
                     WinClient.screen_rotate(screen_n)
+                    display_changed = True
                 except Exception as e:
                     logger.warning(f'Failed to restore screen orientation on stop: {e}')
         if config.Vdd_VddScreen and config.Vdd_VddAutoManage:
             try:
                 from module.device.win.vdd import vdd_auto_stop
                 vdd_auto_stop(config)
+                display_changed = True
             except Exception as e:
                 logger.warning(f'Failed to disable VDD screen on stop: {e}')
+        if config.PCClient_AutoRestoreResolution:
+            if display_changed:
+                time.sleep(1.0)
+            try:
+                from module.device.win.window_restore import restore_window_state
+                restore_window_state(self.config_name)
+            except Exception as e:
+                logger.warning(f'Failed to restore game window geometry on stop: {e}')
 
     def _thread_log_queue_handler(self) -> None:
         while self.alive:
