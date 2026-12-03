@@ -668,7 +668,7 @@ class EventStory(EventBase):
                     continue
 
                 # 点击区域跳转
-                if self.appear_then_click(FIELD_CHANGE, offset=30, interval=1):
+                if self.appear_then_click(FIELD_CHANGE, offset=(120, 30), interval=1):
                     continue
 
                 # 回到活动主页

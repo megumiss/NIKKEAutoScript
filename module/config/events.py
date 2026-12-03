@@ -8,6 +8,24 @@ story_part / story_difficulty 是无时间表时的当前阶段，不代表模�
 
 EVENTS = [
     {
+        "event_id": "event_20261203",
+        "event_name": "A.C.P.U.! HO HO HOLD IT!",
+        "event_type": 1,
+        "mini_game": False,
+        "mini_game_play": True,
+        "extend": False,
+        "story_part": "Story_1",
+        "story_difficulty": "Normal",
+        "story_schedule": {
+            "start_at": "2026-12-03T04:00:00+08:00",
+            "stages": [
+                "story_1_normal",
+                "story_2_normal",
+                "story_2_hard"
+            ]
+        },
+    },
+    {
         "event_id": "event_20261119",
         "event_name": "SKY ON THE ROCK",
         "event_type": 2,

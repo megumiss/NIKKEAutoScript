@@ -934,6 +934,26 @@
       "Storage": {}
     }
   },
+  "AutoMainStory": {
+    "CampaignSettings": {
+      "ResourceRepository": "https://github.com/megumiss/NIKKEAutoScriptResource",
+      "DebugMode": false,
+      "MissedEnemyScan": false
+    },
+    "Storage": {
+      "Storage": {}
+    }
+  },
+  "AutoMainCollectible": {
+    "CampaignSettings": {
+      "ResourceRepository": "https://github.com/megumiss/NIKKEAutoScriptResource",
+      "DebugMode": false,
+      "MissedEnemyScan": false
+    },
+    "Storage": {
+      "Storage": {}
+    }
+  },
   "AutoTower": {
     "AutoTower": {
       "Enable": true
@@ -976,26 +996,6 @@
   "ScreenRotate": {
     "ScreenRotate": {
       "Orientation": 0
-    },
-    "Storage": {
-      "Storage": {}
-    }
-  },
-  "AutoMainStory": {
-    "CampaignSettings": {
-      "ResourceRepository": "https://github.com/megumiss/NIKKEAutoScriptResource",
-      "DebugMode": false,
-      "MissedEnemyScan": false
-    },
-    "Storage": {
-      "Storage": {}
-    }
-  },
-  "AutoMainCollectible": {
-    "CampaignSettings": {
-      "ResourceRepository": "https://github.com/megumiss/NIKKEAutoScriptResource",
-      "DebugMode": false,
-      "MissedEnemyScan": false
     },
     "Storage": {
       "Storage": {}
