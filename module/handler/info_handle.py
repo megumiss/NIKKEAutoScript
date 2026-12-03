@@ -74,7 +74,11 @@ class InfoHandler(ModuleBase):
             return False
         self._last_login_reward_check = current_time
 
-        reward = self.appear_text(Langs.CLAIM_ALL) or self.appear_text(Langs.CLAIM_REWARD)
+        # 登录领奖按钮位于画面底部，局部识别可减少慢设备上的 OCR 耗时。
+        ocr_area = (0, 1000, 720, 1280)
+        reward = self.appear_text(Langs.CLAIM_ALL, area=ocr_area) or self.appear_text(
+            Langs.CLAIM_REWARD, area=ocr_area
+        )
         if not reward:
             return False
 

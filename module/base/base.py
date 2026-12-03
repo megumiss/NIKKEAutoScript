@@ -7,7 +7,7 @@ import numpy as np
 
 from module.base.button import Button
 from module.base.timer import Timer
-from module.base.utils import color_similar, float2str, get_color, point2str
+from module.base.utils import color_similar, crop, float2str, get_color, point2str
 from module.config.config import NikkeConfig
 from module.logger import logger
 from module.ocr.models import OCR_MODEL
@@ -285,7 +285,12 @@ class ModuleBase:
 
         return appear
 
-    def appear_text(self, text, threshold=0.7, interval=0, lang='ch') -> bool or tuple:
+    def appear_text(self, text, threshold=0.7, interval=0, lang='ch', area=None) -> bool or tuple:
+        """检测画面中的指定文本并返回其在原图中的中心坐标。
+
+        area 为可选的 (x1, y1, x2, y2) 裁剪区域，仅在识别前裁剪输入图像；
+        OCR 缓存按图像内容和区域隔离，避免全屏与局部识别结果混用。
+        """
         if interval:
             if text in self.interval_timer:
                 if self.interval_timer[text].limit != interval:
@@ -295,6 +300,10 @@ class ModuleBase:
             if not self.interval_timer[text].reached():
                 return False
 
+        if area is not None:
+            area = tuple(map(int, map(round, area)))
+        image = self.device.image if area is None else crop(self.device.image, area)
+
         # OCR 缓存
         if not hasattr(self, "_ocr_cache"):
             self._ocr_cache = {
@@ -302,7 +311,7 @@ class ModuleBase:
                 "last_result": None
             }
 
-        current_hash = hash(self.device.image.tobytes())
+        current_hash = (hash(image.tobytes()), area)
         if current_hash != self._ocr_cache["last_hash"]:
             # 重新 OCR
             ocr_instance = Ocr(
@@ -311,11 +320,13 @@ class ModuleBase:
                 model_type=self.config.Optimization_OcrModelType,
                 log_level=logging.DEBUG,
             )
-            self._ocr_cache["last_result"] = ocr_instance.ocr(self.device.image, direct_ocr=True)
+            self._ocr_cache["last_result"] = ocr_instance.ocr(image, direct_ocr=True)
             self._ocr_cache["last_hash"] = current_hash
         res = self._ocr_cache["last_result"]
 
         location = self.device.get_location(text, res, threshold=threshold)
+        if location and area is not None:
+            location = (location[0] + area[0], location[1] + area[1])
         logger.debug(f"Text: '{text}', threshold: {threshold:.3f}, hit: {bool(location)}")
         if location:
             if interval:
