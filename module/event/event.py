@@ -33,7 +33,7 @@ class Event(
     def ensure_into_event(self, skip_first_screenshot=True):
         logger.hr('OPEN EVENT STORY', 2)
         click_timer = Timer(0.3)
-        confirm_timer = Timer(30, count=20).start()
+        main_confirm_timer = Timer(10, count=20).start()
         event_timer = Timer(3, count=5)
         skip_click_timer = Timer(5)
 
@@ -52,7 +52,7 @@ class Event(
             else:
                 event_timer.clear()
 
-            if confirm_timer.reached():
+            if self.appear(MAIN_CHECK, offset=10) and main_confirm_timer.reached():
                 logger.error('Event not found')
                 raise EventUnavailableError
 
@@ -78,7 +78,6 @@ class Event(
             # 跳过剧情
             if click_timer.reached() and self.appear_then_click(SKIP, offset=(150, 10), interval=2):
                 click_timer.reset()
-                confirm_timer.reset()
                 continue
 
             # 跳过加载和第一次进入时的continue
