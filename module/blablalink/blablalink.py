@@ -21,6 +21,10 @@ class MissingHeader(Exception):
     pass
 
 
+class BlaDailyError(Exception):
+    """表示妮游社日常执行失败，用于阻止任务被当作正常完成。"""
+
+
 class Blablalink(UI):
     # 基本头部信息
     base_headers = {
@@ -104,7 +108,8 @@ class Blablalink(UI):
         return creds.get('game_gameid', '') or str(self.x_common_params.get('intl_game_id', ''))
 
     def _request_with_retry(self, method: str, url: str, max_retries: int = 3, **kwargs) -> Dict:
-        """带重试机制的请求封装"""
+        """带重试机制的请求封装，默认连接超时 30 秒、读取超时 60 秒，调用方可通过 timeout 覆盖。"""
+        kwargs.setdefault('timeout', (30, 60))
         for attempt in range(max_retries):
             delay = random.uniform(2.0, 5.0)
             time.sleep(delay)
@@ -138,113 +143,96 @@ class Blablalink(UI):
             return False, False, ''
 
     def get_tasks(self) -> Dict:
-        """获取任务列表"""
-        try:
-            return self._request_with_retry(
-                'GET',
-                'https://api.blablalink.com/api/lip/proxy/lipass/Points/GetTaskListWithStatusV2',
-                params={'get_top': 'false', 'intl_game_id': self.intl_game_id},
-            )
-        except Exception as e:
-            logger.error(f'Failed to get task list: {str(e)}')
-            return {}
+        """获取任务列表；请求异常继续向上抛出，响应缺少任务数组时按日常执行失败处理。"""
+        result = self._request_with_retry(
+            'GET',
+            'https://api.blablalink.com/api/lip/proxy/lipass/Points/GetTaskListWithStatusV2',
+            params={'get_top': 'false', 'intl_game_id': self.intl_game_id},
+        )
+        data = result.get('data') or {}
+        if not isinstance(data.get('tasks'), list):
+            raise BlaDailyError(f'Failed to get task list: code={result.get("code")}, msg={result.get("msg")}')
+        return result
 
     def execute_signin(self, task_id: str):
-        """执行签到任务"""
+        """执行签到任务，缺少任务 ID 或签到失败时中止日常流程。"""
         if not task_id:
-            logger.error('No signin task ID found')
-            return
+            raise BlaDailyError('No signin task ID found')
 
         logger.info('Executing signin task')
         if self.perform_signin(task_id):
             logger.info('Signin completed successfully')
         else:
-            logger.error('Signin failed')
+            raise BlaDailyError('Signin failed')
 
     def perform_signin(self, task_id: str) -> bool:
-        """执行签到操作"""
-        try:
-            result = self._request_with_retry(
-                'POST',
-                'https://api.blablalink.com/api/lip/proxy/lipass/Points/DailyCheckIn',
-                json={'task_id': task_id},
-            )
-            if result.get('msg') == 'ok':
-                logger.info('Sign-in successful')
-                return True
-            logger.error(f'Sign-in failed: {result.get("msg", "Unknown error")}')
-            return False
-        except Exception as e:
-            logger.error(f'Sign-in request exception: {str(e)}')
-            return False
+        """执行签到操作；业务失败返回 False，请求异常向上抛出。"""
+        result = self._request_with_retry(
+            'POST',
+            'https://api.blablalink.com/api/lip/proxy/lipass/Points/DailyCheckIn',
+            json={'task_id': task_id},
+        )
+        if result.get('msg') == 'ok':
+            logger.info('Sign-in successful')
+            return True
+        logger.error(f'Sign-in failed: {result.get("msg", "Unknown error")}')
+        return False
 
     def get_points(self) -> int:
-        """获取金币数量"""
-        try:
-            result = self._request_with_retry(
-                'GET',
-                'https://api.blablalink.com/api/lip/proxy/lipass/Points/GetUserTotalPoints',
-            )
-            if result.get('msg') == 'ok':
-                return result.get('data', {}).get('total_points', 0)
-            return 0
-        except Exception as e:
-            logger.error(f'Failed to get points: {str(e)}')
-            return 0
+        """获取金币数量；查询失败时抛出异常，避免把失败结果写成零积分。"""
+        result = self._request_with_retry(
+            'GET',
+            'https://api.blablalink.com/api/lip/proxy/lipass/Points/GetUserTotalPoints',
+        )
+        if result.get('msg') != 'ok':
+            raise BlaDailyError(f'Failed to get points: {result.get("msg", "Unknown error")}')
+        return (result.get('data') or {}).get('total_points', 0)
 
     def get_post_list(self, exclude_liked: bool = False) -> list:
-        """获取帖子列表
+        """获取帖子列表；成功但无帖子时返回空列表，业务或请求失败时抛出异常。
+
         :param exclude_liked: 是否排除已点赞的帖子
         """
-        try:
-            url = 'https://api.blablalink.com/api/ugc/direct/standalonesite/Dynamics/GetPostList'
-            body = {
-                'search_type': 0,
-                'plate_id': 38,
-                'plate_unique_id': 'outpost',
-                'nextPageCursor': '',
-                'order_by': 1,
-                'limit': '20' if exclude_liked else '10',  # 需要过滤时获取更多帖子
-            }
-            response = self._request_with_retry('POST', url, json=body)
+        url = 'https://api.blablalink.com/api/ugc/direct/standalonesite/Dynamics/GetPostList'
+        body = {
+            'search_type': 0,
+            'plate_id': 38,
+            'plate_unique_id': 'outpost',
+            'nextPageCursor': '',
+            'order_by': 1,
+            'limit': '20' if exclude_liked else '10',  # 需要过滤时获取更多帖子
+        }
+        response = self._request_with_retry('POST', url, json=body)
 
-            if response.get('code') != 0:
-                logger.warning(f'Failed to get post list: {response.get("msg", "Unknown error")}')
-                return []
+        if response.get('code') != 0:
+            raise BlaDailyError(f'Failed to get post list: {response.get("msg", "Unknown error")}')
 
-            posts = response.get('data', {}).get('list', [])
-            result = []
+        posts = (response.get('data') or {}).get('list') or []
+        result = []
 
-            for post in posts:
-                post_uuid = post.get('post_uuid')
+        for post in posts:
+            post_uuid = post.get('post_uuid')
 
-                # 排除已点赞的帖子
-                if exclude_liked and post.get('my_upvote') is not None:
-                    continue
+            # 排除已点赞的帖子
+            if exclude_liked and post.get('my_upvote') is not None:
+                continue
 
-                if post_uuid:
-                    result.append(post_uuid)
+            if post_uuid:
+                result.append(post_uuid)
 
-            logger.info(f'Got {len(result)} posts (exclude_liked={exclude_liked})')
-            return result
-        except Exception as e:
-            logger.error(f'Exception when getting post list: {str(e)}')
-            return []
+        logger.info(f'Got {len(result)} posts (exclude_liked={exclude_liked})')
+        return result
 
     def like_post(self, post_uuid: str) -> bool:
-        """点赞单个帖子"""
-        try:
-            url = 'https://api.blablalink.com/api/ugc/proxy/standalonesite/Dynamics/PostStar'
-            result = self._request_with_retry('POST', url, json={'post_uuid': post_uuid, 'type': 1, 'like_type': 1})
+        """点赞单个帖子；业务失败返回 False，请求异常向上抛出以中止日常流程。"""
+        url = 'https://api.blablalink.com/api/ugc/proxy/standalonesite/Dynamics/PostStar'
+        result = self._request_with_retry('POST', url, json={'post_uuid': post_uuid, 'type': 1, 'like_type': 1})
 
-            if result.get('code') == 0:
-                logger.info(f'Liked successfully: {post_uuid}')
-                return True
-            logger.error(f'Like failed: {result.get("msg", "Unknown error")}')
-            return False
-        except Exception as e:
-            logger.error(f'Exception when liking: {str(e)}')
-            return False
+        if result.get('code') == 0:
+            logger.info(f'Liked successfully: {post_uuid}')
+            return True
+        logger.error(f'Like failed: {result.get("msg", "Unknown error")}')
+        return False
 
     def like_random_posts(self):
         """随机点赞5个帖子（只选未点赞过的）"""
@@ -260,23 +248,20 @@ class Blablalink(UI):
         logger.info(f'Randomly selected {len(selected)} posts to like')
 
         for post_uuid in selected:
-            self.like_post(post_uuid)
+            if not self.like_post(post_uuid):
+                raise BlaDailyError(f'Like task failed: {post_uuid}')
             time.sleep(random.uniform(1.5, 3.5))
 
     def open_post(self, post_uuid: str) -> bool:
-        """打开单个帖子"""
-        try:
-            url = 'https://api.blablalink.com/api/ugc/direct/standalonesite/Dynamics/GetPost'
-            result = self._request_with_retry('POST', url, json={'post_uuid': post_uuid})
+        """打开单个帖子；业务失败返回 False，请求异常向上抛出以中止日常流程。"""
+        url = 'https://api.blablalink.com/api/ugc/direct/standalonesite/Dynamics/GetPost'
+        result = self._request_with_retry('POST', url, json={'post_uuid': post_uuid})
 
-            if result.get('code') == 0:
-                logger.info(f'Opened post successfully: {post_uuid}')
-                return True
-            logger.error(f'Failed to open post: {result.get("msg", "Unknown error")}')
-            return False
-        except Exception as e:
-            logger.error(f'Exception when opening post: {str(e)}')
-            return False
+        if result.get('code') == 0:
+            logger.info(f'Opened post successfully: {post_uuid}')
+            return True
+        logger.error(f'Failed to open post: {result.get("msg", "Unknown error")}')
+        return False
 
     def open_random_posts(self):
         """随机打开5个帖子"""
@@ -292,7 +277,8 @@ class Blablalink(UI):
         logger.info(f'Randomly selected {len(selected)} posts to browse')
 
         for post_uuid in selected:
-            self.open_post(post_uuid)
+            if not self.open_post(post_uuid):
+                raise BlaDailyError(f'Browse task failed: {post_uuid}')
             time.sleep(random.uniform(2.0, 5.0))
 
     def _get_random_emoji(self) -> str:
@@ -366,23 +352,18 @@ class Blablalink(UI):
             logger.error(f'Exception when posting comment: {str(e)}')
 
     def check_login(self) -> bool:
-        """检查登录状态"""
-        try:
-            url = 'https://api.blablalink.com/api/user/CheckLogin'
-            response = self._request_with_retry('GET', url)
+        """检查登录状态；明确返回失效状态时返回 False，网络异常向上抛出而非误判为认证失效。"""
+        url = 'https://api.blablalink.com/api/user/CheckLogin'
+        response = self._request_with_retry('GET', url)
 
-            code = response.get('code', -1)
-            msg = response.get('msg', '')
+        code = response.get('code', -1)
+        msg = response.get('msg', '')
 
-            if code == 0 and msg == 'ok':
-                logger.info('Login status: valid')
-                return True
-            else:
-                logger.error(f'Login check failed: code={code}, msg={msg}')
-                return False
-        except Exception as e:
-            logger.error(f'Login check exception: {str(e)}')
-            return False
+        if code == 0 and msg == 'ok':
+            logger.info('Login status: valid')
+            return True
+        logger.error(f'Login check failed: code={code}, msg={msg}')
+        return False
 
     def _auto_renew_enabled(self) -> bool:
         return bool(deep_get(self.config.data, keys='BlaAuth.BlaAuth.AutoRenew', default=False))
@@ -459,7 +440,8 @@ class Blablalink(UI):
 
 
     def parse_task_status(self, tasks_data: Dict) -> Dict:
-        """解析任务状态
+        """解析任务状态，响应结构异常时抛出日常执行失败，避免默认全部完成。
+
         :return: 包含任务状态和必要ID的字典
         """
         status = {
@@ -494,8 +476,8 @@ class Blablalink(UI):
                 #     status['comment_completed'] = is_completed
                 #     logger.info(f'Comment task: {"completed" if is_completed else "pending"}')
 
-        except Exception as e:
-            logger.error(f'Failed to parse task status: {str(e)}')
+        except (AttributeError, TypeError) as e:
+            raise BlaDailyError(f'Failed to parse task status: {e}') from e
 
         return status
 
@@ -507,8 +489,7 @@ class Blablalink(UI):
         # 获取任务列表
         tasks_data = self.get_tasks()
         if not tasks_data:
-            logger.error('Failed to get task list')
-            return
+            raise BlaDailyError('Failed to get task list')
 
         # 解析任务状态
         task_status = self.parse_task_status(tasks_data)
