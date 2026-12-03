@@ -11,7 +11,7 @@ EVENTS = [
         "event_id": "event_20261203",
         "event_name": "A.C.P.U.! HO HO HOLD IT!",
         "event_type": 1,
-        "mini_game": False,
+        "mini_game": True,
         "mini_game_play": True,
         "extend": False,
         "story_part": "Story_1",
