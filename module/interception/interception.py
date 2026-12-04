@@ -18,7 +18,7 @@ from module.interception.data import (
 from module.logger import logger
 from module.ocr.ocr import Digit
 from module.simulation_room.assets import AUTO_BURST, AUTO_SHOOT, END_FIGHTING, PAUSE
-from module.ui.assets import INTERCEPTION_CHECK
+from module.ui.assets import FIGHT_QUICKLY_FIGHT, FIGHT_QUICKLY_MAX, FIGHT_QUICKLY_MIN
 from module.ui.page import page_interception
 from module.ui.ui import UI
 from module.warehouse_stats.assets import CUSTOM_MODULE_TEMPLATE, ITEM_NUM_PREFIX
@@ -140,6 +140,7 @@ class Interception(UI):
         # 使用的队伍
         teamindex = getattr(self.config, f'InterceptionTeam_{boss}') - 1
         load_check_timer = Timer(1, count=3)
+        max_clicks = 0
         while 1:
             self.device.screenshot()
 
@@ -168,6 +169,20 @@ class Interception(UI):
                     self.device.stuck_record_clear()
                 end_fighting = False
                 self.device.sleep(1)
+                continue
+
+            # 快速战斗次数 max
+            if max_clicks < 3 and self.appear_then_click(FIGHT_QUICKLY_MAX, offset=30, threshold=0.9):
+                max_clicks += 1
+                self.device.sleep(0.3)
+                continue
+
+            # 确认快速战斗
+            if (
+                max_clicks >= 3
+                and self.appear(FIGHT_QUICKLY_MIN, offset=30, threshold=0.99)
+                and self.appear_then_click(FIGHT_QUICKLY_FIGHT, offset=30, interval=1)
+            ):
                 continue
 
             #  开启了只快速战斗
