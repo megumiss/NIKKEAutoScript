@@ -48,7 +48,6 @@ class ChampionArena(UI, ArenaBase):
     def cheer(self, skip_first_screenshot=True):
         """应援"""
         logger.info('Open promotion or champion')
-        click_timer = Timer(0.3)
         confirm_timer = Timer(3, count=3)
 
         # 打开晋级赛或者冠军争霸赛
@@ -59,22 +58,17 @@ class ChampionArena(UI, ArenaBase):
                 self.device.screenshot()
 
             # 晋级赛
-            if click_timer.reached() and self.appear_then_click(PROMOTION, offset=60, interval=3):
-                click_timer.reset()
+            if self.appear_then_click(PROMOTION, offset=60, interval=3):
                 continue
 
             # 冠军争霸赛
-            if click_timer.reached() and self.appear_then_click(CHAMPION, offset=60, interval=3):
-                click_timer.reset()
+            if self.appear_then_click(CHAMPION, offset=60, interval=3):
                 continue
 
             # 应援结果
-            if (
-                click_timer.reached()
-                and self.appear(CHEER_RESULT, offset=10, static=False)
-                and self.appear_then_click(CHEER_RESULT_NEXT, offset=10, interval=1, static=False)
+            if self.appear(CHEER_RESULT, offset=10, static=False) and self.appear_then_click(
+                CHEER_RESULT_NEXT, offset=10, interval=1, static=False
             ):
-                click_timer.reset()
                 continue
 
             # 检查应援按钮
@@ -100,31 +94,23 @@ class ChampionArena(UI, ArenaBase):
                 self.device.screenshot()
 
             if (
-                click_timer.reached()
-                and (self.appear(PROMOTION_CHECK, offset=30) or self.appear(CHAMPION_CHECK, offset=30))
-                and self.appear_then_click(CHEER_ENABLE, offset=10, interval=2)
-            ):
-                click_timer.reset()
+                self.appear(PROMOTION_CHECK, offset=30) or self.appear(CHAMPION_CHECK, offset=30)
+            ) and self.appear_then_click(CHEER_ENABLE, offset=10, interval=2):
                 continue
 
             # 应援选择
-            if (
-                click_timer.reached()
-                and self.appear(CHEER_CHECK, offset=10)
-                and self.appear_then_click(self.cheers[self.cheer_select], threshold=10, interval=1)
+            if self.appear(CHEER_CHECK, offset=10) and self.appear_then_click(
+                self.cheers[self.cheer_select], threshold=10, interval=1
             ):
-                click_timer.reset()
                 continue
 
             # 应援确认
             if (
-                click_timer.reached()
-                and self.appear(CHEER_CHECK, offset=10)
+                self.appear(CHEER_CHECK, offset=10)
                 and (not self.appear(self.cheers[0], threshold=10) or not self.appear(self.cheers[1], threshold=10))
                 and self.appear_then_click(CHEER_CONFIRM, threshold=10, interval=1)
             ):
                 cheer_done = True
-                click_timer.reset()
                 continue
 
             # 关闭
@@ -152,6 +138,7 @@ class ChampionArena(UI, ArenaBase):
                 or self.appear(PROGRESS_NEXT_SEASON, offset=(30, 30))
                 or self.appear_any([PROGRESS_TEAM, PROGRESS_TEAM_EDIT], offset=(30, 30))
                 or self.appear(PROGRESS_FIGHTING, offset=(30, 30))
+                or self.appear(PROGRESS_WAITING_FIGHT, offset=(30, 30))
                 or self.appear(PROGRESS_RESULTING, offset=(30, 30))
                 or self.appear(PROGRESS_END, offset=(30, 30))
                 or self.appear(PROGRESS_COMING_SOON, offset=(30, 30))
