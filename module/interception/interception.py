@@ -181,7 +181,7 @@ class Interception(UI):
             if (
                 max_clicks >= 3
                 and self.appear(FIGHT_QUICKLY_MIN, offset=30, threshold=0.99)
-                and self.appear_then_click(FIGHT_QUICKLY_FIGHT, offset=30, interval=1)
+                and self.appear_then_click(FIGHT_QUICKLY_FIGHT, offset=30, interval=1, static=False)
             ):
                 continue
 
