@@ -36,6 +36,13 @@ class CameraRegistrationError(ValueError):
     """展开道路配准未通过；仅用于区分可报告的视觉失败与不能捕获的窗口、取消及输入异常。"""
 
 
+class CameraPlanningStalled(RuntimeError):
+    """镜头拖动预算耗尽或无法继续平移，本次规划未产生地面落点。
+
+    附近候选和定位恢复短移用 ValueError 跳过无效落点，镜头停滞需直接交给主线恢复流程。
+    """
+
+
 class SquadOffscreen(RuntimeError):
     """道路停稳后的单帧小队定位不可用，交由当前目标确认机关或执行既有失败处理。"""
 
@@ -686,7 +693,7 @@ def plan_world_move_compact(session, observation, target, max_pans=12, batch_lim
                                      else '采用镜头注视点作为点击落点')))
             return click
         if count == max_pans:
-            raise ValueError(f'已平移 {max_pans} 次，目标仍未到小地图中央；未发送移动点击。')
+            raise CameraPlanningStalled(f'已平移 {max_pans} 次，目标仍未到小地图中央；未发送移动点击。')
         if enemy_assist and ring_trusted:
             ring_previous = None
             try:
@@ -705,7 +712,7 @@ def plan_world_move_compact(session, observation, target, max_pans=12, batch_lim
         drag = drag * scale
         commanded_delta = delta_map * scale
         if np.linalg.norm(drag) < 6:
-            raise ValueError('剩余位移落入镜头拖动死区；未发送移动点击。')
+            raise CameraPlanningStalled('剩余位移落入镜头拖动死区；未发送移动点击。')
         session.emit(state='panning', camera_pans=session.camera_pans + 1, plan_camera_pans=count + 1,
                      camera_drag=drag.tolist(), camera_gain=gain, camera_pan_scale=round(scale, 3),
                      message=f'正在平移画面寻找目标（{count + 1}/{max_pans}）…')
@@ -796,7 +803,7 @@ def plan_world_move_compact(session, observation, target, max_pans=12, batch_lim
         else:
             stalled += 1
             if stalled >= 2:
-                raise ValueError('连续两次平移没有产生有效位移；未发送移动点击。')
+                raise CameraPlanningStalled('连续两次平移没有产生有效位移；未发送移动点击。')
         matrix, scale_a = use_matrix, use_a
         road_prev = road
         session.camera_pans += 1
