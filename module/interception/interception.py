@@ -4,10 +4,11 @@ from datetime import date, datetime, timedelta, timezone
 from functools import cached_property
 from typing import List, Optional, Tuple
 
+import cv2
 import numpy as np
 
 from module.base.timer import Timer
-from module.base.utils import load_image, point2str
+from module.base.utils import crop, load_image, point2str
 from module.config.utils import server_timezone
 from module.interception.assets import *
 from module.interception.data import (
@@ -16,7 +17,7 @@ from module.interception.data import (
     resolve_stone_csv_path,
 )
 from module.logger import logger
-from module.ocr.ocr import Digit
+from module.ocr.models import OCR_MODEL
 from module.simulation_room.assets import AUTO_BURST, AUTO_SHOOT, END_FIGHTING, PAUSE
 from module.ui.assets import FIGHT_QUICKLY_FIGHT, FIGHT_QUICKLY_MAX, FIGHT_QUICKLY_MIN
 from module.ui.page import page_interception
@@ -48,24 +49,30 @@ class Interception(UI):
     STONE_NUM_PREFIX_MAX_DISTANCE = 220
 
     @property
-    def battle_quickly_level(self):
-        model_type = self.config.Optimization_OcrModelType
-        LEVEL = Digit(
-            [BATTLE_QUICKLY_LEVEL.area],
-            name='BATTLE_QUICKLY_LEVEL',
-            model_type=model_type,
-            lang='ch',
-        )
+    def battle_quickly_level(self) -> int:
+        """识别快速战斗徽标中的单个阶段数字，无法确认时返回 0。
 
-        level = int(LEVEL.ocr(self.device.image)['text'])
-        if level == 1:
-            level = 7
-            logger.info('Replace quickly level 1 -> 7')
-        if level == 0:
-            level = 9
-            logger.info('Replace quickly level 0 -> 9')
+        截图使用 720×1280 的 RGB 坐标；徽标横向位置随语言变化，纵向位置不变。
+        裁出的图像只有一个数字，直接使用识别模型，避免文本检测漏掉小字。
+        """
+        right = BATTLE_QUICKLY_LEVEL.parse_property(BATTLE_QUICKLY_LEVEL.raw_area)[2]
+        badge = crop(self.device.image, (right - 38, 1108, right - 20, 1131))
+        # 橙底的蓝通道较暗；保留白字的灰阶边缘并横向拉宽，避免窄笔画丢失。
+        digit = cv2.bitwise_not(cv2.subtract(badge[:, :, 2], 90))
+        digit = cv2.resize(digit, None, fx=3, fy=2, interpolation=cv2.INTER_CUBIC)
+        digit = cv2.cvtColor(digit, cv2.COLOR_GRAY2BGR)
 
-        return level
+        model = OCR_MODEL.get_model_by(lang='ch', model_type=self.config.Optimization_OcrModelType)
+        results = model.recognize([digit])
+        result = results[0] if results else {}
+        text = result.get('rec_text', '').strip()
+        score = float(result.get('rec_score', 0))
+        if score >= 0.51 and re.fullmatch(r'[1-9]', text):
+            logger.info(f'OCR BATTLE_QUICKLY_LEVEL: {text} (confidence={score:.3f})')
+            return int(text)
+
+        logger.debug(f'OCR BATTLE_QUICKLY_LEVEL: Unknown stage (text={text!r}, confidence={score:.3f})')
+        return 0
 
     @cached_property
     def teams(self):
@@ -185,13 +192,8 @@ class Interception(UI):
             ):
                 continue
 
-            #  开启了只快速战斗
-            if (
-                self.config.Interception_QuickBattleOnly
-                and self.appear(BATTLE, threshold=25)
-                and not self.appear(BATTLE_QUICKLY, threshold=5)
-            ):
-                logger.warning(f'Quick battle only: {self.config.Interception_QuickBattleOnly}, skip battle')
+            if self.config.Interception_QuickBattleOnly and self.appear(BATTLE, threshold=25):
+                logger.warning('Quick battle unavailable in quick-battle-only mode, skip battle')
                 return
 
             if self.appear_then_click(BATTLE, threshold=25, interval=1):
