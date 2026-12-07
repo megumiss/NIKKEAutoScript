@@ -10,13 +10,61 @@ from scipy.sparse.csgraph import dijkstra
 
 from module.campaign.goals import nearest_enemy
 from module.campaign.map.map_state import GRID
-from module.campaign.navigation.controls import SQUAD_REACH
+from module.campaign.navigation.controls import SQUAD_REACH, SQUAD_REACH_WIDE
 from module.campaign.navigation.ex_bypass import EX_ASSOCIATION_LIMIT, segment_clear
-from module.campaign.route_planning import ADVANCE_DISTANCE, route_enemy, route_enemy_candidates, route_path
+from module.campaign.route_planning import (
+    ADVANCE_DISTANCE,
+    route_enemy,
+    route_enemy_candidates,
+    route_path,
+    route_road_section,
+)
 from module.campaign.run_state import OBSERVED_CELL
 
 # 一个已观测粗格每边包含的 8 像素路网格数。
 CELLS = OBSERVED_CELL // GRID
+SHORT_ADVANCE_LIMIT = 105.
+
+
+def enemy_in_short_segment(cut, enemy, path):
+    """检查敌人所在道路截面是否落在短移范围内，端点外只保留触发余量。"""
+    section = route_road_section(cut, enemy['position'], path)
+    if section is None:
+        return False
+    contact = section['route_point']
+    if not (np.array_equal(contact, path[0]) or np.array_equal(contact, path[-1])):
+        return True
+    # EX 取现有避让圆的最小半径，普通敌人取圆环长轴。
+    reach = 40. + SQUAD_REACH if enemy['kind'] == 'ex' else SQUAD_REACH_WIDE
+    return section['length'] <= reach
+
+
+def short_advance_candidates(state, cut, squad, target):
+    """从当前切开图上的同一 A* 路线上，按从远到近的顺序给出可短移的落点。
+
+    同时验证 A* 前段和实际点击的直线。只使用已核验敌情的道路，历史未复核线索也会拦住短移。
+    最短距离留出路线进展判定的余量，避免小队几乎没动就再次尝试另一个落点。
+    """
+    route = route_path(cut, squad, target)
+    if route is None:
+        return
+    path, distances = route
+    enemies = state.confirmed_enemies() + state.enemy_hints()
+    indices = np.flatnonzero((distances >= SQUAD_REACH_WIDE) & (distances <= SHORT_ADVANCE_LIMIT))
+    for index in indices[::-1]:
+        point = path[index]
+        span = float(np.linalg.norm(point - squad))
+        if span < SQUAD_REACH_WIDE or not segment_clear(cut.road, squad, point):
+            continue
+        prefix = path[:index + 1]
+        straight = np.array([squad, point])
+        samples = np.linspace(squad, point, int(np.ceil(2 * span)) + 1)
+        midpoints = (prefix[:-1] + prefix[1:]) / 2
+        if not all(state.is_enemy_observed(p) for p in np.vstack((prefix, midpoints, samples))):
+            continue
+        if any(enemy_in_short_segment(cut, enemy, line) for enemy in enemies for line in (prefix, straight)):
+            continue
+        yield point
 
 
 def scout_advance_point(state, cut, squad, goal, focus):

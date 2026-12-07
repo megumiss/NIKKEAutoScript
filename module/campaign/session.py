@@ -883,7 +883,65 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         logger.info(f'地面机关 {goal["id"]} 直点后尚未确认触发，继续地图标注导航。')
         return False
 
-    def plan(self, observation, target, enemy_assist=False, enemy_kind='normal'):
+    def _short_advance_landing(self, observation, target):
+        """用本次展开定位和停稳箭头投影已侦察的短路段，越界时沿同一路线缩短。"""
+        from module.campaign.navigation.camera_navigation import DIRECT_CLICK_MIN, FIELD_BOUNDS, field_chart, inside
+        from module.campaign.navigation.movement_feedback import AnchorUnresolved, resolve_anchor
+        from module.campaign.scouting import short_advance_candidates
+
+        if (observation.get('status') != 'accepted' or observation.get('position_kind') != 'squad'
+                or observation.get('player_roi') is None or observation.get('squad_source') == 'known'):
+            return None
+        squad = np.asarray(observation['position'], float)
+        candidates = tuple(short_advance_candidates(self.owner.state, self.owner.cut, squad, target))
+        if not candidates:
+            return None
+        goto.map_close(self.win)
+        field = goto.capture_client(self.win)
+        self.identity(field)
+        self.check_collectible(field)
+        camera_enemy_check = getattr(self, 'camera_enemy_check', None)
+        if callable(camera_enemy_check):
+            camera_enemy_check(field)
+        try:
+            anchor = resolve_anchor(self, field, observation, allow_scene=False)
+        except AnchorUnresolved:
+            return None
+        try:
+            chart = field_chart(self.localizer, observation, anchor)
+            map_to_roi = np.linalg.inv(observation['roi_to_map'])
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        left, top, right, bottom = EXPANDED_ROI
+        margin = ENEMY_VIEW_MARGIN
+        roi_bounds = (margin, margin, right - left - margin, bottom - top - margin)
+        coverage = observation.get('coverage_bounds')
+        anchor_side = float(chart[2] @ [*observation['player_roi'], 1.])
+        for point in candidates:
+            try:
+                roi = project(map_to_roi, point)
+                if (not inside(roi, roi_bounds) or (coverage is not None and not inside(roi, coverage))
+                        or anchor_side * (chart[2] @ [*roi, 1.]) <= 0):
+                    continue
+                click = project(chart, roi)
+            except ValueError:
+                continue
+            if inside(click, FIELD_BOUNDS) and np.linalg.norm(click - anchor) >= DIRECT_CLICK_MIN:
+                self.record('short_advance_landing', target=np.asarray(target).tolist(), squad=squad.tolist(),
+                            waypoint=point.tolist(), click=click.tolist())
+                return point, click
+        return None
+
+    def _plan_road_movement(self, observation, target, enemy_assist, options, short_advance):
+        """返回实际规划路点及点击，缺少短移证据时沿用既有镜头导航。"""
+        if short_advance:
+            landing = self._short_advance_landing(observation, target)
+            if landing is not None:
+                self.last_plan_enemy_ring = False
+                return landing
+        return target, super().plan(observation, target, enemy_assist=enemy_assist, **options)
+
+    def plan(self, observation, target, enemy_assist=False, enemy_kind='normal', *, short_advance=False):
         """用已确认的小队定位开始镜头规划，紧凑定位不足时仅重试一次完整展开定位。
 
         紧凑快照只提供底图位置，不冒充展开 ROI 的投影基准。起始镜头不一致或跟踪需要展开
@@ -901,6 +959,8 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.identity(field)
         snapshot = self.observe_frame(field, known_squad=observation['position'])
         if curtains(snapshot):
+            # 光幕确认可能平移镜头，不能复用平移前的展开坐标直接投影。
+            short_advance = False
             try:
                 snapshot = self.confirm_barriers(snapshot)
             except BarrierUnconfirmed as exc:
@@ -923,30 +983,26 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
                         f'原目标 {points_text(target)}，本次落点 {points_text(waypoint)}。')
             target = waypoint
             enemy_assist = False
+            short_advance = False
         try:
-            click = super().plan(observation, target, enemy_assist=enemy_assist, **options)
+            waypoint, click = self._plan_road_movement(observation, target, enemy_assist, options, short_advance)
         except ValueError as exc:
             if observation.get('squad_source') == 'known':
                 raise RuntimeError(f'当前镜头无法完成移动规划：{exc}；停止执行，不重新寻找小队圆环。') from exc
             if observation.get('minimap_mode') != 'compact':
                 raise
             logger.info(f'紧凑定位不足以完成镜头规划，按需展开重新定位一次：{exc}')
-        else:
-            self.prepare_move_progress(observation, target, click)
-            self.planned_enemy_click = dict(click=np.asarray(click).tolist(),
-                                           target=np.asarray(target).tolist(),
-                                           direct=np.array_equal(target, original_target))
-            return click
-        self.localized_report = None
-        updated = self.observe()
-        if np.linalg.norm(np.asarray(updated['position']) - np.asarray(observation['position'])) > 12:
-            raise SquadPositionChanged(observation['position'], updated['position'])
-        if self.ex_bypass.obstacles:
-            target = self.ex_bypass.waypoint(self.owner.cut.road, updated['position'], original_target)
-        click = super().plan(updated, target, enemy_assist=enemy_assist, **options)
-        self.prepare_move_progress(updated, target, click)
-        self.planned_enemy_click = dict(click=np.asarray(click).tolist(), target=np.asarray(target).tolist(),
-                                       direct=np.array_equal(target, original_target))
+            previous = observation
+            self.localized_report = None
+            observation = self.observe()
+            if np.linalg.norm(np.asarray(observation['position']) - np.asarray(previous['position'])) > 12:
+                raise SquadPositionChanged(previous['position'], observation['position'])
+            if self.ex_bypass.obstacles:
+                target = self.ex_bypass.waypoint(self.owner.cut.road, observation['position'], original_target)
+            waypoint, click = self._plan_road_movement(observation, target, enemy_assist, options, short_advance)
+        self.prepare_move_progress(observation, waypoint, click)
+        self.planned_enemy_click = dict(click=np.asarray(click).tolist(), target=np.asarray(waypoint).tolist(),
+                                       direct=np.array_equal(waypoint, original_target))
         return click
 
     def prepare_move_progress(self, observation, waypoint, click):
