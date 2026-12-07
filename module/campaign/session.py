@@ -24,6 +24,7 @@ from module.campaign.navigation.ex_bypass import ExBypass, ExBypassUnavailable
 from module.campaign.navigation.progress import MovementProgress, NavigationStalled
 from module.campaign.vision.chapter import chapter_identity
 from module.campaign.vision import battle
+from module.campaign.vision.expanded_registration import match_expanded_panel
 from module.campaign.vision.minimap import terrain
 from module.campaign.vision.observation import EXPANDED_ROI
 from module.campaign.vision.perception import expanded_minimap_masks, project_centers
@@ -200,20 +201,23 @@ class CampaignLocalizer:
             raise NoConnectedRoad('目标不在当前能走到的区域里。')
         return Localizer.route(self, np.asarray(start, float), np.asarray(target, float))
 
-    def locate(self, panel, tag, require_player=True, expected_position=None, locate_player=True):
+    def locate(self, panel, tag, require_player=True, expected_position=None, locate_player=True,
+               *, expanded_retry=None):
         """把原始展开 ROI 配准到底图；视野观测可无小队，但低质量配准一律拒绝。
 
         tag 是这次定位的画面标识，由调用方在留存证据图时使用，不拼进失败文本：
         那句话要给人看，画面标识对用户没有意义（调用方的日志里已经写清是第几次尝试）。
         expected_position 只约束当前可见的实测小队圆环；小队离屏时仍按无锚点道路配准处理。
         locate_player=False 用于纯镜头侦察，完全跳过实时小队圆环检测与校验，只返回视口坐标。
+        expanded_retry 只在同一展开面板拖动后使用，旧帧不得用于生成敌人或小队观测。
         """
         road, valid, player = expanded_minimap_masks(panel, require_player=require_player, locate_player=locate_player)
         has_player = player is not None
-        options = {'expected_position': expected_position} if has_player and expected_position is not None else {}
         if not has_player:
             player = np.array(panel.shape[1::-1], float) / 2
-        report = self.matcher.match_panel(panel, road, valid, player, **options)
+        report = match_expanded_panel(self.matcher, panel, road, valid, player,
+                                      expected_position=expected_position if has_player else None,
+                                      retry=expanded_retry, locate_player=has_player)
         if self.record is not None:
             self.record('panel_registration', tag=tag, require_player=require_player,
                         expected_position=expected_position, report=report)
@@ -565,15 +569,31 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
                           target_inputs=self.target_inputs, gestures=self.gestures, **details)
 
     def observe_frame(self, field, **options):
-        """观测既有客户区截图并保存同帧识别与定位结果，失败帧强制留证。
+        """观测既有客户区截图，保存同帧识别与定位结果；业务调用者只消费快照。"""
+        snapshot, _ = self._observe_frame(field, **options)
+        return snapshot
 
-        接受结果、圆环数量、敌人／光幕、配准指标和错误原因均保留；内嵌预览图由记录器剔除。
-        此入口只包装原观察器调用，不改变定位阈值与重试次数。
+    def _observe_frame(self, field, *, expanded_retry=None, **options):
+        """返回快照与生成它的客户区帧，确保下一次展开重试不会引用替换前的截图。
+
+        只在同一展开面板的换视野重试中转交上一帧。跨帧复核成功后再检查当前视野是否停稳；
+        若面板已切换或仍在变化，用同一张新帧独立观测。旧面板只参与定位，不写入观测记录。
         """
-        snapshot = self.owner.observer.observe(field, self.expected_identity, time.time(), **options)
+        observer = self.owner.observer
+        snapshot = observer.observe(field, self.expected_identity, time.time(),
+                                    expanded_retry=expanded_retry, **options)
+        if 'cross_frame_overlap' in snapshot.get('localization_diagnostics', {}) and located(snapshot):
+            latest = self.win.client()
+            self.identity(latest)
+            mode, new_panel = observer.minimap_mode_and_panel(latest)
+            left, top, right, bottom = EXPANDED_ROI
+            panel = field[top:bottom, left:right]
+            if mode != 'expanded' or np.mean(terrain(panel) != terrain(new_panel)) > .03:
+                field = latest
+                snapshot = observer.observe(field, self.expected_identity, time.time(), **options)
         self.record('observation', field=field, force=not located(snapshot), snapshot=snapshot,
                     options=options)
-        return snapshot
+        return snapshot, field
 
     def emit(self, **values):
         """将共享闭环的进度写入任务日志，电梯和移动结果仍由执行层回写状态。
@@ -642,13 +662,16 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         goto.map_open(self.win, reset=True)
         error = None
         for attempt in range(LOCALIZE_RETRIES + 1):
+            retry = None
             if attempt:
                 logger.info(f'展开地图定位未通过，平移视野后重试（{attempt}/{LOCALIZE_RETRIES}）。')
-                self.pan_expanded(PAN_DIRECTIONS[(attempt - 1) % len(PAN_DIRECTIONS)])
+                previous = panel.copy()
+                drag = self.pan_expanded(PAN_DIRECTIONS[(attempt - 1) % len(PAN_DIRECTIONS)])
+                retry = (previous, drag)
             panel = self.win.capture()
             self.index += 1
             try:
-                report = self.localizer.locate(panel, f'observe_{self.index:03}')
+                report = self.localizer.locate(panel, f'observe_{self.index:03}', expanded_retry=retry)
             except (RuntimeError, ValueError) as exc:
                 error = exc
                 self.record('localization_failed', field=self.trace.last_field, force=True,
@@ -1108,11 +1131,11 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         snapshot = self.observe_frame(field, **options)
         if retry_localization and expanded and snapshot.get('localization') != 'accepted':
             logger.info(f'展开地图定位未通过：小幅平移 {EXPANDED_RETRY_PIXELS:.0f} 客户区像素后重试（1/1）。')
-            self.win.capture()
-            self.pan_expanded((1., 0.), distance=EXPANDED_RETRY_PIXELS)
+            previous = self.win.capture().copy()
+            drag = self.pan_expanded((1., 0.), distance=EXPANDED_RETRY_PIXELS)
             field = self.win.client()
             self.identity(field)
-            snapshot = self.observe_frame(field, **options)
+            snapshot, field = self._observe_frame(field, expanded_retry=(previous, drag), **options)
             if snapshot.get('localization') != 'accepted':
                 self.owner.last_snapshot = snapshot
                 self.preview(field)
@@ -1271,7 +1294,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
 
         只平移地图视图，小队本身不动：原本道路证据太少、配准差一点没过线的视野会换成另一段，
         停稳后由调用方重新截图配准。方向向量是客户区方向（(1, 0) 表示把地图内容向右拖）。
-        distance 是客户区像素长度，定位恢复可使用较小位移；默认保持既有换视野幅度。
+        distance 和返回的已发送向量均以客户区像素计；帧间配准仍须从道路实测位移。
         """
         left, top, right, bottom = EXPANDED_ROI
         center = np.array([(left + right) / 2, (top + bottom) / 2])
@@ -1285,6 +1308,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         start, end = np.rint(base - half).astype(int), np.rint(base + half).astype(int)
         self.win.handler.mouse_swipe(tuple(start.tolist()), tuple(end.tolist()))
         self.pause(PAN_SETTLE_SECONDS)
+        return end - start
 
     def retry_localization(self, snapshot, expanded=False, keep_expanded=False):
         """定位未被接受时利用展开面板有限重试，返回最后一次快照。
@@ -1300,12 +1324,19 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         for attempt in range(LOCALIZE_RETRIES):
             self.check()
             watch = Stopwatch()
+            retry = None
             if not expanded:
                 goto.map_open(self.win, reset=True)
                 expanded = True
             elif attempt:
-                self.pan_expanded(PAN_DIRECTIONS[(attempt - 1) % len(PAN_DIRECTIONS)])
-            snapshot = self.observe_frame(self.win.client())
+                left, top, right, bottom = EXPANDED_ROI
+                previous = (field[top:bottom, left:right].copy()
+                            if (snapshot.get('minimap') or {}).get('mode') == 'expanded' else None)
+                drag = self.pan_expanded(PAN_DIRECTIONS[(attempt - 1) % len(PAN_DIRECTIONS)])
+                if previous is not None:
+                    retry = (previous, drag)
+            field = self.win.client()
+            snapshot, field = self._observe_frame(field, expanded_retry=retry)
             if snapshot['localization'] == 'accepted':
                 logger.info(f"第 {attempt + 1}/{LOCALIZE_RETRIES} 次展开视野重试定位成功："
                             f"小队位置 {points_text(snapshot['squad'])}，耗时 {watch}")
@@ -1392,13 +1423,16 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """
         self.scout_failure = None
         for attempt in range(2):
+            retry = None
             if attempt:
-                self.win.capture()
-                self.pan_expanded((1., 0.), distance=EXPANDED_RETRY_PIXELS)
+                previous = self.win.capture().copy()
+                drag = self.pan_expanded((1., 0.), distance=EXPANDED_RETRY_PIXELS)
+                retry = (previous, drag)
             panel = self.win.capture()
             blue = float(np.mean(terrain(panel)))
             try:
-                report = self.localizer.locate(panel, tag, require_player=False, locate_player=False)
+                report = self.localizer.locate(panel, tag, require_player=False, locate_player=False,
+                                               expanded_retry=retry)
             except (RuntimeError, ValueError) as exc:
                 reason = str(exc)
             else:
