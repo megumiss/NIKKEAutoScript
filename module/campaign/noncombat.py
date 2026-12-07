@@ -37,6 +37,8 @@ CHAPTER_CARD_ROI = (630, 145, 1145, 844)
 CHAPTER_NEXT_OFFSET = 35
 CHAPTER_ENTRY_POINT = (1635, 940)
 CHAPTER_CLOSE_POINT = (1098, 120)
+# 通知和教学横幅均以 1776×999 的横屏客户区为基准。
+TUTORIAL_SKIP_CONFIRM_ROI = (905, 606, 1104, 645)
 
 TEMPLATES = {
     'chapter_clear': ((680, 340, 1090, 440), .9),
@@ -127,6 +129,38 @@ def chapter_tab_selection(field):
         elif ((sat <= 30) & (value >= 165)).mean() >= .8:
             inactive += 1
     return selected[0] if len(selected) == 1 and inactive == 2 else None
+
+
+def tutorial_skip_dialog(field):
+    """在检测到右上角 SKIP 时，识别通知遮挡及可安全点击的教学确认键。
+
+    通知的蓝色标题栏与白色正文区确认遮挡。只有遮挡下仍可见完整的横屏教学横幅，
+    且取消键和启用的确认键同时就位时，才返回确认键中心。判断只使用排版与配色，
+    与正文、按钮文字的语言和 OCR 后端无关。其余遮挡交给场景循环等待。
+    """
+    header = cv2.cvtColor(field[269:315, 651:826], cv2.COLOR_BGR2HSV)
+    blue_header = cv2.inRange(header, (90, 100, 120), (126, 255, 255))
+    body = field[337:383, 661:1117]
+    if np.mean(blue_header > 0) < .85 or np.mean(np.min(body, axis=2) >= 222) < .85:
+        return False, None
+
+    # 只在横幅边缘取样，避开头像和各语言正文。
+    banner = cv2.cvtColor(field[76:183, 614:1155], cv2.COLOR_BGR2GRAY).astype(np.int16)
+    border = banner[2:] - banner[:-2]
+    top = np.median(border[2:9, 104:500], axis=1).max()
+    bottom = np.median(border[95:103, 104:500], axis=1).max()
+    left = np.median(banner[14:88, 4:9] - banner[14:88, 2:7], axis=0).max()
+    right = np.median(banner[14:88, 532:538] - banner[14:88, 530:536], axis=0).max()
+    if min(top, bottom, left, right) < 18:
+        return True, None
+
+    cancel = field[606:645, 670:870]
+    left, top, right, bottom = TUTORIAL_SKIP_CONFIRM_ROI
+    confirm = cv2.cvtColor(field[top:bottom, left:right], cv2.COLOR_BGR2HSV)
+    blue_confirm = cv2.inRange(confirm, (85, 95, 140), (115, 255, 255))
+    if np.mean(np.min(cancel, axis=2) >= 222) < .75 or np.mean(blue_confirm > 0) < .65:
+        return True, None
+    return True, ((left + right) // 2, (top + bottom) // 2)
 
 
 def chapter_list_difficulty(field, templates):
@@ -603,6 +637,12 @@ class CampaignSceneController:
         skip_score, skip_point = battle.story_skip(field)
         scores['story_skip'] = round(skip_score, 3)
         if skip_point is not None:
+            notice, guide_confirm = tutorial_skip_dialog(field)
+            if notice:
+                if guide_confirm is not None:
+                    self.tap(guide_confirm, '确认跳过教学指南', interval=1.)
+                    return self.wait('tutorial_skip_confirm', scores, field)
+                return self.wait('story_notice', scores, field)
             self.handle_story(field)
             return self.wait('story', scores, field)
 
