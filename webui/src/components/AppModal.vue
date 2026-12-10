@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import AppSelect from './AppSelect.vue'
@@ -15,13 +15,54 @@ const route = useRoute()
 watch(() => route.fullPath, () => { modal.value.type = '' })
 // 头像由后端托管（/avatars/），列表从 API 获取。
 const avatarFiles = ref<string[]>([])
+const card = ref<HTMLElement>()
+let previousFocus: HTMLElement | null = null
+
+watch(() => modal.value.type, async (type, previousType) => {
+  if (type) {
+    if (!previousType) previousFocus = document.activeElement as HTMLElement | null
+    await nextTick()
+    const firstInput = card.value?.querySelector<HTMLElement>('input:not([disabled]), select:not([disabled]), textarea:not([disabled])')
+    ;(firstInput || card.value)?.focus()
+    return
+  }
+  if (previousType && previousFocus?.isConnected) previousFocus.focus()
+  if (previousType) previousFocus = null
+})
+/**
+ * 处理弹窗的 Esc 关闭与 Tab 焦点循环。
+ * 只遍历当前可见、可用的原生控件；没有可聚焦控件时焦点保留在弹窗容器。
+ */
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    modal.value.type = ''
+    return
+  }
+  if (event.key !== 'Tab' || !card.value) return
+  const focusable = Array.from(card.value.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter(element => element.offsetParent !== null)
+  if (!focusable.length) {
+    event.preventDefault()
+    card.value.focus()
+    return
+  }
+  const first = focusable[0]
+  const last = focusable[focusable.length - 1]
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === card.value)) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
 onMounted(async () => { try { avatarFiles.value = await api.get('/api/avatars') } catch { avatarFiles.value = [] } })
 </script>
 
 <template>
-  <div v-if="modal.type" class="modal-mask" @click.self="modal.type = ''">
-    <div class="modal-card">
-      <h3>{{ modal.type === 'create' ? t('新建实例') : modal.type === 'avatar' ? t('更改头像') : modal.type === 'rename' ? t('重命名') : modal.type === 'resetDeploy' ? t('还原默认') : modal.type === 'confirm' ? t('确认') : modal.type === 'alert' ? modalAlertTitle : t('删除') }}</h3>
+  <div v-if="modal.type" class="modal-mask" @click.self="modal.type = ''" @keydown="onKeydown">
+    <div ref="card" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="app-modal-title" tabindex="-1">
+      <h3 id="app-modal-title">{{ modal.type === 'create' ? t('新建实例') : modal.type === 'avatar' ? t('更改头像') : modal.type === 'rename' ? t('重命名') : modal.type === 'resetDeploy' ? t('还原默认') : modal.type === 'confirm' ? t('确认') : modal.type === 'alert' ? modalAlertTitle : t('删除') }}</h3>
       <template v-if="modal.type === 'create'">
         <label class="modal-field">{{ t('名称') }}<input v-model="modal.name" @keyup.enter="confirmModal"></label>
         <label class="modal-field">{{ t('复制来源实例') }}<AppSelect v-model="modal.origin" :options="originOptions"/></label>

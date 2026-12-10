@@ -64,7 +64,7 @@ function onViewScroll(event: Event) {
   }
   activeGroup.value = current
 }
-function jumpToGroup(group: any) { activeGroup.value = group.key; document.getElementById(groupId(group))?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
+function jumpToGroup(group: any) { activeGroup.value = group.key; document.getElementById(groupId(group))?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' }) }
 // 客户端列表只在 PC 端设置里用到，按任务切换时刷新，避免每次实例加载都扫描 %APPDATA%。
 watch(selectedTask, task => { if (task === 'PCClient') loadClientProfiles() }, { immediate: true })
 </script>

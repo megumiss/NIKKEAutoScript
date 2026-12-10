@@ -22,7 +22,10 @@ watch(logTick, async () => {
   <article class="card log-card">
     <div class="log-head"><b>{{ t('实时日志') }}</b><span class="log-autoscroll"><AppSelect class="log-level-select" v-model="logLevel" :options="logLevelOptions"/><label class="switch sm"><input v-model="autoScroll" type="checkbox"><span class="slider"></span></label>{{ t('自动滚动') }}</span></div>
     <div ref="logBody" class="log-body">
-      <div v-for="line in visibleLogs" :key="line.id" class="log-frag" v-html="line.html"></div>
+      <div v-if="!visibleLogs.length" class="log-empty" role="status">{{ t('暂无日志') }}</div>
+      <template v-else>
+        <div v-for="line in visibleLogs" :key="line.id" class="log-frag" v-html="line.html"></div>
+      </template>
     </div>
   </article>
 </template>

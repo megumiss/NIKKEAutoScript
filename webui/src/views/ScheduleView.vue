@@ -368,19 +368,19 @@ watch(selectedName, () => {
     <article class="card sched-card">
       <div class="sched-toolbar">
         <div class="sched-tabs">
-          <button v-for="tab in tabs" :key="tab.value" type="button" class="sched-tab" :class="{ active: cadenceTab === tab.value }" @click="cadenceTab = tab.value as any">{{ tab.label }}</button>
+          <button v-for="tab in tabs" :key="tab.value" type="button" class="sched-tab" :class="{ active: cadenceTab === tab.value }" :aria-pressed="cadenceTab === tab.value" @click="cadenceTab = tab.value as any">{{ tab.label }}</button>
         </div>
         <label class="sched-search"><AppIcon name="search-normal" :size="14" /> <input v-model="keyword" :placeholder="t('搜索任务')"><button v-if="keyword" type="button" class="sched-search-clear" @click.prevent="keyword = ''"><AppIcon name="x" :size="12" /></button></label>
         <div class="sched-view-toggle">
-          <button type="button" class="sched-tab" :class="{ active: viewMode === 'list' }" :title="t('列表')" @click="viewMode = 'list'"><AppIcon name="menu" :size="14" /></button>
-          <button type="button" class="sched-tab" :class="{ active: viewMode === 'group' }" :title="t('分组')" @click="viewMode = 'group'"><AppIcon name="grid" :size="14" /></button>
+          <button type="button" class="sched-tab" :class="{ active: viewMode === 'list' }" :aria-label="t('列表')" :aria-pressed="viewMode === 'list'" :title="t('列表')" @click="viewMode = 'list'"><AppIcon name="menu" :size="14" /></button>
+          <button type="button" class="sched-tab" :class="{ active: viewMode === 'group' }" :aria-label="t('分组')" :aria-pressed="viewMode === 'group'" :title="t('分组')" @click="viewMode = 'group'"><AppIcon name="grid" :size="14" /></button>
         </div>
       </div>
       <div class="sched-select-bar">
-        <label class="sched-check"><span class="cbox" :class="{ on: allFilteredSelected }"><input type="checkbox" hidden :checked="allFilteredSelected" @change="toggleSelectAll"></span> {{ t('全选') }}</label>
+        <label class="sched-check"><span class="cbox" :class="{ on: allFilteredSelected }"><input type="checkbox" class="sr-only" :checked="allFilteredSelected" @change="toggleSelectAll"></span> {{ t('全选') }}</label>
         <span class="sched-selected-count">{{ selected.size }} {{ t('项已选') }}</span>
         <p class="sched-hint"><AppIcon name="lightbulb" :size="13" /> {{ t('每日任务建议保持同一时间：到点后按优先级一次跑完。分散到不同时间会打乱执行顺序，可能导致漏领奖励；需要一天跑多次的任务再单独添加时间。') }}</p>
-        <button type="button" class="btn sm danger" @click="resetOpen = true"><AppIcon name="undo" :size="13" /> {{ t('还原默认') }}</button>
+        <button type="button" class="btn sm danger-quiet" @click="resetOpen = true"><AppIcon name="undo" :size="13" /> {{ t('还原默认') }}</button>
         <button type="button" class="btn sm" :disabled="!selected.size" @click="resetNextRunOpen = true"><AppIcon name="undo" :size="13" /> {{ t('重置日期') }}</button>
         <button type="button" class="btn sm primary" :disabled="!selected.size" @click="openBatch"><AppIcon name="timer" :size="13" color="currentColor" /> {{ t('批量设置时间') }}</button>
       </div>
@@ -399,7 +399,7 @@ watch(selectedName, () => {
           <template v-for="group in displayGroups" :key="group.key || '__all'">
             <div v-if="group.key" class="sched-group-head"><span class="sicon"><AppIcon :name="group.icon || 'box'" :size="16" /></span>{{ group.name }}</div>
             <div v-for="task in group.tasks" :key="task.command" class="sched-row" :class="{ dirty: isDirty(task), invalid: rowErrors[task.command], locked: task.locked }" :title="task.locked ? t('该任务由系统调度，仅展示') : ''">
-              <label class="cbox" :class="{ on: selected.has(task.command), disabled: task.locked || task.cadence_locked }"><input type="checkbox" hidden :checked="selected.has(task.command)" :disabled="task.locked || task.cadence_locked" @change="toggleSelect(task.command)"></label>
+              <label class="cbox" :class="{ on: selected.has(task.command), disabled: task.locked || task.cadence_locked }"><input type="checkbox" class="sr-only" :checked="selected.has(task.command)" :disabled="task.locked || task.cadence_locked" @change="toggleSelect(task.command)"></label>
               <div class="sched-name">
                 <b class="sched-name-link" :title="t('打开任务设置')" @click="workspace.openQueueItem(task)">{{ task.name_i18n }}</b>
                 <span v-if="rowErrors[task.command]" class="sched-row-error">{{ rowErrors[task.command] }}</span>
@@ -502,12 +502,13 @@ watch(selectedName, () => {
 <style scoped>
 .sched-card { padding: 16px 18px; }
 .sched-toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-.sched-tabs { display: flex; gap: 6px; }
-.sched-tab { padding: 7px 15px; border: 1px solid var(--button-border); border-radius: 999px; color: var(--text-2); background: var(--button-bg); font-size: 13.5px; }
-.sched-tab:hover { border-color: var(--accent); color: var(--accent); }
-.sched-tab.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 700; }
+.sched-tabs, .sched-view-toggle { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--border); border-radius: 12px; background: var(--card-2); }
+.sched-tab { min-height: 32px; padding: 5px 13px; border: 0; border-radius: 8px; color: var(--text-2); background: transparent; font-size: 13.5px; }
+.sched-tab:hover { color: var(--accent); background: var(--button-bg-hover); }
+.sched-tab.active { color: var(--accent); background: var(--card); box-shadow: var(--shadow); font-weight: 700; }
+.sched-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sched-hint { flex: 1; min-width: 0; margin: 0; color: var(--text-3); font-size: 12px; line-height: 1.5; }
-.sched-search { display: flex; gap: 7px; align-items: center; min-width: 220px; margin-left: auto; padding: 7px 11px; border: 1px solid var(--border); border-radius: 9px; color: var(--text-3); background: var(--card-2); }
+.sched-search { display: flex; gap: 7px; align-items: center; min-width: 220px; min-height: var(--control-height); margin-left: auto; padding: 7px 11px; border: 1px solid var(--border); border-radius: 9px; color: var(--text-3); background: var(--card-2); }
 .sched-search input { width: 100%; border: 0; outline: 0; color: var(--text); background: transparent; font-size: 13px; }
 .sched-search-clear { border: 0; color: var(--text-3); background: transparent; font-size: 12px; }
 .sched-search-clear:hover { color: var(--red); }
@@ -515,7 +516,7 @@ watch(selectedName, () => {
 .sched-check { display: flex; gap: 6px; align-items: center; cursor: pointer; }
 .sched-selected-count { color: var(--text-3); }
 .sched-list { margin-top: 6px; border-top: 1px solid var(--border); }
-.sched-view-toggle { display: flex; gap: 6px; }
+.sched-view-toggle { flex: none; }
 .sched-group-head { display: flex; gap: 7px; align-items: center; padding: 14px 8px 4px; color: var(--text-3); font-size: 13px; font-weight: 600; letter-spacing: .05em; }
 .sched-empty { padding: 26px 0; color: var(--text-3); font-size: 13px; text-align: center; }
 .sched-row { display: grid; grid-template-columns: 22px minmax(120px, 150px) 100px minmax(0, 1fr) 110px 40px; gap: 10px; align-items: center; padding: 10px 8px; border-bottom: 1px solid var(--border); }
@@ -525,6 +526,7 @@ watch(selectedName, () => {
 .sched-head { padding: 8px; color: var(--text-3); font-size: 11.5px; font-weight: 600; }
 .cbox { position: relative; display: inline-block; flex: none; width: 16px; height: 16px; border: 1px solid var(--border-light); border-radius: 5px; background: var(--card); cursor: pointer; transition: border-color .15s, background .15s; }
 .cbox:hover { border-color: var(--accent); }
+.cbox:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; }
 .cbox.on { border-color: transparent; background: var(--accent-on); --check-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M21.5303 5.46967C21.8232 5.76256 21.8232 6.23744 21.5303 6.53033L9.53033 18.5303C9.23744 18.8232 8.76256 18.8232 8.46967 18.5303L2.46967 12.5303C2.17678 12.2374 2.17678 11.7626 2.46967 11.4697C2.76256 11.1768 3.23744 11.1768 3.53033 11.4697L9 16.9393L20.4697 5.46967C20.7626 5.17678 21.2374 5.17678 21.5303 5.46967Z' fill='%23fff'/%3E%3C/svg%3E"); }
 .cbox.on::after { position: absolute; inset: 0; content: ''; background: #fff; -webkit-mask: var(--check-mask) center / 10px 10px no-repeat; mask: var(--check-mask) center / 10px 10px no-repeat; }
 .cbox.disabled { cursor: not-allowed; }
@@ -534,12 +536,12 @@ watch(selectedName, () => {
 .sched-row-error { color: var(--red); font-size: 11.5px; }
 .sched-cadence { width: 100px; }
 .sched-cadence :deep(.app-select) { width: 100%; margin-top: 0; }
-.sched-cadence :deep(.app-select-btn) { height: 30px; padding: 0 10px; border-color: var(--border); background: var(--card-2); font-size: 12.5px; font-weight: 600; }
+.sched-cadence :deep(.app-select-btn) { height: var(--control-height-sm); padding: 0 10px; border-color: var(--border); background: var(--card-2); font-size: 12.5px; font-weight: 600; }
 .sched-cadence :deep(.app-select-btn:hover) { border-color: var(--accent); color: var(--accent); }
 .sched-cadence :deep(.app-select.open .app-select-btn) { border-color: var(--accent); }
 .sched-cadence :deep(.app-select-arrow) { color: var(--accent); }
 .sched-editor { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.time-chip { display: inline-flex; gap: 2px; align-items: center; width: 104px; height: 30px; padding: 0 5px 0 3px; border: 1px solid var(--border); border-radius: 8px; background: var(--card-2); transition: border-color .15s; }
+.time-chip { display: inline-flex; gap: 2px; align-items: center; width: 104px; height: var(--control-height-sm); padding: 0 5px 0 3px; border: 1px solid var(--border); border-radius: 8px; background: var(--card-2); transition: border-color .15s; }
 .time-chip:hover { border-color: var(--border-light); }
 .time-chip :deep(.tp) { flex: 1; min-width: 0; }
 .time-chip :deep(.tp-btn) { height: 28px; padding: 0 2px; border: 0; background: transparent; }
@@ -548,7 +550,7 @@ watch(selectedName, () => {
 .time-chip :deep(.tp-arrow) { font-size: 11px; }
 .chip-x { border: 0; padding: 0 2px; color: var(--text-3); background: transparent; font-size: 11px; }
 .chip-x:hover { color: var(--red); }
-.sched-input { height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 10px; outline: 0; color: var(--text); background: var(--card-2); font-size: 12.5px; transition: border-color .15s, box-shadow .15s; }
+.sched-input { height: var(--control-height-sm); padding: 0 8px; border: 1px solid var(--border); border-radius: 10px; outline: 0; color: var(--text); background: var(--card-2); font-size: 12.5px; transition: border-color .15s, box-shadow .15s; }
 .sched-input:hover { border-color: var(--border-light); }
 .sched-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .sched-input:disabled { cursor: not-allowed; }

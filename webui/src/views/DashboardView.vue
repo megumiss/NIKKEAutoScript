@@ -22,8 +22,8 @@ function calendarError(message: string) { toast.error = message }
 <template>
   <section class="view">
     <div class="stat-row">
-      <article class="card stat-card hoverable"><div class="stat-icon blue"><AppIcon name="monitor" :size="22" /></div><div><div class="stat-num">{{ instances.length }}</div><div class="stat-lbl">{{ t('实例总数') }}</div></div></article>
-      <article class="card stat-card hoverable"><div class="stat-icon green"><AppIcon name="play" :size="22" /></div><div><div class="stat-num" style="color:var(--green)">{{ runningCount }}</div><div class="stat-lbl">{{ t('运行中') }}</div></div></article>
+      <article class="card stat-card"><div class="stat-icon blue"><AppIcon name="monitor" :size="22" /></div><div><div class="stat-num">{{ instances.length }}</div><div class="stat-lbl">{{ t('实例总数') }}</div></div></article>
+      <article class="card stat-card"><div class="stat-icon green"><AppIcon name="play" :size="22" /></div><div><div class="stat-num" style="color:var(--green-text)">{{ runningCount }}</div><div class="stat-lbl">{{ t('运行中') }}</div></div></article>
     </div>
     <div class="section-title">{{ t('实例') }}</div>
     <div class="inst-grid">

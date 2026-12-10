@@ -31,20 +31,21 @@ const selectedInstance = computed(() => instancesStore.instances.find(item => it
           <div class="timeline">
             <div class="tl-label">{{ t('运行中') }}</div>
             <div v-for="item in queue.running || []" :key="item.command" class="tl-item running clickable" @click="openQueueItem(item)">{{ item.name_i18n }}<span class="t">{{ formatTime(item.next_run) }}</span><span class="go">›</span></div>
-            <div v-if="!queue.running?.length" class="tl-item placeholder">{{ t('暂无运行任务') }}</div>
+            <div v-if="!queue.running?.length" class="queue-empty">{{ t('暂无运行任务') }}</div>
             <div class="tl-label">{{ t('队列中') }}</div>
             <div v-for="item in queue.pending || []" :key="item.command" class="tl-item clickable" @click="openQueueItem(item)">{{ item.name_i18n }}<span class="t">{{ formatTime(item.next_run) }}</span><span class="go">›</span></div>
-            <div v-if="!queue.pending?.length" class="tl-item placeholder">{{ t('队列为空') }}</div>
+            <div v-if="!queue.pending?.length" class="queue-empty">{{ t('队列为空') }}</div>
           </div>
         </article>
         <article class="card queue-card">
           <div class="queue-group-label">{{ t('等待中') }}</div>
-          <div class="timeline">
-            <template v-for="(item, index) in queue.waiting || []" :key="item.command">
+          <div v-if="queue.waiting?.length" class="timeline">
+            <template v-for="(item, index) in queue.waiting" :key="item.command">
               <div v-if="index > 0 && dayOf(item.next_run) !== dayOf(queue.waiting[index - 1].next_run)" class="tl-date-sep"><span>{{ formatDate(item.next_run) }}</span></div>
               <div class="tl-item clickable" @click="openQueueItem(item)">{{ item.name_i18n }}<span class="t">{{ formatTime(item.next_run) }}</span><span class="go">›</span></div>
             </template>
           </div>
+          <div v-else class="queue-empty">{{ t('暂无等待任务') }}</div>
         </article>
       </div>
       <div class="ov-right">
