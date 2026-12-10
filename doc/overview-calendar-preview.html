@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' https://www.blablalink.com https://sg-tools-cdn.blablalink.com; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>NKAS · 活动日历预览</title>
+</head>
+<body>
+<main class="preview-page" id="calendar-page" data-theme="light">
+<div id="nkas-calendar-preview">
+  <section class="nkc-panel" aria-labelledby="nkc-title">
+    <header class="nkc-header">
+      <div class="nkc-heading">
+        <span class="nkc-icon" aria-hidden="true">▦</span>
+        <h2 id="nkc-title">活动日历</h2>
+        <a class="nkc-sample" href="https://www.blablalink.com/activity-calendar?lang=zh-TW" target="_blank" rel="noopener noreferrer" aria-label="查看妮游社官方活动日历（新标签页）">妮游社 · 12/10 18:25</a>
+      </div>
+      <div class="nkc-header-actions">
+        <div class="nkc-switch" role="group" aria-label="显示方式">
+          <button type="button" class="nkc-button" data-view="calendar" aria-pressed="true">日历</button>
+          <button type="button" class="nkc-button" data-view="cards" aria-pressed="false">卡片</button>
+        </div>
+        <div class="nkc-switch nkc-themes" role="group" aria-label="预览主题">
+          <button type="button" class="nkc-button" data-palette="light" aria-pressed="true">浅色</button>
+          <button type="button" class="nkc-button" data-palette="dark" aria-pressed="false">深色</button>
+        </div>
+      </div>
+    </header>
+    <div class="nkc-tools">
+      <div class="nkc-period"><strong data-range aria-live="polite"></strong><span class="nkc-muted">UTC+8</span></div>
+      <div class="nkc-nav" role="group" aria-label="切换日期范围">
+        <button type="button" class="nkc-button nkc-arrow" data-move="-7" aria-label="上一周">‹</button>
+        <button type="button" class="nkc-button" data-move="0">今天</button>
+        <button type="button" class="nkc-button nkc-arrow" data-move="7" aria-label="下一周">›</button>
+      </div>
+    </div>
+    <div class="nkc-filters" role="group" aria-label="活动分类" data-filters></div>
+    <div class="nkc-content">
+      <div class="nkc-main">
+        <div class="nkc-frame" data-calendar>
+          <div class="nkc-days" role="group" aria-label="选择日期" data-days></div>
+          <div class="nkc-tracks">
+            <div class="nkc-lines" aria-hidden="true" data-lines></div>
+            <div class="nkc-bars" role="group" aria-label="跨日活动" data-bars></div>
+            <p class="nkc-empty" data-empty hidden></p>
+          </div>
+        </div>
+        <div class="nkc-cards" role="group" aria-label="活动卡片" data-cards hidden></div>
+      </div>
+      <aside class="nkc-inspect" aria-label="活动详情或当日活动" aria-live="polite" data-inspect></aside>
+    </div>
+  </section>
+</div>
+</main>
+
+<style>
+body { margin: 0; }
+.preview-page {
+  color-scheme: light;
+  min-height: 100vh;
+  background: #f4f6f9;
+  padding: clamp(5px, 2.2vw, 26px);
+  box-sizing: border-box;
+}
+.preview-page[data-theme="dark"] { color-scheme: dark; background: #101115; }
+#nkas-calendar-preview {
+  --nkc-paper: light-dark(#fff, #141414);
+  --nkc-soft: light-dark(#f7f8fa, #1c1d20);
+  --nkc-ink: light-dark(#1b2029, #f2f4fb);
+  --nkc-dim: light-dark(#5a636f, #a9b0be);
+  --nkc-edge: light-dark(#e0e5ec, #353942);
+  --nkc-grid: light-dark(#ebeff5, #2b2e35);
+  --nkc-blue: light-dark(#0069b4, #70c4ff);
+  --nkc-blue-soft: light-dark(#e8f4ff, #19354a);
+  --nkc-today: light-dark(#f0f8ff, #182b3a);
+  --nkc-today-edge: light-dark(#c1ddf5, #325778);
+  --nkc-alert: light-dark(#9d3c19, #ffb085);
+  --nkc-alert-soft: light-dark(#ffede1, #472a20);
+  --nkc-shadow: light-dark(#1b263014, #0004);
+  --nkc-blue-inverse: light-dark(#fff, #102230);
+  max-width: 1220px;
+  margin-inline: auto;
+  color: var(--nkc-ink);
+  font: 14px/1.45 'Inter', 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', system-ui, sans-serif;
+
+  & *, & *::before { box-sizing: border-box; }
+  & [hidden] { display: none !important; }
+  & :is(h2, h3, p, dl, dd) { margin: 0; }
+  & .nkc-panel { border: 1px solid var(--nkc-edge); border-radius: 13px; background: var(--nkc-paper); box-shadow: 0 2px 8px var(--nkc-shadow); }
+  & :is(.nkc-header, .nkc-tools, .nkc-inspect-head) { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
+  & :is(.nkc-header, .nkc-tools) { padding: 12px 18px; }
+  & .nkc-header { border-bottom: 1px solid var(--nkc-edge); }
+  & .nkc-header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+  & .nkc-content { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr) minmax(260px, 30%); align-items: start; gap: 14px; padding: 0 18px 18px; }
+  & .nkc-main { min-width: 0; }
+  & button, & .nkc-sample { cursor: pointer; }
+  & .nkc-sample { text-decoration: none; }
+  & .nkc-sample:is(:hover, :focus-visible) { color: var(--nkc-blue); border-color: var(--nkc-today-edge); }
+  & :is(.nkc-heading, .nkc-period, .nkc-nav) { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  & .nkc-heading h2 { font-size: 18px; font-weight: 650; letter-spacing: -.02em; }
+  & .nkc-icon { display: grid; width: 35px; height: 35px; place-items: center; border-radius: 9px; background: var(--nkc-blue-soft); color: var(--nkc-blue); }
+  & .nkc-icon { font: normal 18px/1 system-ui; }
+  & .nkc-sample { padding: 2px 7px; border: 1px solid var(--nkc-edge); border-radius: 5px; }
+  & :is(.nkc-sample, .nkc-muted) { color: var(--nkc-dim); font-size: 11px; white-space: nowrap; }
+  & .nkc-period { font-size: 16px; font-variant-numeric: tabular-nums; }
+  & .nkc-button {
+    display: inline-flex; justify-content: center; align-items: center; min-height: 32px; padding: 4px 10px; font: inherit; font-size: 12px;
+    border: 1px solid var(--nkc-edge); border-radius: 7px; background: var(--nkc-paper); color: var(--nkc-ink); white-space: nowrap;
+  }
+  & .nkc-button:hover { border-color: var(--nkc-today-edge); background: var(--nkc-today); }
+  & button:focus-visible { outline: 2px solid var(--nkc-blue); outline-offset: -2px; }
+  & .nkc-arrow { min-width: 32px; padding-inline: 5px; font-size: 22px; line-height: 1; }
+  & .nkc-switch { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--nkc-edge); border-radius: 9px; background: var(--nkc-soft); }
+  & .nkc-switch .nkc-button { min-height: 27px; border-color: transparent; background: transparent; color: var(--nkc-dim); }
+  & .nkc-switch .nkc-button[aria-pressed="true"] { border-color: var(--nkc-edge); background: var(--nkc-paper); color: var(--nkc-blue); }
+  & .nkc-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 18px 12px; }
+  & .nkc-filter { gap: 6px; min-height: 29px; border-radius: 999px; }
+  & .nkc-filter[aria-pressed="true"] { border-color: var(--nkc-today-edge); background: var(--nkc-blue-soft); color: var(--nkc-blue); font-weight: 650; }
+
+  & [data-kind="story"] { --tone: light-dark(#7153b5, #bfa9f8); --wash: light-dark(#eee7fc, #302545); }
+  & [data-kind="recruit"] { --tone: light-dark(#1769aa, #8ac7ff); --wash: light-dark(#e3f1ff, #1c334e); }
+  & [data-kind="raid"] { --tone: light-dark(#157452, #79dbb6); --wash: light-dark(#dff4ec, #1b3b31); }
+  & [data-kind="pass"] { --tone: light-dark(#a13d71, #f4a8d1); --wash: light-dark(#f8e6f1, #42293c); }
+  & [data-kind="overclock"] { --tone: light-dark(#8d501a, #ffc694); --wash: light-dark(#fbedda, #423222); }
+  & [data-kind="arena"] { --tone: light-dark(#47596c, #b5c6db); --wash: light-dark(#e9f0f6, #2b3746); }
+  & .nkc-dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--tone); }
+  & .nkc-frame { border: 1px solid var(--nkc-edge); border-radius: 9px; overflow: hidden; }
+  & :is(.nkc-days, .nkc-lines, .nkc-bars) { display: grid; grid-template-columns: repeat(var(--nkc-columns, 15), minmax(0, 1fr)); }
+  & .nkc-days { border-bottom: 1px solid var(--nkc-edge); background: var(--nkc-soft); }
+  & .nkc-day {
+    display: grid; min-width: 0; min-height: 59px; place-content: center; justify-items: center; gap: 2px; padding: 3px 1px;
+    border: 0; border-inline-end: 1px solid var(--nkc-grid); background: transparent; color: var(--nkc-ink); font: inherit;
+  }
+  & .nkc-day small { color: var(--nkc-dim); font-size: 11px; white-space: nowrap; }
+  & .nkc-day b { display: grid; min-width: 25px; min-height: 25px; padding-inline: 2px; place-items: center; border-radius: 6px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  & :is(.nkc-day, .nkc-lines span):last-child { border-inline-end: 0; }
+  & :is(.nkc-day, .nkc-lines span)[data-today] { border-inline: 1px solid var(--nkc-today-edge); background: var(--nkc-today); }
+  & .nkc-day[data-today] small { color: var(--nkc-blue); font-weight: 650; }
+  & .nkc-day[aria-pressed="true"] b { background: var(--nkc-blue); color: var(--nkc-blue-inverse); }
+  & :is(.nkc-day:hover, .nkc-lines span[data-selected]) { background: var(--nkc-today); }
+  & .nkc-tracks { position: relative; min-height: 62px; }
+  & .nkc-lines { position: absolute; inset: 0; pointer-events: none; }
+  & .nkc-lines span { border-inline-end: 1px solid var(--nkc-grid); }
+  & .nkc-bars { position: relative; grid-auto-rows: 26px; row-gap: 4px; padding-block: 7px; }
+  & .nkc-bar {
+    display: flex; min-width: 0; align-items: center; gap: 6px; margin-inline: 3px; padding-inline: 9px;
+    border: 0; border-radius: 5px; background: var(--wash);
+    color: var(--nkc-ink); text-align: start; font: inherit; font-size: 12px; font-weight: 630;
+  }
+  & .nkc-bar:hover { background: color-mix(in srgb, var(--wash) 90%, var(--tone)); }
+  & .nkc-bar[aria-pressed="true"] { background: color-mix(in srgb, var(--wash) 82%, var(--tone)); }
+  & .nkc-bar .nkc-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  & .nkc-cont { color: var(--tone); font-size: 14px; }
+  & :is(.nkc-cont:last-child, .nkc-end) { margin-inline-start: auto; }
+  & .nkc-end { flex: none; color: var(--nkc-alert); font-size: 11px; white-space: nowrap; }
+  & .nkc-empty { position: relative; grid-column: 1 / -1; padding: 8px 12px 18px; text-align: center; color: var(--nkc-dim); }
+
+  & .nkc-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); gap: 9px; }
+  & .nkc-card {
+    display: grid; align-content: start; min-width: 0; overflow: hidden; padding: 0; border: 1px solid var(--nkc-edge);
+    border-radius: 8px; background: var(--nkc-soft); color: var(--nkc-ink); text-align: start; font: inherit;
+  }
+  & .nkc-card:is(:hover, [aria-pressed="true"]) { background: var(--wash); border-color: var(--tone); }
+  & .nkc-card-copy { display: grid; align-content: start; gap: 4px; padding: 9px 11px; }
+  & .nkc-card-kind { color: var(--tone); font-size: 11px; font-weight: 650; }
+  & .nkc-inspect { min-width: 0; overflow: hidden; border: 1px solid var(--nkc-edge); border-radius: 9px; background: var(--nkc-soft); }
+  & .nkc-inspect h3 { font-size: 16px; font-weight: 650; overflow-wrap: anywhere; }
+  & .nkc-inspect-head { padding: 12px 12px 0; }
+  & .nkc-inspect-meta { display: flex; flex-wrap: wrap; gap: 5px; }
+  & .nkc-inspect-titleblock { display: grid; gap: 6px; }
+  & .nkc-subtitle { color: var(--nkc-dim); font-size: 12px; overflow-wrap: anywhere; }
+  & .nkc-art {
+    position: relative; display: grid; place-items: center; isolation: isolate; overflow: hidden;
+    aspect-ratio: 3 / 1; border-bottom: 1px solid var(--nkc-edge); background: var(--wash, var(--nkc-soft));
+  }
+  & .nkc-art img { position: absolute; display: block; }
+  & :is(.nkc-art-image, .nkc-art-bg) { inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  & .nkc-art-bg { object-fit: cover; }
+  & .nkc-art-character { top: -16%; left: 0; width: 49%; height: 165%; object-fit: cover; object-position: top center; }
+  & .nkc-art-logo { top: 12%; right: 5%; width: 47%; height: 76%; object-fit: contain; }
+  & .nkc-art-fallback { color: var(--tone, var(--nkc-dim)); font-size: 12px; }
+  & :is(.nkc-badge, .nkc-state) { padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 650; }
+  & .nkc-badge { background: var(--wash); color: var(--tone); }
+  & .nkc-state { background: var(--nkc-paper); color: var(--nkc-dim); }
+  & .nkc-state[data-ending] { background: var(--nkc-alert-soft); color: var(--nkc-alert); }
+  & .nkc-detail { display: grid; gap: 0; padding: 10px 12px 12px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  & .nkc-detail div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; padding: 6px 0; }
+  & .nkc-detail div + div { border-top: 1px solid var(--nkc-edge); }
+  & .nkc-detail dt { color: var(--nkc-dim); }
+  & .nkc-detail dd { margin: 0; text-align: end; }
+  & .nkc-detail div[data-key="剩余"] dd { color: var(--nkc-blue); font-weight: 650; }
+  & .nkc-back { min-height: 28px; }
+  & .nkc-detail-footer { padding: 0 12px 12px; }
+  & .nkc-agenda { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); gap: 6px; padding: 9px 12px 12px; }
+  & .nkc-entry {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; min-height: 37px; padding: 5px 9px;
+    border: 1px solid var(--nkc-edge); border-radius: 7px; background: var(--nkc-paper); color: var(--nkc-ink); text-align: start; font: inherit; font-size: 12px;
+  }
+  & .nkc-entry:hover { border-color: var(--tone); }
+  & .nkc-entry .nkc-muted { margin-inline-start: auto; }
+  & .nkc-entry [data-ending] { color: var(--nkc-alert); }
+  & .nkc-no-agenda { padding: 7px 12px 12px; color: var(--nkc-dim); font-size: 12px; }
+}
+@media (max-width: 850px) {
+  #nkas-calendar-preview .nkc-content { grid-template-columns: 1fr; }
+  #nkas-calendar-preview .nkc-inspect[data-show-event] {
+    display: grid; grid-template-columns: minmax(210px, 41%) minmax(0, 1fr); align-items: start;
+  }
+  #nkas-calendar-preview .nkc-inspect > .nkc-art { height: 100%; width: 100%; border-bottom: 0; border-inline-end: 1px solid var(--nkc-edge); }
+}
+#nkas-calendar-preview[data-compact] {
+  & :is(.nkc-header, .nkc-tools) { padding: 10px 11px; }
+  & .nkc-tools { gap: 6px; }
+  & .nkc-period { font-size: 14px; }
+  & .nkc-nav { gap: 4px; }
+  & .nkc-filters { padding: 0 11px 10px; }
+  & .nkc-content { padding: 0 11px 11px; gap: 10px; }
+  & .nkc-days { border-bottom: 0; }
+  & .nkc-tracks { display: none; }
+  & .nkc-inspect[data-show-event] { display: block; }
+  & .nkc-inspect > .nkc-art { height: auto; border-inline-end: 0; border-bottom: 1px solid var(--nkc-edge); }
+}
+@media (pointer: coarse) {
+  #nkas-calendar-preview :is(.nkc-button, .nkc-switch .nkc-button, .nkc-entry) { min-height: 44px; }
+  #nkas-calendar-preview .nkc-arrow { min-width: 44px; }
+  #nkas-calendar-preview .nkc-bars { grid-auto-rows: 44px; }
+}
+@supports not (background: light-dark(white, black)) {
+  #nkas-calendar-preview {
+    --nkc-paper: #fff;
+    --nkc-soft: #f7f8fa;
+    --nkc-ink: #1b2029;
+    --nkc-dim: #5a636f;
+    --nkc-edge: #e0e5ec;
+    --nkc-grid: #ebeff5;
+    --nkc-blue: #0069b4;
+    --nkc-blue-soft: #e8f4ff;
+    --nkc-today: #f0f8ff;
+    --nkc-today-edge: #c1ddf5;
+    --nkc-alert: #9d3c19;
+    --nkc-alert-soft: #ffede1;
+    --nkc-shadow: #1b263014;
+    --nkc-blue-inverse: #fff;
+    & [data-kind="story"] { --tone: #7153b5; --wash: #eee7fc; }
+    & [data-kind="recruit"] { --tone: #1769aa; --wash: #e3f1ff; }
+    & [data-kind="raid"] { --tone: #157452; --wash: #dff4ec; }
+    & [data-kind="pass"] { --tone: #a13d71; --wash: #f8e6f1; }
+    & [data-kind="overclock"] { --tone: #8d501a; --wash: #fbedda; }
+    & [data-kind="arena"] { --tone: #47596c; --wash: #e9f0f6; }
+  }
+  .preview-page[data-theme="dark"] #nkas-calendar-preview {
+    --nkc-paper: #141414;
+    --nkc-soft: #1c1d20;
+    --nkc-ink: #f2f4fb;
+    --nkc-dim: #a9b0be;
+    --nkc-edge: #353942;
+    --nkc-grid: #2b2e35;
+    --nkc-blue: #70c4ff;
+    --nkc-blue-soft: #19354a;
+    --nkc-today: #182b3a;
+    --nkc-today-edge: #325778;
+    --nkc-alert: #ffb085;
+    --nkc-alert-soft: #472a20;
+    --nkc-shadow: #0004;
+    --nkc-blue-inverse: #102230;
+    & [data-kind="story"] { --tone: #bfa9f8; --wash: #302545; }
+    & [data-kind="recruit"] { --tone: #8ac7ff; --wash: #1c334e; }
+    & [data-kind="raid"] { --tone: #79dbb6; --wash: #1b3b31; }
+    & [data-kind="pass"] { --tone: #f4a8d1; --wash: #42293c; }
+    & [data-kind="overclock"] { --tone: #ffc694; --wash: #423222; }
+    & [data-kind="arena"] { --tone: #b5c6db; --wash: #2b3746; }
+  }
+}
+</style>
+
+<script id="official-snapshot" type="application/json">
+{
+  "at": "2026-12-10T18:25:06+08:00",
+  "events": [
+    {"id": "arena:ArenaChampionSeason:1796263200:20", "kind": "arena", "title": "冠軍競技場", "subtitle": "", "subtype": null, "type": "ArenaChampionSeason", "from": 1796263200000, "to": 1797173999000, "reset": 0, "mode": "image", "banner": "../assets/gui/calendar/arena/champion.png", "character": "", "background": ""},
+    {"id": "simulation_room:SimulationOverclockSeason:1790020800:5", "kind": "overclock", "title": "超頻賽季", "subtitle": "", "subtype": null, "type": "SimulationOverclockSeason", "from": 1790020800000, "to": 1797278399000, "reset": 1797278399000, "mode": "image", "banner": "https://www.blablalink.com/assets/nikke/version/default/assets/simulation_room-CZhRdwf-.png", "character": "", "background": ""},
+    {"id": "arena:ArenaSpecialSeason:1796241600:19", "kind": "arena", "title": "特殊競技場", "subtitle": "", "subtype": null, "type": "ArenaSpecialSeason", "from": 1796241600000, "to": 1797364799000, "reset": 0, "mode": "image", "banner": "../assets/gui/calendar/arena/special.png", "character": "", "background": ""},
+    {"id": "raid:SoloRaid:1796871600:4", "kind": "raid", "title": "單人突擊", "subtitle": "", "subtype": null, "type": "SoloRaid", "from": 1796871600000, "to": 1797451199000, "reset": 0, "mode": "image", "banner": "https://www.blablalink.com/assets/nikke/version/default/assets/raid1-Bf8sLNRY.png", "character": "", "background": ""},
+    {"id": "arena:ArenaRookieSeason:1796846400:18", "kind": "arena", "title": "新人競技場", "subtitle": "", "subtype": null, "type": "ArenaRookieSeason", "from": 1796846400000, "to": 1797969599000, "reset": 0, "mode": "image", "banner": "../assets/gui/calendar/arena/rookie.png", "character": "", "background": ""},
+    {"id": "character_gacha:PickupGachaEvent:1796266800:EVENT_BANNER_GACHA_RE_C075", "kind": "recruit", "title": "迪塞爾：冬日甜心", "subtitle": "限時招募復刻", "subtype": null, "type": "PickupGachaEvent", "from": 1796266800000, "to": 1798055999000, "reset": 0, "mode": "image", "banner": "https://sg-tools-cdn.blablalink.com/xz-38/tb-49/45259b851b93dc13549db006a3212fc1.webp", "character": "", "background": ""},
+    {"id": "character_gacha:PickupGachaEvent:1796266800:EVENT_BANNER_GACHA_RE_C073", "kind": "recruit", "title": "布麗德：靜默軌道", "subtitle": "限時招募復刻", "subtype": null, "type": "PickupGachaEvent", "from": 1796266800000, "to": 1798055999000, "reset": 0, "mode": "image", "banner": "https://sg-tools-cdn.blablalink.com/tl-98/xf-73/24c81ac1f59c0bff4712d74ed422b837.webp", "character": "", "background": ""},
+    {"id": "character_gacha:PickupGachaEvent:1796266800:EVENT_BANNER_GACHA_C522", "kind": "recruit", "title": "布蕾德：聖誕蛋糕", "subtitle": "限時招募", "subtype": null, "type": "PickupGachaEvent", "from": 1796266800000, "to": 1798055999000, "reset": 0, "mode": "image", "banner": "https://sg-tools-cdn.blablalink.com/xn-96/st-87/3b551ee43b7fef3d92d1ced239f2028d.webp", "character": "", "background": ""},
+    {"id": "skin_gacha:BoxGachaEvent:1796266800:EVENT_BANNER_COSTUME_GACHA_C280_02", "kind": "pass", "title": "紗隱牡丹", "subtitle": "美好日子", "subtype": "roulette", "type": "BoxGachaEvent", "from": 1796266800000, "to": 1798660799000, "reset": 0, "mode": "image", "banner": "https://sg-tools-cdn.blablalink.com/cu-56/fa-79/804cc32a0137313896cacd2b5bfed783.webp", "character": "", "background": ""},
+    {"id": "skin_gacha:EventPass:1796266800:EVENT_BANNER_HIDDENBADGE_PASS", "kind": "pass", "title": "錦衣藏徽", "subtitle": "美好日子", "subtype": "pass", "type": "EventPass", "from": 1796266800000, "to": 1798660799000, "reset": 0, "mode": "image", "banner": "https://sg-tools-cdn.blablalink.com/mq-03/yt-08/374545083b41fd7ff32acc1887bcf8d2.webp", "character": "", "background": ""},
+    {"id": "version_event:FieldHubEvent:1796266800:EVENT_BANNER_ACPUHOHOHOLDIT", "kind": "story", "title": "NO CALLER ID", "subtitle": "前往地面尋找神祕人傳送的語音訊息來源。", "subtype": null, "type": "FieldHubEvent", "from": 1796266800000, "to": 1798660799000, "reset": 0, "mode": "image", "banner": "https://sg-tools-cdn.blablalink.com/fl-52/de-28/752f89cf43ca90d1d9f68ba633e068de.webp", "character": "", "background": ""},
+    {"id": "character_gacha:PickupGachaEvent:1796846400:EVENT_BANNER_GACHA_C034", "kind": "recruit", "title": "基里：眼花魯道夫", "subtitle": "限時招募", "subtype": null, "type": "PickupGachaEvent", "from": 1796846400000, "to": 1798729199000, "reset": 0, "mode": "image", "banner": "https://sg-tools-cdn.blablalink.com/vx-98/sr-03/8af6857ce703ec869124b59b44ccd81c.webp", "character": "", "background": ""},
+    {"id": "skin_gacha:SeasonPass:1796050799:logo_season_pass_01", "kind": "pass", "title": "聖夜潛行", "subtitle": "雪之結晶", "subtype": "pass", "type": "SeasonPass", "from": 1796050799000, "to": 1798729199000, "reset": 0, "mode": "pass_composite", "banner": "https://sg-tools-cdn.blablalink.com/jw-33/wr-89/fu-87/8378355541cedd0c28f315d95e9a1370.webp", "character": "https://sg-tools-cdn.blablalink.com/qe-55/zj-12/c6ca16a3dcefb4235cbc7880b5cae18e.webp", "background": "https://www.blablalink.com/assets/nikke/version/default/assets/eventpass-bg-BErS4EuI.png"},
+    {"id": "skin_gacha:LoginEvent:1796673600:EVENT_BANNER_LOGIN_COZYROZYXMAS", "kind": "pass", "title": "毛絨兔兔", "subtitle": "美好日子", "subtype": null, "type": "LoginEvent", "from": 1796673600000, "to": 1799092799000, "reset": 0, "mode": "image", "banner": "https://sg-tools-cdn.blablalink.com/ki-72/pb-29/3b804a09e5bdd7ee3c742e76e42e9be5.webp", "character": "", "background": ""}
+  ]
+}
+</script>
+<script>
+(() => {
+  const root = document.getElementById('nkas-calendar-preview');
+  const get = (key) => root.querySelector(`[data-${key}]`);
+  const ui = Object.fromEntries(['range', 'filters', 'calendar', 'days', 'lines', 'bars', 'empty', 'cards', 'inspect'].map((key) => [key, get(key)]));
+  const dayMs = 86400000;
+  const offset = 8 * 3600000;
+  const snapshot = JSON.parse(document.getElementById('official-snapshot').textContent);
+  const now = Date.parse(snapshot.at);
+  const localDay = (ms) => Math.floor((ms + offset) / dayMs);
+  const today = localDay(now);
+  const date = (day) => new Date(day * dayMs);
+  const md = (day) => `${date(day).getUTCMonth() + 1}/${date(day).getUTCDate()}`;
+  const cn = (day) => `${date(day).getUTCMonth() + 1}月${date(day).getUTCDate()}日`;
+  const weekday = (day) => `周${'日一二三四五六'[date(day).getUTCDay()]}`;
+  const dayStart = (day) => day * dayMs - offset;
+  const hm = (ms) => new Date(ms + offset).toISOString().slice(11, 16);
+  const stamp = (ms, full = false) => {
+    const day = localDay(ms);
+    const year = date(day).getUTCFullYear();
+    return `${full || year !== date(today).getUTCFullYear() ? `${year}/` : ''}${md(day)} ${hm(ms)}`;
+  };
+  const kinds = { all: '全部', story: '剧情活动', recruit: '招募', raid: '突袭', pass: '时装', overclock: '超频', arena: '竞技场' };
+  const events = snapshot.events;
+  const byId = Object.fromEntries(events.map((event) => [event.id, event]));
+  const earliestKnownDay = Math.min(...events.map((event) => localDay(event.from)));
+  const latestKnownDay = Math.max(...events.map((event) => localDay(event.to - 1)));
+  let compact = root.clientWidth < 610;
+  const featured = events.find((event) => event.title.startsWith('布蕾德')) ?? events.find((event) => event.mode === 'image') ?? events[0];
+  const state = { anchor: today, day: today, event: featured?.id ?? null, filter: 'all', view: 'calendar' };
+  const page = document.getElementById('calendar-page');
+  function switchTheme(theme) {
+    page.dataset.theme = theme;
+    root.querySelectorAll('[data-palette]').forEach((tab) => tab.setAttribute('aria-pressed', String(tab.dataset.palette === theme)));
+  }
+
+  const overlaps = (event, from, to) => event.from < dayStart(to + 1) && event.to > dayStart(from);
+  const filtered = () => events.filter((event) => state.filter === 'all' || event.kind === state.filter);
+  const endsToday = (event) => event.to > now && localDay(event.to) === today;
+  const status = (event) => event.to <= now ? '已结束' : event.from > now ? '未开始' : endsToday(event) ? '今日结束' : '进行中';
+  const empty = (from, to) => to < earliestKnownDay || from > latestKnownDay ? '快照未覆盖此时段' : '没有符合条件的已收录活动';
+  const summary = (event) => `${event.title}，${kinds[event.kind]}，${stamp(event.from)} 至 ${stamp(event.to)}，${status(event)}`;
+  const el = (tag, text = '', className = '') => Object.assign(document.createElement(tag), { textContent: text, className });
+  const button = (text, className) => Object.assign(el('button', text, `${className}`), { type: 'button' });
+  const marker = (text, className) => {
+    const node = el('span', text, className);
+    node.setAttribute('aria-hidden', 'true');
+    return node;
+  };
+  const eventButton = (event, className) => {
+    const node = button('', className);
+    node.dataset.event = event.id;
+    node.dataset.kind = event.kind;
+    node.setAttribute('aria-label', summary(event));
+    return node;
+  };
+  function artwork(event, load = 'lazy') {
+    const figure = el('span', '', 'nkc-art');
+    figure.dataset.kind = event.kind;
+    figure.dataset.mode = event.mode;
+    const fallback = el('span', '暂无活动图', 'nkc-art-fallback');
+    figure.append(fallback);
+    const layers = event.mode === 'pass_composite'
+      ? [[event.background, 'nkc-art-bg'], [event.character, 'nkc-art-character'], [event.banner, 'nkc-art-logo']]
+      : [[event.banner, 'nkc-art-image']];
+    const available = layers.filter(([url]) => url);
+    fallback.hidden = available.length > 0;
+    let failed = 0;
+    for (const [url, className] of available) {
+      const img = el('img', '', className);
+      img.alt = '';
+      img.loading = load;
+      img.decoding = 'async';
+      img.referrerPolicy = 'no-referrer';
+      img.addEventListener('error', () => {
+        img.hidden = true;
+        if (++failed === available.length) {
+          fallback.textContent = '活动图暂不可用';
+          fallback.hidden = false;
+        }
+      }, { once: true });
+      img.src = url;
+      figure.append(img);
+    }
+    return figure;
+  }
+
+  for (const [kind, label] of Object.entries(kinds)) {
+    const chip = button('', 'nkc-button nkc-filter');
+    chip.dataset.filter = kind;
+    if (kind !== 'all') {
+      chip.dataset.kind = kind;
+      chip.append(marker('', 'nkc-dot'));
+    }
+    chip.append(document.createTextNode(label));
+    ui.filters.append(chip);
+  }
+
+  function render() {
+    const half = compact ? 3 : 7;
+    if (Math.abs(state.day - state.anchor) > half) state.anchor = state.day;
+    const from = state.anchor - half;
+    const to = state.anchor + half;
+    const shown = filtered().filter((event) => overlaps(event, from, to));
+    if (!shown.some((event) => event.id === state.event)) state.event = null;
+    const year = date(from).getUTCFullYear();
+    const toYear = date(to).getUTCFullYear();
+    ui.range.textContent = `${year}年${cn(from)} – ${year === toYear ? '' : `${toYear}年`}${cn(to)}`;
+    root.toggleAttribute('data-compact', compact);
+    root.style.setProperty('--nkc-columns', to - from + 1);
+    ui.calendar.hidden = state.view !== 'calendar';
+    ui.cards.hidden = state.view !== 'cards';
+    root.querySelectorAll('[data-view]').forEach((item) => item.setAttribute('aria-pressed', String(item.dataset.view === state.view)));
+    ui.filters.querySelectorAll('[data-filter]').forEach((item) => item.setAttribute('aria-pressed', String(item.dataset.filter === state.filter)));
+    const days = [];
+    const lines = [];
+    for (let day = from; day <= to; day++) {
+      const cell = button('', 'nkc-day');
+      const line = el('span');
+      const isToday = day === today;
+      cell.dataset.day = line.dataset.date = String(day);
+      cell.toggleAttribute('data-today', isToday);
+      line.toggleAttribute('data-today', isToday);
+      cell.setAttribute('aria-label', `${cn(day)}，${weekday(day)}${isToday ? '，今天' : ''}`);
+      if (isToday) cell.setAttribute('aria-current', 'date');
+      const n = date(day).getUTCDate();
+      cell.append(el('small', isToday ? '今天' : weekday(day)), el('b', n === 1 ? md(day) : String(n)));
+      days.push(cell);
+      lines.push(line);
+    }
+    ui.days.replaceChildren(...days);
+    ui.lines.replaceChildren(...lines);
+    const lanes = [];
+    const bars = shown.map((event) => {
+      // End timestamps are exclusive: an event ending exactly at midnight belongs to the preceding days.
+      const first = localDay(event.from);
+      const last = localDay(event.to - 1);
+      const left = Math.max(first, from);
+      const right = Math.min(last, to);
+      let lane = lanes.findIndex((parts) => parts.every(([a, b]) => b < left || a > right));
+      if (lane === -1) lane = lanes.push([]) - 1;
+      lanes[lane].push([left, right]);
+      const bar = eventButton(event, 'nkc-bar');
+      bar.dataset.tooltip = summary(event);
+      bar.style.gridColumn = `${left - from + 1} / ${right - from + 2}`;
+      bar.style.gridRow = String(lane + 1);
+      if (first < from && right > left) bar.append(marker('‹', 'nkc-cont'));
+      bar.append(el('span', event.title, 'nkc-label'));
+      if (endsToday(event) && right - left >= 4) bar.append(el('span', '今日结束', 'nkc-end'));
+      if (last > to && right > left) bar.append(marker('›', 'nkc-cont'));
+      return bar;
+    });
+    ui.bars.replaceChildren(...bars);
+    ui.empty.hidden = !!bars.length;
+    ui.empty.textContent = empty(from, to);
+    if (state.view === 'cards') {
+      const cards = [...shown].sort((a, b) => a.to - b.to).map((event) => {
+        const card = eventButton(event, 'nkc-card');
+        const copy = el('span', '', 'nkc-card-copy');
+        copy.append(el('span', `${kinds[event.kind]} · ${status(event)}`, 'nkc-card-kind'), el('strong', event.title),
+          el('span', `${stamp(event.from)} – ${stamp(event.to)}`, 'nkc-muted'));
+        card.append(artwork(event), copy);
+        return card;
+      });
+      ui.cards.replaceChildren(...(cards.length ? cards : [el('p', empty(from, to), 'nkc-empty')]));
+    } else ui.cards.replaceChildren();
+    showSelection();
+  }
+
+  function showSelection() {
+    ui.days.querySelectorAll('[data-day]').forEach((item) => item.setAttribute('aria-pressed', String(+item.dataset.day === state.day)));
+    ui.lines.querySelectorAll('[data-date]').forEach((line) => line.toggleAttribute('data-selected', +line.dataset.date === state.day));
+    root.querySelectorAll('button[data-event]').forEach((item) => item.setAttribute('aria-pressed', String(item.dataset.event === state.event)));
+    const selected = byId[state.event];
+    ui.inspect.toggleAttribute('data-show-event', !!selected);
+    const head = el('header', '', 'nkc-inspect-head');
+    if (selected) {
+      const info = el('div', '', 'nkc-inspect-copy');
+      const title = el('div', '', 'nkc-inspect-titleblock');
+      const meta = el('div', '', 'nkc-inspect-meta');
+      const badge = el('span', kinds[selected.kind], 'nkc-badge');
+      badge.dataset.kind = selected.kind;
+      const label = el('span', status(selected), 'nkc-state');
+      label.toggleAttribute('data-ending', endsToday(selected));
+      meta.append(badge, label);
+      if (selected.subtype) {
+        const subtype = el('span', selected.subtype === 'pass' ? 'PASS' : '转盘', 'nkc-badge');
+        subtype.dataset.kind = selected.kind;
+        meta.append(subtype);
+      }
+      title.append(meta, el('h3', selected.title));
+      if (selected.subtitle) title.append(el('p', selected.subtitle, 'nkc-subtitle'));
+      head.append(title);
+      const fields = [['开始', stamp(selected.from, true)], ['结束', stamp(selected.to, true)]];
+      if (selected.to > now) {
+        const pending = selected.from > now;
+        const diff = (pending ? selected.from : selected.to) - now;
+        const days = Math.floor(diff / dayMs);
+        const hours = Math.floor(diff / 3600000) % 24;
+        const minutes = Math.floor(diff / 60000) % 60;
+        const duration = [days && `${days} 天`, hours && `${hours} 小时`, !days && minutes && `${minutes} 分钟`].filter(Boolean).join(' ');
+        fields.push([pending ? '距离开始' : '剩余', duration || '不足 1 分钟']);
+      }
+      if (selected.reset) fields.push(['Buff 重置', stamp(selected.reset, true)]);
+      const detail = el('dl', '', 'nkc-detail');
+      for (const [key, value] of fields) {
+        const row = el('div');
+        row.dataset.key = key;
+        row.append(el('dt', key), el('dd', value));
+        detail.append(row);
+      }
+      const back = button('看所选日期', 'nkc-button nkc-back');
+      back.dataset.back = '';
+      const backRow = el('div', '', 'nkc-detail-footer');
+      backRow.append(back);
+      info.append(head, detail, backRow);
+      ui.inspect.replaceChildren(artwork(selected, 'eager'), info);
+      return;
+    }
+    const agenda = filtered().filter((event) => overlaps(event, state.day, state.day)).sort((a, b) => a.to - b.to);
+    head.append(el('h3', `${cn(state.day)} · ${weekday(state.day)}${state.day === today ? '（今天）' : ''}`));
+    if (agenda.length) head.append(el('span', `${agenda.length} 项活动`, 'nkc-muted'));
+    const list = agenda.length ? el('div', '', 'nkc-agenda') : el('p', empty(state.day, state.day), 'nkc-no-agenda');
+    for (const event of agenda) {
+      const entry = eventButton(event, 'nkc-entry');
+      const moment = localDay(event.to) === state.day ? `${hm(event.to)} 结束` : localDay(event.from) === state.day ? `${hm(event.from)} 开始` : kinds[event.kind];
+      const text = el('span', moment, 'nkc-muted');
+      text.toggleAttribute('data-ending', endsToday(event));
+      entry.append(marker('', 'nkc-dot'), el('span', event.title), text);
+      list.append(entry);
+    }
+    ui.inspect.replaceChildren(head, list);
+  }
+
+  root.addEventListener('click', (click) => {
+    const target = click.target.closest('button');
+    if (!target || !root.contains(target)) return;
+    const { palette, view, move, filter, day, event, back } = target.dataset;
+    if (palette) {
+      switchTheme(palette);
+      return;
+    }
+    if (view !== undefined) {
+      if (state.view === view) return;
+      state.view = view;
+      render();
+    } else if (move !== undefined) {
+      state.anchor = move === '0' ? today : state.anchor + Number(move);
+      state.day = state.anchor;
+      state.event = null;
+      render();
+    } else if (filter !== undefined) {
+      if (state.filter === filter) return;
+      state.filter = filter;
+      render();
+    } else if (day !== undefined) {
+      state.day = Number(day);
+      state.event = null;
+      showSelection();
+    } else if (event !== undefined) {
+      state.event = event;
+      showSelection();
+      if (target.classList.contains('nkc-entry')) get('back').focus();
+    } else if (back !== undefined) {
+      const last = state.event;
+      state.event = null;
+      showSelection();
+      const fallback = state.view === 'calendar' ? ui.days.querySelector('[aria-pressed="true"]') : root.querySelector('[data-view="cards"]');
+      const match = Array.from(ui.inspect.querySelectorAll('[data-event]')).find((item) => item.dataset.event === last);
+      (match || fallback)?.focus();
+    }
+  });
+
+  render();
+  new ResizeObserver(() => {
+    const next = root.clientWidth < 610;
+    if (compact === next) return;
+    compact = next;
+    render();
+  }).observe(root);
+})();
+</script>
+</body>
+</html>
