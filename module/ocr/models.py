@@ -1,4 +1,5 @@
 import json
+from functools import partial
 
 import numpy as np
 
@@ -8,13 +9,16 @@ from module.ocr.interval import OcrInterval
 from module.ocr.progress import OcrInitProgress
 
 
-def get_ocr_cpu_threads() -> int:
+def get_ocr_cpu_threads(config_name='nkas') -> int:
     """
-    从配置文件读取 OCR 线程数设置（NKAS.Optimization.OcrThreads），
+    从指定实例配置读取 OCR 线程数设置（NKAS.Optimization.OcrThreads），
     缺失、非法或非正数时回退为默认值 10。
+
+    Args:
+        config_name (str): 实例配置文件名，不含 `.json` 后缀。
     """
     try:
-        with open(filepath_config('nkas'), encoding='utf-8') as f:
+        with open(filepath_config(config_name), encoding='utf-8') as f:
             data = json.load(f)
         threads = int(data.get('NKAS', {}).get('Optimization', {}).get('OcrThreads', 10) or 10)
         return threads if threads > 0 else 10
@@ -38,12 +42,14 @@ def get_ocr_device() -> str:
         return 'cpu'
 
 
-def paddle_options(lang, model_type, interval=0):
+def paddle_options(lang, model_type, interval=0, config_name='nkas', cpu_threads=None):
     """
     NIKKEOcr 构造参数的唯一来源；dev_tools/ocr_benchmark.py 复用它，保证基准与运行时一致。
 
     Args:
         lang (str): 'ch' 或 'en'（数字模型）
+        config_name (str): 实例配置文件名，不含 `.json` 后缀。
+        cpu_threads (int | None): 显式线程数；未提供时从实例配置读取。
     """
     options = dict(
         lang=lang,
@@ -53,7 +59,7 @@ def paddle_options(lang, model_type, interval=0):
         use_textline_orientation=False,
         interval=interval,
         device=get_ocr_device(),
-        cpu_threads=get_ocr_cpu_threads(),
+        cpu_threads=cpu_threads if cpu_threads is not None else get_ocr_cpu_threads(config_name),
     )
     if lang == 'en':
         options.update(text_det_thresh=0.1, text_det_unclip_ratio=6.0)
@@ -73,30 +79,52 @@ def get_ocr_sidecar_enabled() -> bool:
         return False
 
 
-def create_local_model(lang, model_type, interval=0):
+def create_local_model(lang, model_type, interval=0, config_name='nkas', cpu_threads=None):
+    """按指定实例配置在当前进程中创建 PaddleOCR 模型。
+
+    未显式提供 `cpu_threads` 时，从 `config/<config_name>.json` 读取线程数；
+    传入线程数用于共享 OCR 服务复用调用方已解析的配置值。
+    """
     # 首次 import paddle 需数十秒，包一层心跳日志避免看起来像卡死
     with OcrInitProgress('Importing paddle library'):
         from module.ocr.nikke_ocr import NIKKEOcr
 
-    return NIKKEOcr(**paddle_options(lang, model_type, interval))
+    return NIKKEOcr(**paddle_options(lang, model_type, interval, config_name, cpu_threads))
 
 
 _shared_ocr_server = None
 
 
-def set_shared_ocr_server(server):
+def set_ocr_config_name(config_name):
+    """设置当前进程 OCR 模型使用的实例配置名。
+
+    Web worker 和独立运行入口按实例配置名设置该值。切换名称时清除本进程缓存的
+    OCR 客户端代理，避免后续请求继续使用旧实例配置创建的代理。
+    """
+    config_name = str(config_name or 'nkas')
+    if OCR_MODEL._config_name == config_name:
+        return
+    OCR_MODEL._config_name = config_name
+    OCR_MODEL._paddle_cache.clear()
+    OCR_MODEL._paddle_num_cache.clear()
+
+
+def set_shared_ocr_server(server, config_name=None):
     global _shared_ocr_server
     _shared_ocr_server = server
+    if config_name is not None:
+        set_ocr_config_name(config_name)
     OCR_MODEL._paddle_cache.clear()
     OCR_MODEL._paddle_num_cache.clear()
 
 
 class SharedOcrClient:
-    def __init__(self, server, lang, model_type, interval, command=None):
+    def __init__(self, server, lang, model_type, interval, command=None, config_name='nkas'):
         self._server = server
         self.lang = lang
         self.model_type = model_type
         self._command = tuple(command) if command else None
+        self._config_name = config_name
         self._throttle = OcrInterval(interval)
         self._warmed = False
 
@@ -113,22 +141,24 @@ class SharedOcrClient:
         self.check_interval()
         method = getattr(self._server, op)
         if self._warmed:
-            return method(self.lang, self.model_type, images, self._command)
+            return method(self.lang, self.model_type, images, self._command, self._config_name)
         with OcrInitProgress('Waiting for shared OCR model'):
-            result = method(self.lang, self.model_type, images, self._command)
+            result = method(self.lang, self.model_type, images, self._command, self._config_name)
         self._warmed = True
         return result
 
 
 class OcrModel:
-    def __init__(self, use_sidecar=True):
+    def __init__(self, use_sidecar=True, config_name='nkas'):
         """
         Args:
             use_sidecar (bool): False 时始终在本进程加载模型（侧车自身使用，避免递归代理）。
+            config_name (str): OCR 模型所属实例的配置文件名，不含 `.json` 后缀。
         """
         self._paddle_cache = {}
         self._paddle_num_cache = {}
         self._use_sidecar = use_sidecar
+        self._config_name = str(config_name or 'nkas')
         self._sidecar_unavailable_logged = False
 
     def _sidecar_command(self):
@@ -142,31 +172,47 @@ class OcrModel:
             self._sidecar_unavailable_logged = True
         return command
 
-    def _create(self, lang, model_type, interval):
+    def _create(self, lang, model_type, interval, config_name=None, cpu_threads=None):
+        config_name = str(config_name or self._config_name)
         command = self._sidecar_command()
         if self._use_sidecar and _shared_ocr_server is not None:
-            return SharedOcrClient(_shared_ocr_server, lang, model_type, interval, command)
+            return SharedOcrClient(_shared_ocr_server, lang, model_type, interval, command, config_name)
         if command:
             from module.ocr.remote import RemoteOcr
 
-            return RemoteOcr(lang, model_type, interval, command)
-        return create_local_model(lang, model_type, interval)
+            return RemoteOcr(
+                lang, model_type, interval, command,
+                local_factory=partial(create_local_model, config_name=config_name, cpu_threads=cpu_threads),
+                config_name=config_name,
+            )
+        return create_local_model(lang, model_type, interval, config_name, cpu_threads)
 
-    def paddle(self, model_type, interval):
-        if model_type not in self._paddle_cache:
-            self._paddle_cache[model_type] = self._create('ch', model_type, interval)
-        return self._paddle_cache[model_type]
+    def paddle(self, model_type, interval, config_name=None):
+        config_name = str(config_name or self._config_name)
+        cpu_threads = get_ocr_cpu_threads(config_name)
+        cache_key = (model_type, cpu_threads)
+        if cache_key not in self._paddle_cache:
+            self._paddle_cache[cache_key] = self._create(
+                'ch', model_type, interval, config_name, cpu_threads,
+            )
+        return self._paddle_cache[cache_key]
 
-    def paddle_num(self, model_type, interval):
-        if model_type not in self._paddle_num_cache:
-            self._paddle_num_cache[model_type] = self._create('en', model_type, interval)
-        return self._paddle_num_cache[model_type]
+    def paddle_num(self, model_type, interval, config_name=None):
+        config_name = str(config_name or self._config_name)
+        cpu_threads = get_ocr_cpu_threads(config_name)
+        cache_key = (model_type, cpu_threads)
+        if cache_key not in self._paddle_num_cache:
+            self._paddle_num_cache[cache_key] = self._create(
+                'en', model_type, interval, config_name, cpu_threads,
+            )
+        return self._paddle_num_cache[cache_key]
 
-    def get_model_by(self, lang='ch', model_type='mobile', interval=0):
+    def get_model_by(self, lang='ch', model_type='mobile', interval=0, config_name=None):
+        config_name = str(config_name or self._config_name)
         if lang == 'ch':
-            return self.paddle(model_type=model_type, interval=interval)
+            return self.paddle(model_type=model_type, interval=interval, config_name=config_name)
         elif lang in ('en', 'num'):
-            return self.paddle_num(model_type=model_type, interval=interval)
+            return self.paddle_num(model_type=model_type, interval=interval, config_name=config_name)
         else:
             raise ValueError(f'Unsupported lang: {lang}')
 

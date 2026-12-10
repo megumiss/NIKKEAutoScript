@@ -50,6 +50,9 @@ class NikkeAutoScript:
             sys.exit(1)
 
         self.config_name = config_name
+        from module.ocr.models import set_ocr_config_name
+
+        set_ocr_config_name(config_name)
         # Skip first restart
         self.is_first_task = True
         # Failure count of tasks

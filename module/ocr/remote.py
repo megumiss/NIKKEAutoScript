@@ -145,9 +145,20 @@ def stop_sidecars():
 
 
 class RemoteOcr:
-    def __init__(self, lang, model_type, interval, command, local_factory=None):
+    def __init__(self, lang, model_type, interval, command, local_factory=None, config_name='nkas'):
+        """初始化 OCR 侧车代理。
+
+        Args:
+            lang (str): 识别语言，支持 `ch` 或 `en`。
+            model_type (str): OCR 模型类型，支持项目配置的 `mobile` 或 `server`。
+            interval (float): 两次识别请求的最小间隔，单位为秒。
+            command (tuple[str]): 启动 OCR 侧车进程的命令参数。
+            local_factory (Callable | None): 侧车失败时创建本地模型的工厂。
+            config_name (str): 实例配置文件名，不含 `.json` 后缀。
+        """
         self.lang = lang
         self.model_type = model_type
+        self.config_name = str(config_name or 'nkas')
         self._throttle = OcrInterval(interval)
         self._sidecar = get_sidecar(command)
         self._conn = None
@@ -206,7 +217,12 @@ class RemoteOcr:
     def _request(self, op, images):
         if self._conn is None:
             self._conn = self._connect()
-        header = {'op': op, 'lang': self.lang, 'model_type': self.model_type}
+        header = {
+            'op': op,
+            'lang': self.lang,
+            'model_type': self.model_type,
+            'config_name': self.config_name,
+        }
         if self._warmed:
             send_message(self._conn, header, images)
             reply, _ = recv_message(self._conn)

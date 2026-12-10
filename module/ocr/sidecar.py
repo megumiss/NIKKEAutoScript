@@ -40,7 +40,12 @@ def _handle(header, arrays):
     if op not in ('predict', 'recognize'):
         return {'ok': False, 'error': f'unknown op {op!r}'}
     images = [a.copy() for a in arrays]
-    result = getattr(_models, op)(header.get('lang', 'ch'), header.get('model_type', 'mobile'), images)
+    result = getattr(_models, op)(
+        header.get('lang', 'ch'),
+        header.get('model_type', 'mobile'),
+        images,
+        config_name=header.get('config_name', 'nkas'),
+    )
     return {'ok': True, 'result': result}
 
 

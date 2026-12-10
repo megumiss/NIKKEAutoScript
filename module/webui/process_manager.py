@@ -636,7 +636,9 @@ class ProcessManager:
         set_preview_queue(pq, preview_wanted)
 
         from module.ocr.models import set_shared_ocr_server
-        set_shared_ocr_server(ocr_server)
+        set_shared_ocr_server(
+            ocr_server, config_name=config_name,
+        )
 
         from module.config.config import NikkeConfig
 
