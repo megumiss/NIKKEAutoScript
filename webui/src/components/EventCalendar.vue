@@ -1,77 +1,169 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import AppIcon from './AppIcon.vue'
+import EventCalendarActivity from './EventCalendarActivity.vue'
+import { calendarBars, calendarDay, calendarSpan, dateFromDay, type CalendarItem } from './eventCalendarLayout'
 import { api } from '../api/client'
-
-type CalendarItem = {
-  id: string
-  category: string
-  type: string
-  subtype?: string | null
-  title: string
-  subtitle?: string
-  start_time: number
-  end_time: number
-  stage_start_time?: number
-  stage_end_time?: number
-  source_order: number
-  banner_mode: 'image' | 'pass_composite' | 'placeholder'
-  banner_url?: string
-  character_url?: string
-  background_url?: string
-}
 
 const props = defineProps<{ language: string }>()
 const emit = defineEmits<{ error: [message: string] }>()
 
 const labels: Record<string, Record<string, string>> = {
-  '活动日历': { 'en-US': 'Activity calendar', 'ja-JP': 'イベントカレンダー' },
+  '活动日历': { 'en-US': 'Event calendar', 'ja-JP': 'イベントカレンダー' },
   '全部': { 'en-US': 'All', 'ja-JP': 'すべて' },
   '招募': { 'en-US': 'Recruitment', 'ja-JP': '募集' },
+  '突袭': { 'en-US': 'Raid', 'ja-JP': 'レイド' },
   '超频': { 'en-US': 'Overclock', 'ja-JP': 'オーバークロック' },
   '时装': { 'en-US': 'Costumes', 'ja-JP': 'コスチューム' },
   '剧情活动': { 'en-US': 'Story events', 'ja-JP': 'ストーリーイベント' },
   '竞技场': { 'en-US': 'Arena', 'ja-JP': 'アリーナ' },
+  '查看官方活动日历': { 'en-US': 'View official event calendar', 'ja-JP': '公式イベントカレンダーを見る' },
   '刷新': { 'en-US': 'Refresh', 'ja-JP': '更新' },
-  '更新于': { 'en-US': 'Updated', 'ja-JP': '更新' },
+  '更新于': { 'en-US': 'Updated', 'ja-JP': '更新日時' },
+  '加载中…': { 'en-US': 'Loading…', 'ja-JP': '読み込み中…' },
   '开始': { 'en-US': 'Starts', 'ja-JP': '開始' },
   '结束': { 'en-US': 'Ends', 'ja-JP': '終了' },
   '剩余': { 'en-US': 'Remaining', 'ja-JP': '残り' },
+  '距离开始': { 'en-US': 'Starts in', 'ja-JP': '開始まで' },
   '距离Buff重置': { 'en-US': 'Until Buff reset', 'ja-JP': 'バフリセットまで' },
+  'Buff 重置': { 'en-US': 'Buff reset', 'ja-JP': 'バフリセット' },
+  '进行中': { 'en-US': 'In progress', 'ja-JP': '開催中' },
+  '未开始': { 'en-US': 'Upcoming', 'ja-JP': '開催予定' },
+  '已结束': { 'en-US': 'Ended', 'ja-JP': '終了済み' },
+  '今日结束': { 'en-US': 'Ends today', 'ja-JP': '本日終了' },
   '即将结束': { 'en-US': 'Ending soon', 'ja-JP': 'まもなく終了' },
   '最后6小时': { 'en-US': 'Final 6 hours', 'ja-JP': '残り6時間' },
   '暂无进行中的活动': { 'en-US': 'No active events', 'ja-JP': '開催中のイベントはありません' },
-  '活动数据加载失败': { 'en-US': 'Unable to load activity data', 'ja-JP': 'イベントデータを読み込めません' },
+  '暂无该时段数据': { 'en-US': 'No event data for these dates', 'ja-JP': 'この期間のイベントデータはありません' },
+  '暂无匹配的活动': { 'en-US': 'No matching events', 'ja-JP': '条件に合うイベントはありません' },
+  '活动数据加载失败': { 'en-US': 'Unable to load event data', 'ja-JP': 'イベントデータを読み込めません' },
+  '刷新失败，显示上次获取的数据。': { 'en-US': 'Refresh failed. Showing the last available data.', 'ja-JP': '更新に失敗しました。前回取得したデータを表示しています。' },
+  '暂无活动图': { 'en-US': 'Artwork unavailable', 'ja-JP': 'イベント画像はありません' },
   '不足1分钟': { 'en-US': 'Less than 1 minute', 'ja-JP': '1分未満' },
   '天': { 'en-US': 'd', 'ja-JP': '日' },
   '小时': { 'en-US': 'h', 'ja-JP': '時間' },
   '分钟': { 'en-US': 'm', 'ja-JP': '分' },
   '转盘': { 'en-US': 'Roulette', 'ja-JP': 'ルーレット' },
+  '显示方式': { 'en-US': 'View', 'ja-JP': '表示形式' },
+  '活动分类': { 'en-US': 'Event categories', 'ja-JP': 'イベントの分類' },
+  '日历': { 'en-US': 'Calendar', 'ja-JP': 'カレンダー' },
+  '卡片': { 'en-US': 'Cards', 'ja-JP': 'カード' },
+  '本地时间': { 'en-US': 'Local time', 'ja-JP': 'ローカル時間' },
+  '上一周': { 'en-US': 'Previous week', 'ja-JP': '前の週' },
+  '下一周': { 'en-US': 'Next week', 'ja-JP': '次の週' },
+  '今天': { 'en-US': 'Today', 'ja-JP': '今日' },
+  '选择日期': { 'en-US': 'Select a date', 'ja-JP': '日付を選択' },
+  '跨日活动': { 'en-US': 'Event timeline', 'ja-JP': 'イベントのタイムライン' },
+  '活动详情': { 'en-US': 'Event details', 'ja-JP': 'イベントの詳細' },
+  '当日活动': { 'en-US': 'Events on selected date', 'ja-JP': '選択日のイベント' },
+  '看所选日期': { 'en-US': 'Back to date', 'ja-JP': '選択日に戻る' },
 }
 
 const tabs = [
   { key: 'all', label: '全部' },
-  { key: 'character_gacha', label: '招募' },
-  { key: 'raid', label: 'Raid' },
-  { key: 'simulation_room', label: '超频' },
-  { key: 'skin_gacha', label: '时装' },
   { key: 'version_event', label: '剧情活动' },
+  { key: 'character_gacha', label: '招募' },
+  { key: 'raid', label: '突袭' },
+  { key: 'skin_gacha', label: '时装' },
+  { key: 'simulation_room', label: '超频' },
   { key: 'arena', label: '竞技场' },
 ]
-const categoryOrder: Record<string, number> = Object.fromEntries(tabs.slice(1).map((tab, index) => [tab.key, index]))
+const viewModes = [{ key: 'calendar', label: '日历' }, { key: 'cards', label: '卡片' }] as const
+const categoryLabels = new Map(tabs.map(tab => [tab.key, tab.label]))
+const categoryOrder = new Map(tabs.map((tab, index) => [tab.key, index]))
+const officialLanguage: Record<string, string> = { 'zh-CN': 'zh-TW', 'en-US': 'en', 'ja-JP': 'ja' }
+const root = ref<HTMLElement>()
+const daysGrid = ref<HTMLElement>()
+const detailColumn = ref<HTMLElement>()
+const backToDate = ref<HTMLButtonElement>()
 const items = ref<CalendarItem[]>([])
 const activeTab = ref('all')
+const viewMode = ref<'calendar' | 'cards'>('calendar')
+const layout = ref<'wide' | 'stacked' | 'compact'>('wide')
 const loading = ref(true)
 const refreshing = ref(false)
 const loadFailed = ref(false)
+const hasSnapshot = ref(false)
 const updatedAt = ref(0)
 const now = ref(Math.floor(Date.now() / 1000))
-const failedBanners = ref<Record<string, boolean>>({})
+const today = computed(() => calendarDay(now.value))
+const anchorDay = ref(today.value)
+const selectedDay = ref(today.value)
+const selectedId = ref<string | null>(null)
 let clockTimer: number | undefined
+let observer: ResizeObserver | undefined
+let loadSequence = 0
+let snapshotLanguage = ''
+let initialSelection = true
+
+const language = computed(() => props.language || 'zh-CN')
+const officialUrl = computed(() => `https://www.blablalink.com/activity-calendar?lang=${officialLanguage[language.value] || 'en'}`)
+const dateTimeFormat = computed(() => new Intl.DateTimeFormat(language.value, {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+}))
+const timeFormat = computed(() => new Intl.DateTimeFormat(language.value, {
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+}))
+const dayFormat = computed(() => new Intl.DateTimeFormat(language.value, {
+  month: 'long', day: 'numeric', weekday: 'long', timeZone: 'UTC',
+}))
+const weekdayFormat = computed(() => new Intl.DateTimeFormat(language.value, { weekday: 'short', timeZone: 'UTC' }))
+const periodFormat = computed(() => new Intl.DateTimeFormat(language.value, {
+  year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC',
+}))
+
+const halfWindow = computed(() => layout.value === 'compact' ? 3 : 7)
+const firstDay = computed(() => anchorDay.value - halfWindow.value)
+const lastDay = computed(() => anchorDay.value + halfWindow.value)
+const spanCount = computed(() => lastDay.value - firstDay.value + 1)
+const dateCells = computed(() => Array.from({ length: spanCount.value }, (_, index) => {
+  const day = firstDay.value + index
+  const date = dateFromDay(day)
+  const number = date.getUTCDate()
+  return { day, weekday: weekdayFormat.value.format(date), number: number === 1 ? `${date.getUTCMonth() + 1}/1` : number }
+}))
+const periodText = computed(() => {
+  const formatter = periodFormat.value as Intl.DateTimeFormat & { formatRange?: (start: Date, end: Date) => string }
+  const start = dateFromDay(firstDay.value)
+  const end = dateFromDay(lastDay.value)
+  return formatter.formatRange?.(start, end) ?? `${formatter.format(start)} – ${formatter.format(end)}`
+})
+const spans = computed(() => items.value.map(calendarSpan))
+const inWindow = computed(() => spans.value.filter(span => span.firstDay <= lastDay.value && span.lastDay >= firstDay.value))
+const bars = computed(() => calendarBars(inWindow.value.filter(span => matchesTab(span.item)), firstDay.value, lastDay.value))
+const dayItems = computed(() => spans.value
+  .filter(span => span.firstDay <= selectedDay.value && span.lastDay >= selectedDay.value))
+const agenda = computed(() => dayItems.value.map(span => span.item).filter(matchesTab).sort(compareItems))
+const activeItems = computed(() => items.value.filter(item => item.start_time <= now.value && item.end_time > now.value))
+const cards = computed(() => activeItems.value.filter(matchesTab).sort(compareItems))
+const selectedItem = computed(() => inWindow.value.find(span => span.item.id === selectedId.value && matchesTab(span.item))?.item)
 
 function t(source: string) {
-  return props.language === 'zh-CN' ? source : labels[source]?.[props.language] || source
+  return labels[source]?.[language.value] || source
+}
+
+function matchesTab(item: CalendarItem) {
+  return activeTab.value === 'all' || item.category === activeTab.value
+}
+
+function compareItems(left: CalendarItem, right: CalendarItem) {
+  return left.end_time - right.end_time
+    || (categoryOrder.get(left.category) ?? 99) - (categoryOrder.get(right.category) ?? 99)
+    || left.start_time - right.start_time
+    || left.source_order - right.source_order
+}
+
+function formatDateTime(timestamp: number) {
+  return dateTimeFormat.value.format(new Date(timestamp * 1000))
+}
+
+function dayLabel(day: number) {
+  return dayFormat.value.format(dateFromDay(day))
+}
+
+function categoryLabel(category: string) {
+  return t(categoryLabels.get(category) || category)
 }
 
 function subtypeLabel(subtype?: string | null) {
@@ -80,34 +172,8 @@ function subtypeLabel(subtype?: string | null) {
   return subtype || ''
 }
 
-function categoryLabel(category: string) {
-  return t(tabs.find(tab => tab.key === category)?.label || category)
-}
-
-const visibleItems = computed(() => items.value
-  .filter(item => item.end_time > now.value && (activeTab.value === 'all' || item.category === activeTab.value))
-  .sort((left, right) => left.end_time - right.end_time
-    || (categoryOrder[left.category] ?? 99) - (categoryOrder[right.category] ?? 99)
-    || left.start_time - right.start_time
-    || left.source_order - right.source_order))
-
-function formatDateTime(timestamp: number) {
-  if (!timestamp) return '—'
-  return new Intl.DateTimeFormat(props.language || 'zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
-  }).format(new Date(timestamp * 1000))
-}
-
-function remainingSeconds(item: CalendarItem) {
-  return Math.max(0, item.end_time - now.value)
-}
-
-function remainingText(item: CalendarItem) {
-  return remainingTextUntil(item.end_time)
-}
-
 function remainingTextUntil(timestamp: number) {
-  const seconds = Math.max(0, timestamp - now.value)
+  const seconds = timestamp - now.value
   if (seconds < 60) return t('不足1分钟')
   const days = Math.floor(seconds / 86400)
   const hours = Math.floor((seconds % 86400) / 3600)
@@ -119,190 +185,391 @@ function remainingTextUntil(timestamp: number) {
   return parts.join(' ')
 }
 
-function urgency(item: CalendarItem) {
-  const seconds = remainingSeconds(item)
-  if (seconds <= 6 * 3600) return 'critical'
-  if (seconds <= 24 * 3600) return 'soon'
-  return ''
+function endsToday(item: CalendarItem) {
+  return item.start_time <= now.value && item.end_time > now.value && calendarDay(item.end_time - 1) === today.value
 }
 
-function urgencyLabel(item: CalendarItem) {
-  return urgency(item) === 'critical' ? t('最后6小时') : urgency(item) === 'soon' ? t('即将结束') : ''
+function statusLabel(item: CalendarItem) {
+  if (item.end_time <= now.value) return t('已结束')
+  if (item.start_time > now.value) return t('未开始')
+  if (item.end_time - now.value <= 6 * 3600) return t('最后6小时')
+  if (endsToday(item)) return t('今日结束')
+  if (item.end_time - now.value <= 86400) return t('即将结束')
+  return t('进行中')
 }
 
-function bannerFailed(item: CalendarItem) {
-  failedBanners.value[item.id] = true
+function itemTimings(item: CalendarItem) {
+  const fields: { label: string; value: string; emphasis?: boolean }[] = [
+    { label: t('开始'), value: formatDateTime(item.start_time) },
+    { label: t('结束'), value: formatDateTime(item.end_time) },
+  ]
+  if (item.start_time > now.value) {
+    fields.push({ label: t('距离开始'), value: remainingTextUntil(item.start_time), emphasis: true })
+  } else if (item.end_time > now.value) {
+    fields.push({ label: t('剩余'), value: remainingTextUntil(item.end_time), emphasis: true })
+  }
+  if (item.stage_end_time && item.stage_end_time > now.value && item.end_time > now.value) {
+    fields.push(
+      { label: t('Buff 重置'), value: formatDateTime(item.stage_end_time) },
+      { label: t('距离Buff重置'), value: remainingTextUntil(item.stage_end_time), emphasis: true },
+    )
+  }
+  return fields
 }
 
-async function loadCalendar(forceRefresh = false) {
-  if (forceRefresh) refreshing.value = true
-  else if (!items.value.length) loading.value = true
-  try {
-    const params = new URLSearchParams({ language: props.language || 'zh-CN' })
-    if (forceRefresh) params.set('refresh', '1')
-    const result = await api.get(`/api/calendar?${params.toString()}`)
-    items.value = Array.isArray(result.items) ? result.items : []
-    updatedAt.value = Number(result.updated_at || 0)
-    failedBanners.value = {}
-    loadFailed.value = false
-    now.value = Math.floor(Date.now() / 1000)
-  } catch (exception: any) {
-    loadFailed.value = !items.value.length
-    emit('error', exception.message || t('活动数据加载失败'))
-  } finally {
-    loading.value = false
-    refreshing.value = false
+function activityProps(item: CalendarItem) {
+  return {
+    item,
+    category: categoryLabel(item.category),
+    subtype: subtypeLabel(item.subtype),
+    status: statusLabel(item),
+    warning: item.start_time <= now.value && item.end_time > now.value && item.end_time - now.value <= 86400,
+    timings: itemTimings(item),
+    placeholder: t('暂无活动图'),
   }
 }
 
+function eventLabel(item: CalendarItem) {
+  return `${item.title} · ${categoryLabel(item.category)} · ${formatDateTime(item.start_time)} – ${formatDateTime(item.end_time)}`
+}
+
+function agendaLabel(item: CalendarItem) {
+  if (calendarDay(item.end_time - 1) === selectedDay.value) {
+    const time = calendarDay(item.end_time) === selectedDay.value
+      ? timeFormat.value.format(new Date(item.end_time * 1000)) : '24:00'
+    return `${t('结束')} ${time}`
+  }
+  if (calendarDay(item.start_time) === selectedDay.value) {
+    return `${t('开始')} ${timeFormat.value.format(new Date(item.start_time * 1000))}`
+  }
+  return categoryLabel(item.category)
+}
+
+function selectDay(day: number) {
+  initialSelection = false
+  selectedDay.value = day
+  selectedId.value = null
+}
+
+function moveWeek(weeks: number) {
+  anchorDay.value = weeks ? anchorDay.value + weeks * 7 : today.value
+  selectDay(anchorDay.value)
+}
+
+function selectCategory(category: string) {
+  initialSelection = false
+  activeTab.value = category
+  if (!selectedItem.value) selectedId.value = null
+}
+
+function selectEvent(item: CalendarItem, fromAgenda = false) {
+  initialSelection = false
+  const { firstDay: start, lastDay: end } = calendarSpan(item)
+  selectedDay.value = Math.max(firstDay.value, start, Math.min(selectedDay.value, end))
+  selectedId.value = item.id
+  if (fromAgenda || layout.value === 'stacked') {
+    void nextTick(() => {
+      backToDate.value?.focus({ preventScroll: true })
+      detailColumn.value?.scrollIntoView({ block: 'nearest' })
+    })
+  }
+}
+
+async function showAgenda() {
+  const id = selectedId.value
+  selectedId.value = null
+  await nextTick()
+  const buttons = detailColumn.value?.querySelectorAll<HTMLButtonElement>('button[data-event-id]')
+  const entry = buttons && Array.from(buttons).find(button => button.dataset.eventId === id)
+  const target = entry ?? daysGrid.value?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')
+  target?.focus()
+}
+
+async function loadCalendar(forceRefresh = false) {
+  const sequence = ++loadSequence
+  const requestedLanguage = language.value
+  if (snapshotLanguage !== requestedLanguage) {
+    hasSnapshot.value = false
+    items.value = []
+    updatedAt.value = 0
+  }
+  loading.value = !hasSnapshot.value
+  refreshing.value = forceRefresh
+  loadFailed.value = false
+  try {
+    const params = new URLSearchParams({ language: requestedLanguage, scope: 'timeline' })
+    if (forceRefresh) params.set('refresh', '1')
+    const result = await api.get(`/api/calendar?${params.toString()}`)
+    if (sequence !== loadSequence) return
+    if (!Array.isArray(result.items)) throw new Error(t('活动数据加载失败'))
+    items.value = result.items.filter((item: CalendarItem) => Number.isSafeInteger(item?.start_time)
+      && Number.isSafeInteger(item.end_time) && item.start_time > 0 && item.end_time > item.start_time)
+    updatedAt.value = Number(result.updated_at || 0)
+    snapshotLanguage = requestedLanguage
+    hasSnapshot.value = true
+    now.value = Math.floor(Date.now() / 1000)
+    if (initialSelection) {
+      initialSelection = false
+      if (layout.value !== 'compact') {
+        const featured = activeItems.value.find(item => item.category === 'character_gacha') ?? activeItems.value[0]
+        if (featured) selectedId.value = featured.id
+      }
+    }
+  } catch (exception: unknown) {
+    if (sequence !== loadSequence) return
+    loadFailed.value = true
+    emit('error', exception instanceof Error ? exception.message : t('活动数据加载失败'))
+  } finally {
+    if (sequence === loadSequence) {
+      loading.value = false
+      refreshing.value = false
+    }
+  }
+}
+
+function updateLayout(width: number) {
+  layout.value = width < 610 ? 'compact' : width < 860 ? 'stacked' : 'wide'
+  if (selectedDay.value < firstDay.value || selectedDay.value > lastDay.value) anchorDay.value = selectedDay.value
+}
+
+watch(today, (day, previous) => {
+  if (selectedDay.value === previous) selectedDay.value = day
+  if (anchorDay.value === previous && Math.abs(selectedDay.value - day) <= halfWindow.value) anchorDay.value = day
+})
+watch(language, () => loadCalendar())
 onMounted(() => {
-  loadCalendar()
+  if (root.value) {
+    updateLayout(root.value.clientWidth)
+    observer = new ResizeObserver(([entry]) => updateLayout(entry.contentRect.width))
+    observer.observe(root.value)
+  }
+  void loadCalendar()
   clockTimer = window.setInterval(() => {
     const previous = now.value
     now.value = Math.floor(Date.now() / 1000)
     const crossedStageBoundary = items.value.some(item => item.stage_end_time
       && previous < item.stage_end_time && now.value >= item.stage_end_time)
-    if (crossedStageBoundary) loadCalendar()
+    if (!loading.value && !refreshing.value && (crossedStageBoundary || calendarDay(previous) !== today.value)) {
+      void loadCalendar()
+    }
   }, 60 * 1000)
 })
-
-watch(() => props.language, () => loadCalendar())
-onBeforeUnmount(() => window.clearInterval(clockTimer))
+onBeforeUnmount(() => {
+  loadSequence += 1
+  observer?.disconnect()
+  window.clearInterval(clockTimer)
+})
 </script>
 
 <template>
-  <section class="event-calendar">
-    <header class="event-calendar-head">
-      <div>
-        <h2>{{ t('活动日历') }}</h2>
-        <div v-if="updatedAt" class="event-updated">{{ t('更新于') }} {{ formatDateTime(updatedAt) }}</div>
+  <section ref="root" class="card event-calendar" :data-layout="layout" aria-labelledby="event-calendar-title">
+    <header class="calendar-head">
+      <div class="calendar-heading">
+        <span class="calendar-icon"><AppIcon name="calendar" color="currentColor" :size="18" /></span>
+        <h2 id="event-calendar-title">{{ t('活动日历') }}</h2>
+        <a class="calendar-source" :href="officialUrl" :aria-label="t('查看官方活动日历')"
+          target="_blank" rel="noopener noreferrer" :title="updatedAt ? `${t('更新于')} ${formatDateTime(updatedAt)}` : undefined">
+          {{ updatedAt ? `${t('更新于')} ${formatDateTime(updatedAt)}` : t('查看官方活动日历') }}
+          <AppIcon name="external" :size="12" />
+        </a>
       </div>
-      <button class="btn sm event-refresh" type="button" :disabled="refreshing" :title="t('刷新')" @click="loadCalendar(true)">
-        <span class="event-refresh-icon" :class="{ spinning: refreshing }" aria-hidden="true"><AppIcon name="refresh" :size="14" /></span>
-        {{ t('刷新') }}
-      </button>
+      <div class="calendar-actions">
+        <div class="calendar-views" role="group" :aria-label="t('显示方式')">
+          <button v-for="mode in viewModes" :key="mode.key" class="btn sm" type="button"
+            :aria-pressed="viewMode === mode.key" @click="viewMode = mode.key">{{ t(mode.label) }}</button>
+        </div>
+        <button class="btn sm calendar-refresh" type="button" :disabled="loading || refreshing" @click="loadCalendar(true)">
+          <span :class="{ spinning: refreshing }"><AppIcon name="refresh" color="currentColor" :size="14" /></span>
+          {{ t('刷新') }}
+        </button>
+      </div>
     </header>
 
-    <div class="event-tabs" role="tablist" :aria-label="t('活动日历')">
-      <button
-        v-for="tab in tabs"
-        :key="tab.key"
-        type="button"
-        role="tab"
-        class="event-tab"
-        :class="{ active: activeTab === tab.key }"
-        :aria-selected="activeTab === tab.key"
-        @click="activeTab = tab.key"
-      >{{ t(tab.label) }}</button>
-    </div>
+    <p v-if="loadFailed && hasSnapshot" class="calendar-notice" role="status">{{ t('刷新失败，显示上次获取的数据。') }}</p>
+    <p v-if="loading" class="calendar-empty" role="status">{{ t('加载中…') }}</p>
+    <p v-else-if="loadFailed && !hasSnapshot" class="calendar-empty" role="status">{{ t('活动数据加载失败') }}</p>
+    <template v-else>
+      <div v-if="viewMode === 'calendar'" class="calendar-toolbar">
+        <div class="calendar-period">
+          <strong aria-live="polite">{{ periodText }}</strong><span>{{ t('本地时间') }}</span>
+        </div>
+        <div class="calendar-navigation">
+          <button class="btn sm week-arrow previous" type="button" :aria-label="t('上一周')" @click="moveWeek(-1)">
+            <AppIcon name="arrow-right" :size="14" />
+          </button>
+          <button class="btn sm" type="button" @click="moveWeek(0)">{{ t('今天') }}</button>
+          <button class="btn sm week-arrow" type="button" :aria-label="t('下一周')" @click="moveWeek(1)">
+            <AppIcon name="arrow-right" :size="14" />
+          </button>
+        </div>
+      </div>
+      <div class="calendar-filters" role="group" :aria-label="t('活动分类')">
+        <button v-for="tab in tabs" :key="tab.key" class="btn sm calendar-filter" type="button"
+          :data-category="tab.key" :aria-pressed="activeTab === tab.key" @click="selectCategory(tab.key)">
+          <span v-if="tab.key !== 'all'" class="kind-dot" aria-hidden="true"></span>{{ t(tab.label) }}
+        </button>
+      </div>
 
-    <div v-if="loading" class="event-grid" aria-busy="true">
-      <article v-for="index in 3" :key="index" class="event-card event-skeleton">
-        <div class="event-skeleton-banner"></div>
-        <div class="event-skeleton-line wide"></div>
-        <div class="event-skeleton-line"></div>
-      </article>
-    </div>
-
-    <div v-else-if="loadFailed" class="event-empty">{{ t('活动数据加载失败') }}</div>
-    <div v-else-if="!visibleItems.length" class="event-empty">{{ t('暂无进行中的活动') }}</div>
-
-    <div v-else class="event-grid">
-      <article
-        v-for="item in visibleItems"
-        :key="item.id"
-        class="event-card"
-        :class="urgency(item) ? `urgency-${urgency(item)}` : ''"
-      >
-        <div class="event-banner">
-          <img
-            v-if="item.banner_mode === 'image' && item.banner_url && !failedBanners[item.id]"
-            :src="item.banner_url"
-            :alt="item.title"
-            loading="lazy"
-            referrerpolicy="no-referrer"
-            @error="bannerFailed(item)"
-          />
-          <div
-            v-else-if="item.banner_mode === 'pass_composite' && !failedBanners[item.id]"
-            class="event-pass-banner"
-            :style="item.background_url ? { backgroundImage: `url(${item.background_url})` } : undefined"
-          >
-            <img v-if="item.character_url" class="event-pass-character" :src="item.character_url" alt="" loading="lazy" referrerpolicy="no-referrer" @error="bannerFailed(item)" />
-            <img v-if="item.banner_url" class="event-pass-logo" :src="item.banner_url" :alt="item.title" loading="lazy" referrerpolicy="no-referrer" @error="bannerFailed(item)" />
+      <div v-if="viewMode === 'calendar'" class="calendar-content">
+        <div class="calendar-frame" :style="{ '--calendar-columns': spanCount }">
+          <div ref="daysGrid" class="calendar-days" role="group" :aria-label="t('选择日期')">
+            <button v-for="cell in dateCells" :key="cell.day" type="button" class="calendar-day"
+              :class="{ 'is-today': cell.day === today }" :aria-current="cell.day === today ? 'date' : undefined"
+              :aria-pressed="cell.day === selectedDay" :aria-label="dayLabel(cell.day)" @click="selectDay(cell.day)">
+              <span>{{ cell.day === today ? t('今天') : cell.weekday }}</span><b>{{ cell.number }}</b>
+            </button>
           </div>
-          <div v-else class="event-banner-placeholder"><span>{{ categoryLabel(item.category) }}</span></div>
-          <span class="event-category">{{ categoryLabel(item.category) }}</span>
-          <span v-if="urgencyLabel(item)" class="event-urgency">{{ urgencyLabel(item) }}</span>
+          <div v-if="layout !== 'compact'" class="calendar-tracks">
+            <div class="calendar-lines" aria-hidden="true">
+              <span v-for="cell in dateCells" :key="cell.day"
+                :class="{ 'is-today': cell.day === today, 'is-selected': cell.day === selectedDay }"></span>
+            </div>
+            <div v-if="bars.length" class="calendar-bars" role="group" :aria-label="t('跨日活动')">
+              <button v-for="bar in bars" :key="bar.item.id" type="button" class="calendar-bar"
+                :data-category="bar.item.category" :style="{ gridColumn: bar.column, gridRow: bar.row }"
+                :aria-pressed="selectedItem?.id === bar.item.id" :title="eventLabel(bar.item)"
+                :aria-label="eventLabel(bar.item)" @click="selectEvent(bar.item)">
+                <span v-if="bar.continuesBefore && bar.days > 1" class="bar-continuation" aria-hidden="true">‹</span>
+                <span class="bar-title">{{ bar.item.title }}</span>
+                <span v-if="endsToday(bar.item) && bar.days >= 4" class="bar-ending">{{ t('今日结束') }}</span>
+                <span v-if="bar.continuesAfter && bar.days > 1" class="bar-continuation bar-end" aria-hidden="true">›</span>
+              </button>
+            </div>
+            <p v-else class="calendar-empty track-empty">{{ t(inWindow.length ? '暂无匹配的活动' : '暂无该时段数据') }}</p>
+          </div>
         </div>
 
-        <div class="event-card-body">
-          <div class="event-title-row">
-            <h3>{{ item.title }}</h3>
-            <span v-if="item.subtype" class="event-subtype">{{ subtypeLabel(item.subtype) }}</span>
+        <aside ref="detailColumn" class="calendar-inspect" :aria-label="t(selectedItem ? '活动详情' : '当日活动')">
+          <EventCalendarActivity v-if="selectedItem" :key="selectedItem.id" v-bind="activityProps(selectedItem)" eager>
+            <button ref="backToDate" type="button" class="btn sm back-to-date" @click="showAgenda">
+              {{ t('看所选日期') }}
+            </button>
+          </EventCalendarActivity>
+          <div v-else class="calendar-agenda">
+            <h3>{{ dayLabel(selectedDay) }}</h3>
+            <div v-if="agenda.length" class="agenda-list">
+              <button v-for="item in agenda" :key="item.id" type="button" class="agenda-event"
+                :data-event-id="item.id" :data-category="item.category" @click="selectEvent(item, true)">
+                <span class="kind-dot" aria-hidden="true"></span>
+                <span class="agenda-title">{{ item.title }}</span>
+                <span class="agenda-time">{{ agendaLabel(item) }}</span>
+              </button>
+            </div>
+            <p v-else class="agenda-empty">{{ t(dayItems.length ? '暂无匹配的活动' : '暂无该时段数据') }}</p>
           </div>
-          <div v-if="item.subtitle" class="event-subtitle">{{ item.subtitle }}</div>
-          <dl class="event-times">
-            <div><dt>{{ t('开始') }}</dt><dd>{{ formatDateTime(item.start_time) }}</dd></div>
-            <div><dt>{{ t('结束') }}</dt><dd>{{ formatDateTime(item.end_time) }}</dd></div>
-            <div class="event-remaining"><dt>{{ t('剩余') }}</dt><dd>{{ remainingText(item) }}</dd></div>
-            <div v-if="item.stage_end_time" class="event-stage-reset"><dt>{{ t('距离Buff重置') }}</dt><dd>{{ remainingTextUntil(item.stage_end_time) }}</dd></div>
-          </dl>
-        </div>
-      </article>
-    </div>
+        </aside>
+      </div>
+      <div v-else-if="cards.length" class="event-grid">
+        <EventCalendarActivity v-for="item in cards" :key="item.id" v-bind="activityProps(item)" />
+      </div>
+      <p v-else class="calendar-empty">{{ t(activeItems.length ? '暂无匹配的活动' : '暂无进行中的活动') }}</p>
+    </template>
   </section>
 </template>
 
 <style scoped>
-.event-calendar { margin-top:30px; padding-top:2px; }
-.event-calendar-head { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:14px; }
-.event-calendar-head h2 { font-size:16px; }
-.event-updated { margin-top:4px; color:var(--text-3); font-size:11.5px; }
-.event-refresh { display:inline-flex; align-items:center; gap:7px; }
-.event-refresh-icon { display:inline-block; font-size:17px; line-height:1; }
-.event-refresh-icon.spinning { animation:event-spin 1s linear infinite; }
-.event-tabs { display:flex; gap:7px; margin-bottom:16px; overflow-x:auto; padding-bottom:2px; }
-.event-tab { flex:none; padding:7px 15px; border:1px solid var(--button-border); border-radius:999px; color:var(--text-2); background:var(--button-bg); font-size:13.5px; }
-.event-tab:hover { border-color:var(--button-border-hover); color:var(--accent); background:var(--button-bg-hover); }
-.event-tab.active { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); font-weight:700; }
-.event-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(360px,1fr)); gap:18px; }
-.event-card { min-width:0; overflow:hidden; border:1px solid var(--border); border-radius:8px; background:var(--card); box-shadow:var(--shadow); transition:border-color .16s,box-shadow .16s,transform .16s; }
-.event-card:hover { border-color:var(--border-light); box-shadow:var(--shadow-hover); transform:translateY(-2px); }
-.event-card.urgency-soon { border-color:rgba(255,122,61,.75); box-shadow:0 0 0 1px var(--yellow-soft),var(--shadow); }
-.event-card.urgency-critical { border-color:rgba(255,85,119,.8); box-shadow:0 0 0 1px var(--red-soft),var(--shadow); }
-.event-banner { position:relative; width:100%; aspect-ratio:3 / 1; overflow:hidden; border-bottom:1px solid var(--border); background:var(--card-2); }
-.event-banner > img { display:block; width:100%; height:100%; object-fit:cover; }
-.event-category,.event-urgency { position:absolute; top:10px; padding:4px 9px; border-radius:7px; color:#fff; background:rgba(15,18,24,.78); font-size:11px; font-weight:700; line-height:1.2; backdrop-filter:blur(4px); }
-.event-category { left:10px; }
-.event-urgency { right:10px; color:#21160b; background:var(--yellow); }
-.urgency-critical .event-urgency { color:#fff; background:var(--red); }
-.event-banner-placeholder { display:grid; width:100%; height:100%; place-items:center; color:var(--text-3); background:var(--card-2); }
-.event-banner-placeholder span { padding:8px 14px; border:1px solid var(--border-light); border-radius:8px; font-size:13px; font-weight:700; }
-.event-pass-banner { position:relative; width:100%; height:100%; overflow:hidden; background-color:var(--card-2); background-position:center; background-size:cover; }
-.event-pass-character { position:absolute; top:-18%; left:0; width:48%; height:154%; object-fit:cover; object-position:top center; }
-.event-pass-logo { position:absolute; top:10%; right:5%; width:48%; height:80%; object-fit:contain; }
-.event-card-body { padding:15px 16px 16px; }
-.event-title-row { display:flex; gap:10px; align-items:flex-start; }
-.event-title-row h3 { min-width:0; flex:1; overflow-wrap:anywhere; font-size:15px; line-height:1.35; }
-.event-subtype { flex:none; padding:3px 8px; border-radius:7px; color:var(--accent); background:var(--accent-soft); font-size:10.5px; font-weight:700; }
-.event-subtitle { min-height:18px; margin-top:4px; overflow:hidden; color:var(--text-3); font-size:11.5px; text-overflow:ellipsis; white-space:nowrap; }
-.event-times { margin-top:12px; border-top:1px solid var(--border); }
-.event-times > div { display:flex; justify-content:space-between; gap:16px; padding-top:8px; font-size:12px; }
-.event-times dt { color:var(--text-3); }
-.event-times dd { color:var(--text-2); text-align:right; }
-.event-remaining dd { color:var(--green); font-weight:700; }
-.event-stage-reset { margin-top:4px; border-top:1px dashed var(--border); }
-.event-stage-reset dd { color:var(--accent); font-weight:700; }
-.urgency-soon .event-remaining dd { color:var(--yellow); }
-.urgency-critical .event-remaining dd { color:var(--red); }
-.event-empty { display:grid; min-height:150px; place-items:center; border:1px dashed var(--border-light); border-radius:8px; color:var(--text-3); background:var(--card-2); font-size:13px; }
-.event-skeleton { padding-bottom:16px; }
-.event-skeleton-banner,.event-skeleton-line { background:var(--card-2); animation:event-loading 1.2s ease-in-out infinite alternate; }
-.event-skeleton-banner { width:100%; aspect-ratio:3 / 1; border-bottom:1px solid var(--border); }
-.event-skeleton-line { width:45%; height:10px; margin:12px 16px 0; border-radius:5px; }
-.event-skeleton-line.wide { width:68%; height:14px; }
-@keyframes event-spin { to { transform:rotate(360deg); } }
-@keyframes event-loading { to { opacity:.45; } }
-@media (max-width:1200px) { .event-grid { grid-template-columns:repeat(auto-fill,minmax(320px,1fr)); } }
+.event-calendar {
+  --calendar-surface:var(--bg);
+  --calendar-subtle:var(--card);
+  --calendar-alert:#a3441c;
+  --calendar-bar-alpha:.14;
+  --calendar-bar-hover:.22;
+  --calendar-bar-selected:.31;
+  --calendar-inset:18px;
+  margin-top:30px;
+  padding-bottom:var(--calendar-inset);
+  background:var(--calendar-surface);
+}
+:global([data-theme='dark'] .event-calendar) {
+  --calendar-surface:var(--card);
+  --calendar-subtle:var(--card-2);
+  --calendar-alert:#ffae86;
+  --calendar-bar-alpha:.22;
+  --calendar-bar-hover:.29;
+  --calendar-bar-selected:.41;
+}
+[data-category] { --calendar-item-rgb:0, 153, 255; --calendar-item-wash:rgba(var(--calendar-item-rgb), var(--calendar-bar-alpha)); }
+[data-category='version_event'] { --calendar-item-rgb:133, 89, 220; }
+[data-category='raid'] { --calendar-item-rgb:35, 157, 113; }
+[data-category='simulation_room'] { --calendar-item-rgb:224, 143, 53; }
+[data-category='skin_gacha'] { --calendar-item-rgb:194, 75, 147; }
+[data-category='arena'] { --calendar-item-rgb:111, 143, 176; }
+.calendar-head, .calendar-toolbar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px 14px; padding:12px var(--calendar-inset); }
+.calendar-head { border-bottom:1px solid var(--border); }
+.calendar-heading, .calendar-actions, .calendar-views, .calendar-period, .calendar-navigation { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.calendar-heading h2 { font-size:18px; }
+.calendar-icon { display:grid; width:34px; height:34px; place-items:center; border-radius:8px; background:var(--accent-soft); color:var(--accent-2); }
+.calendar-source { display:inline-flex; align-items:center; gap:4px; padding:2px 6px; border:1px solid var(--border); border-radius:5px; color:var(--text-2); font-size:11px; text-decoration:none; }
+.calendar-source:is(:hover, :focus-visible) { color:var(--accent-2); }
+.calendar-views { gap:3px; padding:3px; border:1px solid var(--border); border-radius:9px; background:var(--calendar-subtle); }
+.calendar-views .btn { border-color:transparent; background:transparent; }
+.calendar-views .btn[aria-pressed='true'] { border-color:var(--border); background:var(--calendar-surface); color:var(--accent-2); font-weight:650; }
+.calendar-refresh > span { display:inline-flex; }
+.calendar-refresh .spinning { animation:calendar-spin 1s linear infinite; }
+@keyframes calendar-spin { to { transform:rotate(360deg); } }
+.calendar-period { color:var(--text-2); font-size:12px; }
+.calendar-period strong { color:var(--text); font-size:16px; font-variant-numeric:tabular-nums; }
+.calendar-navigation { gap:5px; }
+.week-arrow.btn { min-width:32px; padding-inline:6px; }
+.week-arrow.previous .app-icon { transform:rotate(180deg); }
+.calendar-filters { display:flex; flex-wrap:wrap; gap:6px; padding:0 var(--calendar-inset) 12px; }
+.calendar-head + .calendar-filters, .calendar-notice + .calendar-filters { padding-top:12px; }
+.calendar-filter.btn { gap:6px; border-radius:999px; }
+.calendar-filter[aria-pressed='true'] { border-color:var(--button-border-hover); background:var(--accent-soft); color:var(--accent-2); font-weight:650; }
+.kind-dot { flex:none; width:7px; height:7px; border-radius:50%; background:rgb(var(--calendar-item-rgb)); }
+.calendar-notice { padding:8px var(--calendar-inset) 0; color:var(--calendar-alert); font-size:12px; }
+.calendar-empty { padding:22px 12px 10px; color:var(--text-2); font-size:13px; text-align:center; }
+.calendar-content { display:grid; grid-template-columns:minmax(0, 1fr) minmax(230px, 30%); align-items:start; gap:14px; padding-inline:var(--calendar-inset); }
+.calendar-frame { min-width:0; overflow:hidden; border:1px solid var(--border); border-radius:9px; }
+.calendar-days, .calendar-lines, .calendar-bars { display:grid; grid-template-columns:repeat(var(--calendar-columns), minmax(0, 1fr)); }
+.calendar-days { border-bottom:1px solid var(--border); background:var(--calendar-subtle); }
+.calendar-day { display:grid; min-width:0; min-height:56px; place-content:center; justify-items:center; gap:2px; padding:3px 1px; border:0; border-inline-end:1px solid var(--border); background:transparent; color:var(--text); }
+.calendar-day span { color:var(--text-2); font-size:11px; white-space:nowrap; }
+.calendar-day b { display:grid; min-width:24px; min-height:24px; padding-inline:2px; place-items:center; border-radius:5px; font-size:13px; font-variant-numeric:tabular-nums; }
+.calendar-day:last-child, .calendar-lines > span:last-child { border-inline-end:0; }
+.calendar-day.is-today, .calendar-lines .is-today { background:var(--accent-soft); }
+.calendar-day.is-today span { color:var(--accent-2); font-weight:650; }
+.calendar-day[aria-pressed='true'] b { background:var(--accent-2); color:var(--calendar-surface); }
+.calendar-day:hover, .calendar-lines .is-selected:not(.is-today) { background:var(--button-bg-hover); }
+.calendar-tracks { position:relative; }
+.calendar-lines { position:absolute; inset:0; pointer-events:none; }
+.calendar-lines > span { border-inline-end:1px solid var(--border); }
+.calendar-bars { position:relative; grid-auto-rows:27px; gap:4px 0; padding:6px 0; }
+.calendar-bar {
+  --bar-fill:var(--calendar-item-wash);
+  display:flex; min-width:0; align-items:center; gap:5px; margin-inline:2px; padding:0 6px;
+  border:0; border-radius:5px;
+  background:linear-gradient(var(--bar-fill), var(--bar-fill)) var(--calendar-surface);
+  color:var(--text); text-align:start; font-size:12px; font-weight:600;
+}
+.calendar-bar:hover { --bar-fill:rgba(var(--calendar-item-rgb), var(--calendar-bar-hover)); }
+.calendar-bar[aria-pressed='true'] { --bar-fill:rgba(var(--calendar-item-rgb), var(--calendar-bar-selected)); }
+.calendar-day:focus-visible, .calendar-bar:focus-visible, .agenda-event:focus-visible { outline:2px solid var(--accent-2); outline-offset:-2px; box-shadow:none; }
+.bar-title { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.bar-continuation { flex:none; color:var(--text-2); font-size:15px; }
+.bar-end, .bar-ending { margin-inline-start:auto; }
+.bar-ending { flex:none; color:var(--calendar-alert); font-size:11px; white-space:nowrap; }
+.track-empty { position:relative; padding:22px 10px; }
+.calendar-inspect { min-width:0; }
+.back-to-date { margin-top:4px; }
+.calendar-agenda { padding:12px; border:1px solid var(--border); border-radius:9px; background:var(--calendar-subtle); }
+.calendar-agenda h3 { font-size:15px; }
+.agenda-list { display:grid; gap:6px; margin-top:9px; }
+.agenda-event { display:flex; flex-wrap:wrap; align-items:center; gap:4px 7px; min-height:36px; padding:5px 8px; border:1px solid var(--border); border-radius:6px; background:var(--calendar-surface); color:var(--text); text-align:start; font-size:12px; }
+.agenda-event:hover { background:var(--calendar-item-wash); }
+.agenda-title { overflow-wrap:anywhere; }
+.agenda-time { margin-inline-start:auto; color:var(--text-2); font-size:11px; }
+.agenda-empty { margin-top:8px; color:var(--text-2); font-size:12px; }
+.event-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 285px), 1fr)); gap:14px; padding-inline:var(--calendar-inset); }
+.event-calendar[data-layout='stacked'] .calendar-content, .event-calendar[data-layout='compact'] .calendar-content { grid-template-columns:minmax(0, 1fr); }
+.event-calendar[data-layout='compact'] { --calendar-inset:11px; }
+.event-calendar[data-layout='compact'] .calendar-days { border-bottom:0; }
+@media (pointer:coarse) {
+  .calendar-actions .btn, .calendar-navigation .btn, .calendar-filter, .back-to-date, .agenda-event { min-height:44px; }
+  .week-arrow.btn { min-width:44px; }
+  .calendar-bars { grid-auto-rows:44px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .calendar-refresh .spinning { animation:none; }
+}
 </style>

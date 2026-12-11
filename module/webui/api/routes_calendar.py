@@ -308,12 +308,19 @@ def _current_overclock_stage(data: Dict[str, Any], current_time: int) -> Optiona
             end_time = int(item['end_time'])
         except (KeyError, TypeError, ValueError):
             continue
-        if start_time <= current_time <= end_time:
+        if start_time <= current_time < end_time:
             return start_time, end_time
     return None
 
 
-def _normalise_events(payload: Dict[str, Any], current_time: int) -> list[Dict[str, Any]]:
+def _normalise_events(
+    payload: Dict[str, Any], current_time: int, *, include_inactive: bool = False,
+) -> list[Dict[str, Any]]:
+    """提取官方日历的活动区间、标题和图片。
+
+    时间为 Unix 秒；默认仅返回进行中的活动以兼容已有调用方。
+    日历视图可读取上游已提供的完整区间，但不补造或持久化历史日程。
+    """
     events = []
     data = payload.get('data', {})
     overclock_stage = _current_overclock_stage(data, current_time)
@@ -325,7 +332,9 @@ def _normalise_events(payload: Dict[str, Any], current_time: int) -> list[Dict[s
             end_time = int(item['end_time'])
         except (KeyError, TypeError, ValueError):
             continue
-        if not start_time <= current_time <= end_time:
+        if start_time <= 0 or end_time <= start_time:
+            continue
+        if not include_inactive and not start_time <= current_time <= end_time:
             continue
         event_type = str(item.get('type', ''))
         title, subtitle, subtype = _event_title(category, item)
@@ -342,7 +351,7 @@ def _normalise_events(payload: Dict[str, Any], current_time: int) -> list[Dict[s
             'source_order': source_index,
             **_banner_data(item),
         }
-        if category == 'simulation_room' and overclock_stage:
+        if category == 'simulation_room' and overclock_stage and start_time <= current_time < end_time:
             event['stage_start_time'] = overclock_stage[0]
             event['stage_end_time'] = overclock_stage[1]
         events.append(event)
@@ -356,14 +365,16 @@ def _normalise_events(payload: Dict[str, Any], current_time: int) -> list[Dict[s
 
 
 async def calendar(request: Request):
+    """返回缓存的官方活动日历；scope=timeline 时包含上游提供的非进行中活动。"""
     force_refresh = request.query_params.get('refresh', '').lower() in {'1', 'true', 'yes'}
+    include_inactive = request.query_params.get('scope') == 'timeline'
     ui_language = request.query_params.get('language', 'zh-CN')
     try:
         payload, cached, updated_at, language = await _get_calendar_payload(force_refresh, ui_language)
     except CalendarRequestError as exc:
         logger.warning(str(exc))
         return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=502)
-    events = _normalise_events(payload, int(time.time()))
+    events = _normalise_events(payload, int(time.time()), include_inactive=include_inactive)
     return JSONResponse({
         'updated_at': updated_at,
         'cached': cached,
