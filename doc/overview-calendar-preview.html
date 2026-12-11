@@ -49,7 +49,7 @@
         </div>
         <div class="nkc-cards" role="group" aria-label="活动卡片" data-cards hidden></div>
       </div>
-      <aside class="nkc-inspect" aria-label="活动详情或当日活动" aria-live="polite" data-inspect></aside>
+      <aside class="nkc-inspect" tabindex="-1" aria-label="活动详情或当日活动" aria-live="polite" data-inspect></aside>
     </div>
   </section>
 </div>
@@ -80,6 +80,10 @@ body { margin: 0; }
   --nkc-alert-soft: light-dark(#ffede1, #472a20);
   --nkc-shadow: light-dark(#1b263014, #0004);
   --nkc-blue-inverse: light-dark(#fff, #102230);
+  --nkc-thursday-bg: #eee8fa;
+  --nkc-thursday-ink: #6045a0;
+  --nkc-weekend-bg: #faede3;
+  --nkc-weekend-ink: #91461d;
   max-width: 1220px;
   margin-inline: auto;
   color: var(--nkc-ink);
@@ -134,12 +138,16 @@ body { margin: 0; }
     border: 0; border-inline-end: 1px solid var(--nkc-grid); background: transparent; color: var(--nkc-ink); font: inherit;
   }
   & .nkc-day small { color: var(--nkc-dim); font-size: 11px; white-space: nowrap; }
+  & .nkc-day[data-weekday="4"] { background: var(--nkc-thursday-bg); }
+  & .nkc-day[data-weekday="4"] small { color: var(--nkc-thursday-ink); font-weight: 650; }
+  & .nkc-day:is([data-weekday="0"], [data-weekday="6"]) { background: var(--nkc-weekend-bg); }
+  & .nkc-day:is([data-weekday="0"], [data-weekday="6"]) small { color: var(--nkc-weekend-ink); font-weight: 650; }
   & .nkc-day b { display: grid; min-width: 25px; min-height: 25px; padding-inline: 2px; place-items: center; border-radius: 6px; font-weight: 650; font-variant-numeric: tabular-nums; }
   & :is(.nkc-day, .nkc-lines span):last-child { border-inline-end: 0; }
   & :is(.nkc-day, .nkc-lines span)[data-today] { border-inline: 1px solid var(--nkc-today-edge); background: var(--nkc-today); }
   & .nkc-day[data-today] small { color: var(--nkc-blue); font-weight: 650; }
   & .nkc-day[aria-pressed="true"] b { background: var(--nkc-blue); color: var(--nkc-blue-inverse); }
-  & :is(.nkc-day:hover, .nkc-lines span[data-selected]) { background: var(--nkc-today); }
+  & :is(.nkc-day:hover:not([data-today]), .nkc-lines span[data-selected]) { background: var(--nkc-today); }
   & .nkc-tracks { position: relative; min-height: 62px; }
   & .nkc-lines { position: absolute; inset: 0; pointer-events: none; }
   & .nkc-lines span { border-inline-end: 1px solid var(--nkc-grid); }
@@ -191,8 +199,6 @@ body { margin: 0; }
   & .nkc-detail dt { color: var(--nkc-dim); }
   & .nkc-detail dd { margin: 0; text-align: end; }
   & .nkc-detail div[data-key="剩余"] dd { color: var(--nkc-blue); font-weight: 650; }
-  & .nkc-back { min-height: 28px; }
-  & .nkc-detail-footer { padding: 0 12px 12px; }
   & .nkc-agenda { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); gap: 6px; padding: 9px 12px 12px; }
   & .nkc-entry {
     display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; min-height: 37px; padding: 5px 9px;
@@ -226,6 +232,12 @@ body { margin: 0; }
   #nkas-calendar-preview :is(.nkc-button, .nkc-switch .nkc-button, .nkc-entry) { min-height: 44px; }
   #nkas-calendar-preview .nkc-arrow { min-width: 44px; }
   #nkas-calendar-preview .nkc-bars { grid-auto-rows: 44px; }
+}
+.preview-page[data-theme="dark"] #nkas-calendar-preview {
+  --nkc-thursday-bg: #302645;
+  --nkc-thursday-ink: #baa7ff;
+  --nkc-weekend-bg: #382a20;
+  --nkc-weekend-ink: #f4b387;
 }
 @supports not (background: light-dark(white, black)) {
   #nkas-calendar-preview {
@@ -417,6 +429,7 @@ body { margin: 0; }
       const line = el('span');
       const isToday = day === today;
       cell.dataset.day = line.dataset.date = String(day);
+      cell.dataset.weekday = String(date(day).getUTCDay());
       cell.toggleAttribute('data-today', isToday);
       line.toggleAttribute('data-today', isToday);
       cell.setAttribute('aria-label', `${cn(day)}，${weekday(day)}${isToday ? '，今天' : ''}`);
@@ -507,11 +520,7 @@ body { margin: 0; }
         row.append(el('dt', key), el('dd', value));
         detail.append(row);
       }
-      const back = button('看所选日期', 'nkc-button nkc-back');
-      back.dataset.back = '';
-      const backRow = el('div', '', 'nkc-detail-footer');
-      backRow.append(back);
-      info.append(head, detail, backRow);
+      info.append(head, detail);
       ui.inspect.replaceChildren(artwork(selected, 'eager'), info);
       return;
     }
@@ -533,7 +542,7 @@ body { margin: 0; }
   root.addEventListener('click', (click) => {
     const target = click.target.closest('button');
     if (!target || !root.contains(target)) return;
-    const { palette, view, move, filter, day, event, back } = target.dataset;
+    const { palette, view, move, filter, day, event } = target.dataset;
     if (palette) {
       switchTheme(palette);
       return;
@@ -558,14 +567,7 @@ body { margin: 0; }
     } else if (event !== undefined) {
       state.event = event;
       showSelection();
-      if (target.classList.contains('nkc-entry')) get('back').focus();
-    } else if (back !== undefined) {
-      const last = state.event;
-      state.event = null;
-      showSelection();
-      const fallback = state.view === 'calendar' ? ui.days.querySelector('[aria-pressed="true"]') : root.querySelector('[data-view="cards"]');
-      const match = Array.from(ui.inspect.querySelectorAll('[data-event]')).find((item) => item.dataset.event === last);
-      (match || fallback)?.focus();
+      if (target.classList.contains('nkc-entry')) ui.inspect.focus({ preventScroll: true });
     }
   });
 

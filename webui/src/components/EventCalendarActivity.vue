@@ -50,7 +50,6 @@ watch(layers, () => { failed.value = [] })
           <dt>{{ timing.label }}</dt><dd :class="{ emphasis: timing.emphasis }">{{ timing.value }}</dd>
         </div>
       </dl>
-      <slot />
     </div>
   </article>
 </template>

@@ -57,7 +57,6 @@ const labels: Record<string, Record<string, string>> = {
   '跨日活动': { 'en-US': 'Event timeline', 'ja-JP': 'イベントのタイムライン' },
   '活动详情': { 'en-US': 'Event details', 'ja-JP': 'イベントの詳細' },
   '当日活动': { 'en-US': 'Events on selected date', 'ja-JP': '選択日のイベント' },
-  '看所选日期': { 'en-US': 'Back to date', 'ja-JP': '選択日に戻る' },
 }
 
 const tabs = [
@@ -74,9 +73,7 @@ const categoryLabels = new Map(tabs.map(tab => [tab.key, tab.label]))
 const categoryOrder = new Map(tabs.map((tab, index) => [tab.key, index]))
 const officialLanguage: Record<string, string> = { 'zh-CN': 'zh-TW', 'en-US': 'en', 'ja-JP': 'ja' }
 const root = ref<HTMLElement>()
-const daysGrid = ref<HTMLElement>()
 const detailColumn = ref<HTMLElement>()
-const backToDate = ref<HTMLButtonElement>()
 const items = ref<CalendarItem[]>([])
 const activeTab = ref('all')
 const viewMode = ref<'calendar' | 'cards'>('calendar')
@@ -121,7 +118,12 @@ const dateCells = computed(() => Array.from({ length: spanCount.value }, (_, ind
   const day = firstDay.value + index
   const date = dateFromDay(day)
   const number = date.getUTCDate()
-  return { day, weekday: weekdayFormat.value.format(date), number: number === 1 ? `${date.getUTCMonth() + 1}/1` : number }
+  return {
+    day,
+    weekday: weekdayFormat.value.format(date),
+    weekdayIndex: date.getUTCDay(),
+    number: number === 1 ? `${date.getUTCMonth() + 1}/1` : number,
+  }
 }))
 const periodText = computed(() => {
   const formatter = periodFormat.value as Intl.DateTimeFormat & { formatRange?: (start: Date, end: Date) => string }
@@ -269,20 +271,10 @@ function selectEvent(item: CalendarItem, fromAgenda = false) {
   selectedId.value = item.id
   if (fromAgenda || layout.value === 'stacked') {
     void nextTick(() => {
-      backToDate.value?.focus({ preventScroll: true })
+      detailColumn.value?.focus({ preventScroll: true })
       detailColumn.value?.scrollIntoView({ block: 'nearest' })
     })
   }
-}
-
-async function showAgenda() {
-  const id = selectedId.value
-  selectedId.value = null
-  await nextTick()
-  const buttons = detailColumn.value?.querySelectorAll<HTMLButtonElement>('button[data-event-id]')
-  const entry = buttons && Array.from(buttons).find(button => button.dataset.eventId === id)
-  const target = entry ?? daysGrid.value?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')
-  target?.focus()
 }
 
 async function loadCalendar(forceRefresh = false) {
@@ -412,9 +404,9 @@ onBeforeUnmount(() => {
 
       <div v-if="viewMode === 'calendar'" class="calendar-content">
         <div class="calendar-frame" :style="{ '--calendar-columns': spanCount }">
-          <div ref="daysGrid" class="calendar-days" role="group" :aria-label="t('选择日期')">
+          <div class="calendar-days" role="group" :aria-label="t('选择日期')">
             <button v-for="cell in dateCells" :key="cell.day" type="button" class="calendar-day"
-              :class="{ 'is-today': cell.day === today }" :aria-current="cell.day === today ? 'date' : undefined"
+              :data-weekday="cell.weekdayIndex" :class="{ 'is-today': cell.day === today }" :aria-current="cell.day === today ? 'date' : undefined"
               :aria-pressed="cell.day === selectedDay" :aria-label="dayLabel(cell.day)" @click="selectDay(cell.day)">
               <span>{{ cell.day === today ? t('今天') : cell.weekday }}</span><b>{{ cell.number }}</b>
             </button>
@@ -439,17 +431,13 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <aside ref="detailColumn" class="calendar-inspect" :aria-label="t(selectedItem ? '活动详情' : '当日活动')">
-          <EventCalendarActivity v-if="selectedItem" :key="selectedItem.id" v-bind="activityProps(selectedItem)" eager>
-            <button ref="backToDate" type="button" class="btn sm back-to-date" @click="showAgenda">
-              {{ t('看所选日期') }}
-            </button>
-          </EventCalendarActivity>
+        <aside ref="detailColumn" class="calendar-inspect" tabindex="-1" :aria-label="t(selectedItem ? '活动详情' : '当日活动')">
+          <EventCalendarActivity v-if="selectedItem" :key="selectedItem.id" v-bind="activityProps(selectedItem)" eager />
           <div v-else class="calendar-agenda">
             <h3>{{ dayLabel(selectedDay) }}</h3>
             <div v-if="agenda.length" class="agenda-list">
               <button v-for="item in agenda" :key="item.id" type="button" class="agenda-event"
-                :data-event-id="item.id" :data-category="item.category" @click="selectEvent(item, true)">
+                :data-category="item.category" @click="selectEvent(item, true)">
                 <span class="kind-dot" aria-hidden="true"></span>
                 <span class="agenda-title">{{ item.title }}</span>
                 <span class="agenda-time">{{ agendaLabel(item) }}</span>
@@ -472,6 +460,8 @@ onBeforeUnmount(() => {
   --calendar-surface:var(--bg);
   --calendar-subtle:var(--card);
   --calendar-alert:#a3441c;
+  --calendar-thursday-ink:#6045a0;
+  --calendar-weekend-ink:#91461d;
   --calendar-bar-alpha:.14;
   --calendar-bar-hover:.22;
   --calendar-bar-selected:.31;
@@ -484,6 +474,8 @@ onBeforeUnmount(() => {
   --calendar-surface:var(--card);
   --calendar-subtle:var(--card-2);
   --calendar-alert:#ffae86;
+  --calendar-thursday-ink:#baa7ff;
+  --calendar-weekend-ink:#f4b387;
   --calendar-bar-alpha:.22;
   --calendar-bar-hover:.29;
   --calendar-bar-selected:.41;
@@ -525,12 +517,16 @@ onBeforeUnmount(() => {
 .calendar-days { border-bottom:1px solid var(--border); background:var(--calendar-subtle); }
 .calendar-day { display:grid; min-width:0; min-height:56px; place-content:center; justify-items:center; gap:2px; padding:3px 1px; border:0; border-inline-end:1px solid var(--border); background:transparent; color:var(--text); }
 .calendar-day span { color:var(--text-2); font-size:11px; white-space:nowrap; }
+.calendar-day[data-weekday='4'] { background:var(--violet-soft); }
+.calendar-day[data-weekday='4'] span { color:var(--calendar-thursday-ink); font-weight:650; }
+.calendar-day:is([data-weekday='0'], [data-weekday='6']) { background:var(--yellow-soft); }
+.calendar-day:is([data-weekday='0'], [data-weekday='6']) span { color:var(--calendar-weekend-ink); font-weight:650; }
 .calendar-day b { display:grid; min-width:24px; min-height:24px; padding-inline:2px; place-items:center; border-radius:5px; font-size:13px; font-variant-numeric:tabular-nums; }
 .calendar-day:last-child, .calendar-lines > span:last-child { border-inline-end:0; }
 .calendar-day.is-today, .calendar-lines .is-today { background:var(--accent-soft); }
 .calendar-day.is-today span { color:var(--accent-2); font-weight:650; }
 .calendar-day[aria-pressed='true'] b { background:var(--accent-2); color:var(--calendar-surface); }
-.calendar-day:hover, .calendar-lines .is-selected:not(.is-today) { background:var(--button-bg-hover); }
+.calendar-day:not(.is-today):hover, .calendar-lines .is-selected:not(.is-today) { background:var(--button-bg-hover); }
 .calendar-tracks { position:relative; }
 .calendar-lines { position:absolute; inset:0; pointer-events:none; }
 .calendar-lines > span { border-inline-end:1px solid var(--border); }
@@ -551,7 +547,6 @@ onBeforeUnmount(() => {
 .bar-ending { flex:none; color:var(--calendar-alert); font-size:11px; white-space:nowrap; }
 .track-empty { position:relative; padding:22px 10px; }
 .calendar-inspect { min-width:0; }
-.back-to-date { margin-top:4px; }
 .calendar-agenda { padding:12px; border:1px solid var(--border); border-radius:9px; background:var(--calendar-subtle); }
 .calendar-agenda h3 { font-size:15px; }
 .agenda-list { display:grid; gap:6px; margin-top:9px; }
@@ -565,7 +560,7 @@ onBeforeUnmount(() => {
 .event-calendar[data-layout='compact'] { --calendar-inset:11px; }
 .event-calendar[data-layout='compact'] .calendar-days { border-bottom:0; }
 @media (pointer:coarse) {
-  .calendar-actions .btn, .calendar-navigation .btn, .calendar-filter, .back-to-date, .agenda-event { min-height:44px; }
+  .calendar-actions .btn, .calendar-navigation .btn, .calendar-filter, .agenda-event { min-height:44px; }
   .week-arrow.btn { min-width:44px; }
   .calendar-bars { grid-auto-rows:44px; }
 }
