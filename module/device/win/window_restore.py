@@ -1,7 +1,9 @@
 import hashlib
 import json
+import math
 import os
 import re
+import time
 from typing import Optional, Tuple
 
 import psutil
@@ -24,6 +26,15 @@ def _state_file_path(config_name: str) -> str:
     return os.path.join(STATE_DIR, f'{safe_name}-{name_hash}.json')
 
 
+def _valid_rect(rect) -> bool:
+    """校验四个整数坐标及矩形面积，允许多屏桌面的负坐标。"""
+    return (
+        isinstance(rect, list) and len(rect) == 4
+        and all(type(value) is int for value in rect)
+        and rect[0] < rect[2] and rect[1] < rect[3]
+    )
+
+
 def _read_state(path: str) -> Optional[dict]:
     """读取已落盘的窗口状态快照；文件不存在或损坏时返回 None。"""
     if not os.path.isfile(path):
@@ -31,8 +42,34 @@ def _read_state(path: str) -> Optional[dict]:
     try:
         with open(path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError) as e:
+        if not isinstance(data, dict):
+            raise ValueError('Expected a snapshot object')
+        for key in ('hwnd', 'pid'):
+            if type(data.get(key)) is not int or data[key] <= 0:
+                raise ValueError(f'Invalid {key}')
+        for key in ('class_name', 'process_exe'):
+            if not isinstance(data.get(key), str):
+                raise ValueError(f'Invalid {key}')
+        created = data.get('process_create_time')
+        if type(created) not in (int, float) or not math.isfinite(created) or created <= 0:
+            raise ValueError('Invalid process creation time')
+        if not _valid_rect(data.get('window_rect')):
+            raise ValueError('Invalid window rectangle')
+        client_size = data.get('client_size')
+        if client_size is not None and (
+            not isinstance(client_size, list) or len(client_size) != 2
+            or any(type(value) is not int or value < 0 for value in client_size)
+        ):
+            raise ValueError('Invalid client size')
+        placement = data.setdefault('maximized_placement', None)
+        if placement is not None:
+            if not isinstance(placement, list) or len(placement) != 5 or not _valid_rect(placement[4]):
+                raise ValueError('Invalid maximized window placement')
+            for point in placement[2:4]:
+                if not isinstance(point, list) or len(point) != 2 or any(type(value) is not int for value in point):
+                    raise ValueError('Invalid minimized or maximized position')
+        return data
+    except (OSError, ValueError, OverflowError) as e:
         logger.warning(f'Failed to read window state snapshot {path}: {e}')
         return None
 
@@ -84,6 +121,7 @@ def save_window_state(
         _, pid = win32process.GetWindowThreadProcessId(hwnd)
         class_name = win32gui.GetClassName(hwnd)
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        client_size = win32gui.GetClientRect(hwnd)[2:]
         placement = win32gui.GetWindowPlacement(hwnd)
         process = psutil.Process(pid)
         process_create_time = process.create_time()
@@ -122,6 +160,7 @@ def save_window_state(
         'process_create_time': process_create_time,
         'process_exe': process_exe,
         'window_rect': (left, top, right, bottom),
+        'client_size': client_size,
         'maximized_placement': placement if placement[1] == win32con.SW_SHOWMAXIMIZED else None,
     }
     try:
@@ -160,6 +199,40 @@ def _restore_window_geometry(hwnd: int, rect: list, maximized_placement: Optiona
             except win32gui.error as e:
                 logger.warning(f'Failed to roll back partial window maximization: {e}')
         raise
+
+
+def restore_window_state_after_display_cleanup(config, config_name, *, vdd_stopping, rotated) -> bool:
+    """等待显示清理生效后还原窗口，VDD 超时时保留原快照供重试。"""
+    if vdd_stopping:
+        from module.device.win.vdd import wait_vdd_removed
+
+        if not wait_vdd_removed(config):
+            logger.warning(f'VDD removal did not settle; retaining window state snapshot for {config_name}')
+            return False
+    elif rotated:
+        time.sleep(1.0)
+    return restore_window_state(config_name)
+
+
+def _window_geometry_is_stable(hwnd: int, state: dict) -> bool:
+    """回读外框、最大化状态及普通位置，防止游戏在调整后改写窗口几何。"""
+    expected_rect = tuple(state['window_rect'])
+    client_size = state.get('client_size')
+    saved_placement = state['maximized_placement']
+    expected_maximized = bool(saved_placement)
+    for sample in range(3):
+        if sample:
+            time.sleep(0.2)
+        placement = win32gui.GetWindowPlacement(hwnd)
+        if (
+            placement[1] == win32con.SW_SHOWMINIMIZED
+            or (placement[1] == win32con.SW_SHOWMAXIMIZED) != expected_maximized
+            or win32gui.GetWindowRect(hwnd) != expected_rect
+            or (client_size and win32gui.GetClientRect(hwnd)[2:] != tuple(client_size))
+            or (saved_placement and placement[4] != tuple(saved_placement[4]))
+        ):
+            return False
+    return True
 
 
 def restore_window_state(config_name: str) -> bool:
@@ -204,6 +277,9 @@ def restore_window_state(config_name: str) -> bool:
             return False
 
         _restore_window_geometry(hwnd, state['window_rect'], state['maximized_placement'])
+        if not _window_geometry_is_stable(hwnd, state):
+            logger.warning(f'Game window geometry did not settle; retaining window state snapshot for {config_name}')
+            return False
     except psutil.NoSuchProcess:
         clear_window_state(config_name)
         return False

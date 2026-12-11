@@ -11,7 +11,7 @@ from module.config.server import set_server
 from module.device.win.game_control import WinClient, Window
 from module.device.win.login import Login
 from module.device.win.vdd import vdd_auto_start, vdd_auto_stop, vdd_find_screen_n
-from module.device.win.window_restore import restore_window_state, save_window_state
+from module.device.win.window_restore import restore_window_state_after_display_cleanup, save_window_state
 from module.device.win.world import set_game_world
 from module.exception import AccountError, RequestHumanTakeover
 from module.logger import logger
@@ -124,6 +124,7 @@ class AppControl(WinClient, Login):
         # VDD 虚拟屏：自动管理时启用并等待其出现
         # 开启 VddScreen 后不再使用手动选择的屏幕序号，改为运行时自动定位
         # （回填只作用于内存，不落盘）
+        vdd_start_attempted = False
         vdd_auto_started = False
         rotation_attempted = False
         try:
@@ -136,6 +137,7 @@ class AppControl(WinClient, Login):
 
             if self.config.Vdd_VddScreen:
                 if self.config.Vdd_VddAutoManage:
+                    vdd_start_attempted = True
                     screen_n = vdd_auto_start(self.config, self.target_resolution)
                     # From this point on, this device owns the auto-managed VDD
                     # lifecycle and must release it if initialization fails.
@@ -184,11 +186,12 @@ class AppControl(WinClient, Login):
                         'Failed to clean up auto-managed VDD after device initialization failed: '
                         f'{cleanup_error}'
                     )
-            if rotation_attempted or vdd_auto_started:
-                time.sleep(1.0)
             if self.config.PCClient_AutoRestoreResolution:
                 try:
-                    restore_window_state(self.config.config_name)
+                    restore_window_state_after_display_cleanup(
+                        self.config, self.config.config_name,
+                        vdd_stopping=vdd_start_attempted, rotated=rotation_attempted,
+                    )
                 except Exception as restore_error:
                     logger.warning(
                         'Failed to restore game window geometry after device initialization failed: '

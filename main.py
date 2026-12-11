@@ -284,9 +284,8 @@ class NikkeAutoScript:
         if self.driver_control_required() and not self.driver_control_owned():
             return
 
-        display_changed = False
+        vdd_stopping = False
         if self.config.PCClient_ScreenRotate:
-            display_changed = True
             try:
                 self.device.screen_rotate(self.config.PCClient_ScreenNumber)
             except Exception as e:
@@ -300,17 +299,17 @@ class NikkeAutoScript:
             try:
                 from module.device.win.vdd import vdd_auto_stop
 
-                display_changed = True
+                vdd_stopping = True
                 vdd_auto_stop(self.config)
             except Exception as e:
                 logger.warning(f'Failed to disable VDD screen after task: {e}')
         if self.config.PCClient_AutoRestoreResolution:
-            if display_changed:
-                time.sleep(1.0)
             try:
-                from module.device.win.window_restore import restore_window_state
+                from module.device.win.window_restore import restore_window_state_after_display_cleanup
 
-                restore_window_state(self.config_name)
+                restore_window_state_after_display_cleanup(
+                    self.config, self.config_name, vdd_stopping=vdd_stopping, rotated=self.config.PCClient_ScreenRotate
+                )
             except Exception as e:
                 logger.warning(f'Failed to restore game window geometry after task: {e}')
 
@@ -804,9 +803,6 @@ class NikkeAutoScript:
                 self.device.sleep(1)
                 if self.config.Client_Platform == 'win':
                     self.device.app_stop('Launcher')
-                    from module.device.win.window_restore import clear_window_state
-
-                    clear_window_state(self.config_name)
         elif method == 'goto_main':
             logger.info('Goto main page during wait')
             if 'device' in self.__dict__ and not self.is_independent_task(task):
@@ -876,13 +872,20 @@ class NikkeAutoScript:
             self.driver_release()
 
     def run_once(self, command, skip_first_screenshot=False):
+        """执行单次任务，在释放设备控制权前还原已接管的 PC 游戏窗口。"""
         try:
             while 1:
                 self.serial_report_due(datetime.now())
                 if not self.serial_wait_turn(command) or not self.driver_wait_turn(command):
                     del_cached_property(self, 'config')
                     continue
-                return self.run(command, skip_first_screenshot=skip_first_screenshot)
+                result = self.run(command, skip_first_screenshot=skip_first_screenshot)
+                if (
+                    'device' in self.__dict__ and self.config.Client_Platform == 'win'
+                    and self.config.PCClient_AutoRestoreResolution
+                ):
+                    self._post_action()
+                return result
         finally:
             self.driver_release()
 
