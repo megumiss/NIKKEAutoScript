@@ -278,23 +278,40 @@ class NikkeAutoScript:
             exit(1)
 
     def _post_action(self):
-        """
-        Perform post-task actions, such as restoring screen orientation and sound.
-        """
+        """独立执行 PC 端退出清理，等待显示拓扑稳定后还原游戏窗口。"""
         if 'device' not in self.__dict__ or self.config.Client_Platform != 'win':
             return
         if self.driver_control_required() and not self.driver_control_owned():
             return
-        # 还原屏幕方向
+
+        vdd_stopping = False
         if self.config.PCClient_ScreenRotate:
-            self.device.screen_rotate(self.config.PCClient_ScreenNumber)
-        # 恢复声音
+            try:
+                self.device.screen_rotate(self.config.PCClient_ScreenNumber)
+            except Exception as e:
+                logger.warning(f'Failed to restore screen orientation after task: {e}')
         if self.config.PCClient_DisableVoice:
-            self.device.mute_window(False)
-        # 自动管理 VDD 虚拟屏：任务结束后禁用
+            try:
+                self.device.mute_window(False)
+            except Exception as e:
+                logger.warning(f'Failed to unmute game window after task: {e}')
         if self.config.Vdd_VddScreen and self.config.Vdd_VddAutoManage:
-            from module.device.win.vdd import vdd_auto_stop
-            vdd_auto_stop(self.config)
+            try:
+                from module.device.win.vdd import vdd_auto_stop
+
+                vdd_stopping = True
+                vdd_auto_stop(self.config)
+            except Exception as e:
+                logger.warning(f'Failed to disable VDD screen after task: {e}')
+        if self.config.PCClient_AutoRestoreResolution:
+            try:
+                from module.device.win.window_restore import restore_window_state_after_display_cleanup
+
+                restore_window_state_after_display_cleanup(
+                    self.config, self.config_name, vdd_stopping=vdd_stopping, rotated=self.config.PCClient_ScreenRotate
+                )
+            except Exception as e:
+                logger.warning(f'Failed to restore game window geometry after task: {e}')
 
     def save_error_log(self):
         """
@@ -798,7 +815,10 @@ class NikkeAutoScript:
             logger.info('Stay there during wait')
         release_resources()
         self._post_action()
-        if method == 'close_game' and self.config.Client_Platform == 'win':
+        # 窗口已还原或游戏已关闭时释放 device 缓存，下次定时唤醒会重新走 app_start 调整分辨率
+        if self.config.Client_Platform == 'win' and (
+            method == 'close_game' or self.config.PCClient_AutoRestoreResolution
+        ):
             del_cached_property(self, 'device')
         if method == 'run_script':
             from module.device.win.script_runner import run_script
@@ -852,13 +872,20 @@ class NikkeAutoScript:
             self.driver_release()
 
     def run_once(self, command, skip_first_screenshot=False):
+        """执行单次任务，在释放设备控制权前还原已接管的 PC 游戏窗口。"""
         try:
             while 1:
                 self.serial_report_due(datetime.now())
                 if not self.serial_wait_turn(command) or not self.driver_wait_turn(command):
                     del_cached_property(self, 'config')
                     continue
-                return self.run(command, skip_first_screenshot=skip_first_screenshot)
+                result = self.run(command, skip_first_screenshot=skip_first_screenshot)
+                if (
+                    'device' in self.__dict__ and self.config.Client_Platform == 'win'
+                    and self.config.PCClient_AutoRestoreResolution
+                ):
+                    self._post_action()
+                return result
         finally:
             self.driver_release()
 

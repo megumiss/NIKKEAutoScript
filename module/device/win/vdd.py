@@ -113,7 +113,7 @@ def wait_vdd_monitor(baseline_count, timeout=60):
 
 
 def _mttvdd_auto_start():
-    """任务启动时启用 MttVDD 虚拟屏并等待其出现"""
+    """启用 MttVDD，返回启用前的屏幕数；已启用时返回 None。"""
     import win32api
 
     logger.hr('VDD enable', level=2)
@@ -126,10 +126,10 @@ def _mttvdd_auto_start():
             raise VddError(VDD_NOT_INSTALLED_MESSAGE)
         if status.get('status') == 'enabled':
             logger.info('VDD screen is already enabled')
-            return
+            return None
     baseline = len(win32api.EnumDisplayMonitors())
     vdd_enable()
-    wait_vdd_monitor(baseline)
+    return baseline
 
 
 def _mttvdd_ensure_orientation(screen_n, resolution):
@@ -202,19 +202,8 @@ def _enum_display_devices(device=None, index=0):
         return None
 
 
-def find_screen_n():
-    """
-    返回 MttVDD 虚拟屏在 EnumDisplayMonitors 中的下标（与 GUI 屏幕下拉顺序一致）。
-
-    虚拟屏标识可能出现在适配器层（DeviceString/DeviceID），也可能出现在其下的
-    显示器层，两处都查；再按 DeviceName 与 GetMonitorInfo 的 Device 字段对齐，
-    避免直接使用 EnumDisplayDevices 索引（它会枚举到未接入桌面的"幽灵"设备）。
-
-    Returns:
-        int | None: 解析失败返回 None
-    """
-    import win32api
-
+def _mttvdd_active_devices():
+    """按适配器和显示器标识查找已接入 Windows 桌面的 MttVDD 设备名。"""
     wanted = set()
     for i in range(MAX_DISPLAY_DEVICES):
         adapter = _enum_display_devices(None, i)
@@ -230,7 +219,14 @@ def find_screen_n():
         text = ' '.join(str(c) for c in candidates if c).lower()
         if any(marker.lower() in text for marker in VDD_DEVICE_MARKERS):
             wanted.add(str(adapter.DeviceName).upper())
+    return wanted
 
+
+def find_screen_n():
+    """返回 MttVDD 虚拟屏在 EnumDisplayMonitors 中的下标（与 GUI 屏幕下拉顺序一致）。"""
+    import win32api
+
+    wanted = _mttvdd_active_devices()
     if not wanted:
         logger.warning(f'No active VDD display matched {VDD_DEVICE_MARKERS}')
         return None
@@ -264,11 +260,21 @@ def vdd_auto_start(config, resolution=(720, 1280)):
 
         return parsec_vdd.ensure_screen(resolution)
 
-    _mttvdd_auto_start()
-    screen_n = find_screen_n()
-    if screen_n is not None:
-        _mttvdd_ensure_orientation(screen_n, resolution)
-    return screen_n
+    baseline = _mttvdd_auto_start()
+    try:
+        if baseline is not None:
+            wait_vdd_monitor(baseline)
+        screen_n = find_screen_n()
+        if screen_n is not None:
+            _mttvdd_ensure_orientation(screen_n, resolution)
+        return screen_n
+    except Exception:
+        if baseline is not None:
+            try:
+                _mttvdd_auto_stop()
+            except Exception as e:
+                logger.warning(f'Failed to roll back MttVDD startup: {e}')
+        raise
 
 
 def vdd_auto_stop(config):
@@ -280,6 +286,49 @@ def vdd_auto_stop(config):
         return
 
     _mttvdd_auto_stop()
+
+
+def wait_vdd_removed(config, timeout=8.0):
+    """等待自动管理的 VDD 退场并确认其余显示模式、位置和工作区已稳定。
+
+    解析显示目标可识别复制模式中的 Parsec 屏。拓扑切换期间的查询错误会重试，
+    无 VDD 的显示模式和工作区须连续稳定一秒，给 Shell 留出重建任务栏的时间。
+    """
+    import pywintypes
+    import win32api
+
+    from module.device.win import display_config, parsec_vdd
+
+    is_parsec = _vdd_type(config) == 'parsecvdd'
+    deadline = time.monotonic() + timeout
+    previous = None
+    unchanged_since = None
+    while time.monotonic() < deadline:
+        current = None
+        try:
+            displays = display_config.active_displays()
+            vdd_active = (
+                any(parsec_vdd.DISPLAY_DEVICE_MARKER in display['target'] for display in displays)
+                if is_parsec else bool(_mttvdd_active_devices())
+            )
+            if displays and not vdd_active:
+                modes = frozenset(
+                    (d['target'], d['position'], d['size'], d['rotation'], d['refresh']) for d in displays
+                )
+                monitors = [win32api.GetMonitorInfo(monitor[0]) for monitor in win32api.EnumDisplayMonitors()]
+                if monitors:
+                    current = (modes, frozenset((m['Device'], m['Monitor'], m['Work']) for m in monitors))
+        except (OSError, pywintypes.error):
+            # 显示目标可能在枚举和读取之间被移除，此轮不能用于判定稳定。
+            pass
+        now = time.monotonic()
+        if current != previous:
+            unchanged_since = now if current is not None else None
+        elif unchanged_since is not None and now - unchanged_since >= 1.0:
+            return True
+        previous = current
+        time.sleep(0.2)
+    return False
 
 
 def vdd_find_screen_n(config):

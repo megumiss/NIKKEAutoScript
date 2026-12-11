@@ -120,6 +120,7 @@ PCClient:
   ScreenRotate: false
   CloseAutoHdr: true
   DisableVoice: false
+  AutoRestoreResolution: false
 Vdd:
   VddScreen: false
   VddType:
