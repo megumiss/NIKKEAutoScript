@@ -851,6 +851,22 @@ class NikkeAutoScript:
         finally:
             self.driver_release()
 
+    def _run_with_history(self, task, command, skip_first_screenshot=False):
+        """执行一次已派发任务并记录真实结果；记录存储失败不改变调度、重试或返回值。"""
+        from module.webui.execution_history import finish_execution, start_execution
+
+        attempt_id = start_execution(self.config_name, task)
+        try:
+            success = self.run(command, skip_first_screenshot=skip_first_screenshot)
+        except Exception as exc:
+            finish_execution(self.config_name, attempt_id, 'failed', type(exc).__name__)
+            raise
+        finish_execution(
+            self.config_name, attempt_id, 'success' if success else 'failed',
+            '' if success else 'task_not_completed',
+        )
+        return success
+
     def run_once(self, command, skip_first_screenshot=False):
         try:
             while 1:
@@ -858,7 +874,9 @@ class NikkeAutoScript:
                 if not self.serial_wait_turn(command) or not self.driver_wait_turn(command):
                     del_cached_property(self, 'config')
                     continue
-                return self.run(command, skip_first_screenshot=skip_first_screenshot)
+                return self._run_with_history(
+                    inflection.camelize(command), command, skip_first_screenshot=skip_first_screenshot,
+                )
         finally:
             self.driver_release()
 
@@ -887,6 +905,8 @@ class NikkeAutoScript:
             # 且被跳过的任务不应占用串行令牌
             if self.is_first_task and task == 'Restart':
                 logger.info('Skip task `Restart` at scheduler start')
+                from module.webui.execution_history import skip_execution
+                skip_execution(self.config_name, task, 'scheduler_start')
                 self.config.task_delay(server_update=True)
                 del_cached_property(self, 'config')
                 continue
@@ -909,7 +929,9 @@ class NikkeAutoScript:
                 self.device.click_record_clear()
 
             logger.hr(task, level=0)
-            success = self.run(inflection.underscore(task), skip_first_screenshot=(task == 'Restart'))
+            success = self._run_with_history(
+                task, inflection.underscore(task), skip_first_screenshot=(task == 'Restart'),
+            )
             logger.info(f'Scheduler: End task `{task}`')
             self.is_first_task = False
 

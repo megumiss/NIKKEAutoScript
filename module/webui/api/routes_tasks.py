@@ -13,6 +13,7 @@ from module.webui.process_manager import START_CANCELLED, START_GONE, START_STAR
 from module.webui.updater import updater
 from module.webui.setting import State
 from module.webui.api.service_tasks import TaskService
+from module.webui.execution_history import execution_summary
 
 
 def queue_data(name):
@@ -61,6 +62,20 @@ async def queue(request: Request):
         return JSONResponse(queue_data(name))
     except InstanceNotFound as exc:
         return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=404)
+
+
+async def task_execution_summary(request: Request):
+    """返回指定实例的当日真实执行摘要，实例不存在时返回 404。"""
+    name = request.path_params['name']
+    try:
+        validate_instance(name)
+    except InstanceNotFound as exc:
+        return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=404)
+    manager = ProcessManager.get_manager(name)
+    result = await asyncio.to_thread(execution_summary, name, manager.alive)
+    for record in result['records']:
+        record['task_name'] = lang.t(f"Task.{record.get('task', '')}.name")
+    return JSONResponse(result)
 
 
 async def run_task(request: Request):

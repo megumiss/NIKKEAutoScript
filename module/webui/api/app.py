@@ -101,6 +101,7 @@ def mount_api(app):
         Route('/api/{name:str}/config', routes_config.config, methods=['GET']),
         Route('/api/{name:str}/config', routes_config.patch_config, methods=['PATCH', 'POST']),
         Route('/api/{name:str}/queue', routes_tasks.queue, methods=['GET']),
+        Route('/api/{name:str}/execution-summary', routes_tasks.task_execution_summary, methods=['GET']),
         Route('/api/{name:str}/schedule', routes_schedule.schedule, methods=['GET']),
         Route('/api/{name:str}/schedule/save', routes_schedule.save_schedule, methods=['POST']),
         Route('/api/{name:str}/schedule/reset', routes_schedule.reset_schedule, methods=['POST']),
