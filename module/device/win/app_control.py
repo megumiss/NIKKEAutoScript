@@ -39,10 +39,9 @@ class AppControl(WinClient, Login):
     target_resolution = (720, 1280)
 
     def __init__(self, config, resolution=(720, 1280)):
-        """
-        Args:
-            config (NikkeConfig, str): Name of the user config under ./config
-            resolution (tuple): Target game client size in pixels.
+        """初始化 PC 客户端，并在启动失败时还原显示和窗口状态。
+
+        config 支持配置对象或实例名，resolution 为目标客户区的像素宽高。
         """
         logger.hr('Device', level=1)
         self.target_resolution = resolution
@@ -126,13 +125,14 @@ class AppControl(WinClient, Login):
         # 开启 VddScreen 后不再使用手动选择的屏幕序号，改为运行时自动定位
         # （回填只作用于内存，不落盘）
         vdd_auto_started = False
+        rotation_attempted = False
         try:
             # 游戏若已在运行，在虚拟屏或旋转屏幕改变显示拓扑前先记录原始窗口矩形
             if self.config.PCClient_AutoRestoreResolution:
                 self.current_window = self.game
                 existing_hwnd = self.find_program_window()
                 if existing_hwnd:
-                    save_window_state(self.config.config_name, existing_hwnd, self.target_resolution)
+                    save_window_state(self.config.config_name, existing_hwnd)
 
             if self.config.Vdd_VddScreen:
                 if self.config.Vdd_VddAutoManage:
@@ -153,6 +153,7 @@ class AppControl(WinClient, Login):
             # 手动旋转按任务方向设置，横屏任务也需要从之前的竖屏状态恢复
             if self.config.PCClient_ScreenRotate:
                 orientation = 1 if self.target_resolution[0] < self.target_resolution[1] else 0
+                rotation_attempted = True
                 self.screen_rotate(self.config.PCClient_ScreenNumber, orientation)
                 time.sleep(3)
 
@@ -170,6 +171,11 @@ class AppControl(WinClient, Login):
             set_language(self.language)
             logger.attr('Language', self.language)
         except Exception:
+            if rotation_attempted:
+                try:
+                    self.screen_rotate(self.config.PCClient_ScreenNumber, 0)
+                except Exception as cleanup_error:
+                    logger.warning(f'Failed to restore screen orientation after initialization: {cleanup_error}')
             if vdd_auto_started:
                 try:
                     vdd_auto_stop(self.config)
@@ -178,6 +184,8 @@ class AppControl(WinClient, Login):
                         'Failed to clean up auto-managed VDD after device initialization failed: '
                         f'{cleanup_error}'
                     )
+            if rotation_attempted or vdd_auto_started:
+                time.sleep(1.0)
             if self.config.PCClient_AutoRestoreResolution:
                 try:
                     restore_window_state(self.config.config_name)
@@ -221,6 +229,7 @@ class AppControl(WinClient, Login):
         return None
 
     def app_start(self):
+        """启动或接管 PC 游戏，并在调整窗口前记录初始几何信息。"""
         logger.info('Game starting')
         MAX_RETRY = 3
         width, height = self.target_resolution
@@ -249,7 +258,7 @@ class AppControl(WinClient, Login):
                 if self.switch_to_program():
                     logger.info('Game is already running, verifying resolution')
                     if self.config.PCClient_AutoRestoreResolution:
-                        save_window_state(self.config.config_name, self.get_current_window_hwnd(), (width, height))
+                        save_window_state(self.config.config_name, self.get_current_window_hwnd())
                     self.ensure_resolution(
                         self.config.PCClient_ScreenNumber, width, height, self.config.PCClient_GameWindowPosition
                     )
@@ -284,7 +293,7 @@ class AppControl(WinClient, Login):
                     raise RequestHumanTakeover
                 # 设置游戏分辨率
                 if self.config.PCClient_AutoRestoreResolution:
-                    save_window_state(self.config.config_name, self.get_current_window_hwnd(), (width, height))
+                    save_window_state(self.config.config_name, self.get_current_window_hwnd())
                 self.ensure_resolution(
                     self.config.PCClient_ScreenNumber, width, height, self.config.PCClient_GameWindowPosition
                 )

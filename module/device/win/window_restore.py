@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -11,14 +12,16 @@ import win32process
 from module.logger import logger
 
 STATE_DIR = os.path.join('tmp', 'window_state')
-SCRIPT_RESOLUTIONS = {(720, 1280), (1280, 720)}
 SAFE_NAME_PATTERN = re.compile(r'[^A-Za-z0-9._-]+')
+PROCESS_CREATE_TIME_TOLERANCE = 1.0
 
 
 def _state_file_path(config_name: str) -> str:
-    """返回指定实例对应的窗口状态快照文件路径。"""
-    safe_name = SAFE_NAME_PATTERN.sub('_', str(config_name or 'default').strip()) or 'default'
-    return os.path.join(STATE_DIR, f'{safe_name}.json')
+    """用可读名称和原始实例名的哈希定位窗口快照。"""
+    name = str(config_name or 'default')
+    safe_name = SAFE_NAME_PATTERN.sub('_', name.strip())[:80] or 'default'
+    name_hash = hashlib.sha256(name.encode('utf-8')).hexdigest()[:16]
+    return os.path.join(STATE_DIR, f'{safe_name}-{name_hash}.json')
 
 
 def _read_state(path: str) -> Optional[dict]:
@@ -47,16 +50,17 @@ def clear_window_state(config_name: str) -> None:
     """删除指定实例的窗口状态快照文件；文件不存在时静默忽略。"""
     path = _state_file_path(config_name)
     try:
-        if os.path.isfile(path):
-            os.remove(path)
+        os.remove(path)
+    except FileNotFoundError:
+        pass
     except OSError as e:
         logger.warning(f'Failed to remove window state snapshot {path}: {e}')
 
 
 def _is_windowed_style(hwnd: int) -> bool:
-    """判断窗口是否具备标题栏（视窗模式），用于跳过无边框/独占全屏窗口。"""
+    """检查完整的 WS_CAPTION 样式，排除无标题栏的窗口。"""
     style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
-    return bool(style & win32con.WS_CAPTION)
+    return (style & win32con.WS_CAPTION) == win32con.WS_CAPTION
 
 
 def save_window_state(
@@ -64,78 +68,61 @@ def save_window_state(
     hwnd: int,
     target_resolution: Tuple[int, int] = (720, 1280),
 ) -> bool:
-    """记录游戏窗口在脚本调整尺寸前的原始位置与大小。
+    """记录有效、未最小化的视窗在脚本调整前的几何信息。
 
-    坐标单位为每屏 DPI 感知下的物理像素。以下情况会跳过保存：
-    - 窗口句柄无效、不可见、已最小化或非视窗模式（无 WS_CAPTION）；
-    - 客户区已等于脚本目标尺寸或常见脚本工作尺寸（720x1280 / 1280x720）；
-    - 同一 `(pid, hwnd)` 已存在快照（避免多任务切换或重试覆盖真实原始尺寸）。
-
-    Args:
-        config_name: 实例配置名，用于区分多开快照文件。
-        hwnd: 目标游戏窗口句柄。
-        target_resolution: 当前任务的目标客户区宽高 `(width, height)`。
-
-    Returns:
-        bool: 本次是否写入了新的快照。
+    同一窗口及进程只记录一次。窗口矩形用屏幕坐标，最大化窗口另存完整的
+    WINDOWPLACEMENT，保留 Windows 提供的普通窗口位置。
+    target_resolution 为兼容旧调用保留；客户区尺寸不影响是否保存。
     """
-    if not hwnd or not win32gui.IsWindow(hwnd):
-        return False
-    if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
-        return False
-    if not _is_windowed_style(hwnd):
-        logger.info('Game window appears borderless or fullscreen; skipping original window snapshot')
+    if not hwnd or not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
         return False
 
     try:
+        if not _is_windowed_style(hwnd):
+            logger.info('Game window appears borderless or fullscreen; skipping original window snapshot')
+            return False
         _, pid = win32process.GetWindowThreadProcessId(hwnd)
         class_name = win32gui.GetClassName(hwnd)
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-        _, _, client_width, client_height = win32gui.GetClientRect(hwnd)
         placement = win32gui.GetWindowPlacement(hwnd)
-    except win32gui.error as e:
-        logger.warning(f'Failed to query game window geometry before resize: {e}')
+        process = psutil.Process(pid)
+        process_create_time = process.create_time()
+    except (win32gui.error, psutil.Error, OSError) as e:
+        logger.warning(f'Failed to query game window before resize: {e}')
         return False
-
-    is_maximized = bool(placement and len(placement) >= 2 and placement[1] == win32con.SW_SHOWMAXIMIZED)
 
     width = right - left
     height = bottom - top
-    if width <= 0 or height <= 0 or client_width <= 0 or client_height <= 0:
-        return False
-
-    current_client = (client_width, client_height)
-    if current_client == tuple(target_resolution) or current_client in SCRIPT_RESOLUTIONS:
+    if width <= 0 or height <= 0:
         return False
 
     path = _state_file_path(config_name)
     existing = _read_state(path)
-    if existing and existing.get('pid') == pid and existing.get('hwnd') == hwnd:
+    if (
+        existing
+        and existing.get('pid') == pid
+        and existing.get('hwnd') == hwnd
+        and existing.get('class_name') == class_name
+        and abs(existing.get('process_create_time', 0) - process_create_time) <= PROCESS_CREATE_TIME_TOLERANCE
+    ):
         return False
 
-    normal_rect = (left, top, right, bottom)
-    if is_maximized and placement and len(placement) >= 5:
-        rc = placement[4]
-        if rc[2] > rc[0] and rc[3] > rc[1]:
-            normal_rect = (int(rc[0]), int(rc[1]), int(rc[2]), int(rc[3]))
-
     try:
-        process_name = psutil.Process(pid).name()
-    except (psutil.Error, OSError):
-        process_name = ''
+        process_exe = process.exe()
+    except (psutil.AccessDenied, PermissionError):
+        process_exe = ''
+    except (psutil.Error, OSError) as e:
+        logger.warning(f'Failed to query game process executable before resize: {e}')
+        return False
 
     payload = {
-        'hwnd': int(hwnd),
-        'pid': int(pid),
+        'hwnd': hwnd,
+        'pid': pid,
         'class_name': class_name,
-        'process_name': process_name,
-        'left': int(normal_rect[0]),
-        'top': int(normal_rect[1]),
-        'width': int(normal_rect[2] - normal_rect[0]),
-        'height': int(normal_rect[3] - normal_rect[1]),
-        'client_width': int(client_width),
-        'client_height': int(client_height),
-        'is_maximized': is_maximized,
+        'process_create_time': process_create_time,
+        'process_exe': process_exe,
+        'window_rect': (left, top, right, bottom),
+        'maximized_placement': placement if placement[1] == win32con.SW_SHOWMAXIMIZED else None,
     }
     try:
         _write_state(path, payload)
@@ -143,81 +130,90 @@ def save_window_state(
         logger.warning(f'Failed to save window state snapshot {path}: {e}')
         return False
 
-    logger.info(
-        f'Saved original game window geometry: {payload["width"]}x{payload["height"]} '
-        f'at ({payload["left"]}, {payload["top"]}), client={client_width}x{client_height}'
-    )
+    logger.info(f'Saved original game window geometry: {width}x{height} at ({left}, {top})')
     return True
 
 
+def _restore_window_geometry(hwnd: int, rect: list, maximized_placement: Optional[list]) -> None:
+    """按原坐标系恢复窗口位置和最大化状态，保留当前焦点。"""
+    flags = win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
+    normal_placement = None
+    if maximized_placement:
+        _, _, min_pos, max_pos, normal_rect = maximized_placement
+        normal_placement = (0, win32con.SW_SHOWNOACTIVATE, tuple(min_pos), tuple(max_pos), tuple(normal_rect))
+        # 先让 Windows 按工作区坐标恢复普通位置。SW_MAXIMIZE 会激活窗口，
+        # 因此通过最大化样式与原最大化屏幕矩形恢复，后续取消最大化仍使用普通位置。
+        win32gui.SetWindowPlacement(hwnd, normal_placement)
+        style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
+        win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, style | win32con.WS_MAXIMIZE)
+        flags |= win32con.SWP_FRAMECHANGED
+    elif win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_MAXIMIZE:
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
+
+    left, top, right, bottom = rect
+    try:
+        win32gui.SetWindowPos(hwnd, 0, left, top, right - left, bottom - top, flags)
+    except win32gui.error:
+        if normal_placement:
+            try:
+                win32gui.SetWindowPlacement(hwnd, normal_placement)
+            except win32gui.error as e:
+                logger.warning(f'Failed to roll back partial window maximization: {e}')
+        raise
+
+
 def restore_window_state(config_name: str) -> bool:
-    """将游戏窗口还原到脚本接管前记录的原始位置与大小。
+    """校验窗口与进程身份后，还原脚本接管前的窗口几何信息。
 
-    还原前校验句柄有效性、进程 PID 与窗口类名一致，避免游戏关闭后句柄被其他进程复用。
-    调用方若同时还原了显示器方向或关闭了 VDD 虚拟屏，须先完成显示拓扑还原再调用本函数。
-    还原成功或目标窗口已失效时会自动清理快照文件。
-
-    Args:
-        config_name: 实例配置名。
-
-    Returns:
-        bool: 是否成功执行还原。
+    调用方需先恢复显示拓扑。窗口最小化或查询、还原暂时失败时保留快照，
+    以便下次重试。成功还原或确认窗口已失效时清理快照。
     """
-    path = _state_file_path(config_name)
-    state = _read_state(path)
+    state = _read_state(_state_file_path(config_name))
     if not state:
         return False
 
-    hwnd = int(state.get('hwnd', 0) or 0)
-    saved_pid = int(state.get('pid', 0) or 0)
-    saved_class = str(state.get('class_name', '') or '')
-    left = int(state.get('left', 0))
-    top = int(state.get('top', 0))
-    width = int(state.get('width', 0))
-    height = int(state.get('height', 0))
-    is_maximized = bool(state.get('is_maximized', False))
-
-    if not hwnd or width <= 0 or height <= 0 or not win32gui.IsWindow(hwnd):
+    hwnd = state['hwnd']
+    if not win32gui.IsWindow(hwnd):
         clear_window_state(config_name)
         return False
 
     try:
-        _, current_pid = win32process.GetWindowThreadProcessId(hwnd)
-        current_class = win32gui.GetClassName(hwnd)
-    except win32gui.error:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        class_name = win32gui.GetClassName(hwnd)
+        if pid != state['pid'] or class_name != state['class_name']:
+            clear_window_state(config_name)
+            return False
+
+        process = psutil.Process(pid)
+        if abs(process.create_time() - state['process_create_time']) > PROCESS_CREATE_TIME_TOLERANCE:
+            clear_window_state(config_name)
+            return False
+
+        saved_exe = state['process_exe']
+        if saved_exe:
+            current_exe = process.exe()
+            if not current_exe:
+                logger.warning('Game process executable is unavailable; retaining window state snapshot')
+                return False
+            if os.path.normcase(os.path.normpath(current_exe)) != os.path.normcase(os.path.normpath(saved_exe)):
+                clear_window_state(config_name)
+                return False
+
+        if win32gui.IsIconic(hwnd):
+            logger.info('Game window is minimized; retaining window state snapshot')
+            return False
+
+        _restore_window_geometry(hwnd, state['window_rect'], state['maximized_placement'])
+    except psutil.NoSuchProcess:
         clear_window_state(config_name)
         return False
-
-    if current_pid != saved_pid or (saved_class and current_class != saved_class):
-        clear_window_state(config_name)
-        return False
-
-    if win32gui.IsIconic(hwnd):
-        logger.info('Game window is minimized; skipping window geometry restoration')
-        clear_window_state(config_name)
-        return False
-
-    flags = win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
-    try:
-        win32gui.SetWindowPos(hwnd, 0, left, top, width, height, flags)
-    except win32gui.error as e:
+    except (win32gui.error, psutil.Error, OSError) as e:
+        if not win32gui.IsWindow(hwnd):
+            clear_window_state(config_name)
         logger.warning(f'Failed to restore game window geometry: {e}')
-        clear_window_state(config_name)
         return False
-
-    if is_maximized:
-        try:
-            win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
-        except win32gui.error as e:
-            logger.warning(f'Failed to maximize restored game window: {e}')
 
     clear_window_state(config_name)
-    try:
-        _, _, new_cw, new_ch = win32gui.GetClientRect(hwnd)
-        logger.info(
-            f'Restored game window geometry: {width}x{height} at ({left}, {top}), '
-            f'client={new_cw}x{new_ch}'
-        )
-    except win32gui.error:
-        logger.info(f'Restored game window geometry: {width}x{height} at ({left}, {top})')
+    left, top, right, bottom = state['window_rect']
+    logger.info(f'Restored game window geometry: {right - left}x{bottom - top} at ({left}, {top})')
     return True

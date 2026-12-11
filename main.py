@@ -278,34 +278,41 @@ class NikkeAutoScript:
             exit(1)
 
     def _post_action(self):
-        """
-        Perform post-task actions, such as restoring screen orientation, sound, and window geometry.
-        """
+        """独立执行 PC 端退出清理，等待显示拓扑稳定后还原游戏窗口。"""
         if 'device' not in self.__dict__ or self.config.Client_Platform != 'win':
             return
         if self.driver_control_required() and not self.driver_control_owned():
             return
-        display_changed = False
-        # 还原屏幕方向
-        if self.config.PCClient_ScreenRotate:
-            self.device.screen_rotate(self.config.PCClient_ScreenNumber)
-            display_changed = True
-        # 恢复声音
-        if self.config.PCClient_DisableVoice:
-            self.device.mute_window(False)
-        # 自动管理 VDD 虚拟屏：任务结束后禁用
-        if self.config.Vdd_VddScreen and self.config.Vdd_VddAutoManage:
-            from module.device.win.vdd import vdd_auto_stop
 
-            vdd_auto_stop(self.config)
+        display_changed = False
+        if self.config.PCClient_ScreenRotate:
             display_changed = True
-        # 还原游戏窗口尺寸（须在屏幕方向与 VDD 拓扑恢复后执行）
+            try:
+                self.device.screen_rotate(self.config.PCClient_ScreenNumber)
+            except Exception as e:
+                logger.warning(f'Failed to restore screen orientation after task: {e}')
+        if self.config.PCClient_DisableVoice:
+            try:
+                self.device.mute_window(False)
+            except Exception as e:
+                logger.warning(f'Failed to unmute game window after task: {e}')
+        if self.config.Vdd_VddScreen and self.config.Vdd_VddAutoManage:
+            try:
+                from module.device.win.vdd import vdd_auto_stop
+
+                display_changed = True
+                vdd_auto_stop(self.config)
+            except Exception as e:
+                logger.warning(f'Failed to disable VDD screen after task: {e}')
         if self.config.PCClient_AutoRestoreResolution:
             if display_changed:
                 time.sleep(1.0)
-            from module.device.win.window_restore import restore_window_state
+            try:
+                from module.device.win.window_restore import restore_window_state
 
-            restore_window_state(self.config_name)
+                restore_window_state(self.config_name)
+            except Exception as e:
+                logger.warning(f'Failed to restore game window geometry after task: {e}')
 
     def save_error_log(self):
         """
