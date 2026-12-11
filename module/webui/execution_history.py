@@ -2,7 +2,7 @@
 
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from filelock import FileLock
@@ -12,7 +12,9 @@ from module.logger import logger
 
 MAX_RECORDS = 500
 SUMMARY_RECORDS = 20
-FINISHED_STATUSES = ('success', 'failed', 'skipped', 'interrupted')
+FINISHED_STATUSES = ('success', 'failed', 'skipped', 'unfinished')
+BEIJING_TZ = timezone(timedelta(hours=8))
+DAY_START_HOUR = 4
 
 
 def _history_path(config_name):
@@ -23,6 +25,21 @@ def _history_path(config_name):
 def _now():
     """返回带本地时区偏移的 ISO 时间，供跨进程持久化及壳层按本地日期展示。"""
     return datetime.now().astimezone()
+
+
+def _cycle_day(value=None):
+    """返回北京时间 04:00 至次日 04:00 所属的游戏日日期。"""
+    current = value or datetime.now(BEIJING_TZ)
+    return (current.astimezone(BEIJING_TZ) - timedelta(hours=DAY_START_HOUR)).date()
+
+
+def _record_cycle(record):
+    """按记录开始时间计算游戏日；无效时间不归属任何日期。"""
+    try:
+        started = datetime.fromisoformat(str(record.get('started_at', '')))
+    except (TypeError, ValueError):
+        return None
+    return _cycle_day(started)
 
 
 def _read_records(path):
@@ -41,8 +58,10 @@ def _read_records(path):
 
 
 def _write_records(path, records):
-    """由持锁调用方原子写入记录，并仅保留每个实例最近 500 次执行。"""
+    """由持锁调用方原子写入记录，仅保留当前游戏日且每个实例最多 500 条。"""
     path.parent.mkdir(parents=True, exist_ok=True)
+    today = _cycle_day()
+    records = [record for record in records if _record_cycle(record) == today]
     with atomic_write(str(path), overwrite=True, encoding='utf-8', newline='') as file:
         json.dump({'version': 1, 'records': records[-MAX_RECORDS:]}, file, ensure_ascii=False, indent=2)
 
@@ -72,8 +91,8 @@ def start_execution(config_name, task):
 
 
 def finish_execution(config_name, attempt_id, status, reason=''):
-    """结束已在调度器登记的任务尝试；状态仅允许成功、失败或跳过，未知尝试编号直接忽略。"""
-    if not attempt_id or status not in ('success', 'failed', 'skipped'):
+    """结束已登记的任务尝试；支持成功、失败、跳过和未完成，未知尝试编号直接忽略。"""
+    if not attempt_id or status not in FINISHED_STATUSES:
         return
     path = _history_path(config_name)
     try:
@@ -110,31 +129,27 @@ def _timestamp(record):
 
 
 def execution_summary(config_name, alive):
-    """返回实例当日本地日期的执行汇总和最近 20 条记录。
+    """返回实例当前游戏日的执行汇总和最近 20 条记录，游戏日于北京时间 04:00 切换。
 
     运行中的记录不计入已结束次数。进程已停止但记录仍为 running 时，仅在响应中
-    标记为 interrupted，不补造结束时间；进程崩溃、手动停止和后端重启均由此覆盖。
+    标记为 unfinished，不补造结束时间；进程崩溃、手动停止和后端重启均由此覆盖。
     """
     path = _history_path(config_name)
-    today = _now().date()
+    today = _cycle_day()
     records = []
     counts = {status: 0 for status in (*FINISHED_STATUSES, 'running')}
     path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(f'{path}.lock'):
         stored = _read_records(path)
     for source in stored:
-        try:
-            started = datetime.fromisoformat(str(source.get('started_at', '')))
-        except (TypeError, ValueError):
-            continue
-        if started.astimezone().date() != today:
+        if _record_cycle(source) != today:
             continue
         record = dict(source)
         status = record.get('status')
         if status == 'running' and not alive:
-            record['status'] = 'interrupted'
+            record['status'] = 'unfinished'
             record['reason'] = record.get('reason') or 'process_stopped'
-            status = 'interrupted'
+            status = 'unfinished'
         if status not in counts:
             continue
         counts[status] += 1

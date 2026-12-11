@@ -328,22 +328,27 @@ class DailyRecruit(UI):
 
     def run(self):
         self.ui_ensure(page_recruit)
+        completed = False
         # 活动免费单抽
         if self.config.DailyRecruit_EventFreeRecruit:
             try:
-                self.event_free_recruit()
+                completed = bool(self.event_free_recruit()) or completed
             except EndEventFree:
                 pass
         # 150钻单抽
         if self.config.DailyRecruit_Ordinary150GemRecruit:
             try:
-                self.ordinary_150gem_recruit()
+                completed = bool(self.ordinary_150gem_recruit()) or completed
             except NotEnoughOrdinaryTimes:
                 pass
         # 友情点单抽
         if self.config.DailyRecruit_SocialPointRecruit:
             try:
-                self.social_point_recruit()
+                completed = bool(self.social_point_recruit()) or completed
             except NotEnoughSocialPoint:
                 pass
+        if completed:
+            self.config.task_result('success')
+        else:
+            self.config.task_result('skipped', 'no_available_recruit')
         self.config.task_delay(schedule=True)

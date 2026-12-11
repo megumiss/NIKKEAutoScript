@@ -291,8 +291,10 @@ class Coop(UI):
 
             self.ensure_into_coop_from_icon()
         except CoopIsUnavailable:
-            pass
+            self.config.task_result('skipped', 'coop_unavailable')
         except NoOpportunityRemain:
-            pass
+            self.config.task_result('skipped', 'no_opportunities')
+        else:
+            self.config.task_result('success')
 
         self.config.task_delay(schedule=True)

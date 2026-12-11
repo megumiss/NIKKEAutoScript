@@ -252,8 +252,10 @@ class RookieArena(UI, ArenaBase):
             self.ensure_into_rookie_arena()
         except RookieArenaIsUnavailable:
             logger.warning('Waiting for the next season')
-            pass
+            self.config.task_result('skipped', 'arena_unavailable')
         except RookieArenaTimesReached:
             logger.warning('Reach the number of battle times')
-            pass
+            self.config.task_result('skipped', 'times_reached')
+        else:
+            self.config.task_result('success')
         self.config.task_delay(schedule=True)

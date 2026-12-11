@@ -158,5 +158,7 @@ class ChampionArena(UI, ArenaBase):
             self.ensure_into_champion_arena()
             self.cheer()
         except ChampionArenaIsUnavailable:
-            pass
+            self.config.task_result('skipped', 'arena_unavailable')
+        else:
+            self.config.task_result('success')
         self.config.task_delay(schedule=True)

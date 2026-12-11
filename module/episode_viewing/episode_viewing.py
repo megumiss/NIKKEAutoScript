@@ -69,5 +69,8 @@ class EpisodeViewing(UI):
             self.view()
         except Exception as e:
             logger.error(e)
+            self.config.task_result('failed', type(e).__name__)
+        else:
+            self.config.task_result('success')
 
         self.config.task_delay(schedule=True)

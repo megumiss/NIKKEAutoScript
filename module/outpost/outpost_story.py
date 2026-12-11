@@ -97,7 +97,11 @@ class OutpostStory(UI):
             self.story_view()
         except NoStoryRemaining:
             logger.warning('All story allready viewed')
+            self.config.task_result('skipped', 'already_done')
         except NoTimesRemaining:
             logger.warning('No times remaining for story')
+            self.config.task_result('skipped', 'no_opportunities')
+        else:
+            self.config.task_result('success')
 
         self.config.task_delay(schedule=True)

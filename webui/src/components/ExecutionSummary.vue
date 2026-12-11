@@ -7,30 +7,41 @@ import { t } from '../i18n'
 
 const props = defineProps<{ name: string; language: string }>()
 
-type ExecutionRecord = {
-  id: string
+type SummaryItem = {
+  id?: string
   task: string
   task_name?: string
-  status: 'success' | 'failed' | 'skipped' | 'interrupted' | 'running'
-  started_at: string
-  ended_at?: string | null
+  status?: 'success' | 'failed' | 'skipped' | 'running' | 'unfinished'
+  started_at?: string
   duration_seconds?: number | null
-  reason?: string
 }
 type Summary = {
   date: string
-  total: number
-  counts: Record<ExecutionRecord['status'], number>
-  records: ExecutionRecord[]
+  counts: Record<Exclude<SummaryItem['status'], undefined>, number>
+  records: SummaryItem[]
+  disabled_tasks?: SummaryItem[]
 }
+type Stat = { key: string; label: string; value: number; items: SummaryItem[] }
 
 const summary = ref<Summary | null>(null)
 const loading = ref(false)
 const failed = ref(false)
-const records = computed(() => summary.value?.records.slice(0, 5) || [])
 const timeFormat = computed(() => new Intl.DateTimeFormat(props.language, {
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 }))
+const stats = computed<Stat[]>(() => {
+  const counts = summary.value?.counts
+  const records = summary.value?.records || []
+  const disabled = summary.value?.disabled_tasks || []
+  return [
+    { key: 'success', label: t('成功'), value: counts?.success || 0, items: records.filter(item => item.status === 'success') },
+    { key: 'failed', label: t('失败'), value: counts?.failed || 0, items: records.filter(item => item.status === 'failed') },
+    { key: 'skipped', label: t('已跳过'), value: counts?.skipped || 0, items: records.filter(item => item.status === 'skipped') },
+    { key: 'unfinished', label: t('未完成'), value: counts?.unfinished || 0,
+      items: records.filter(item => item.status === 'unfinished') },
+    { key: 'disabled', label: t('未开启'), value: disabled.length, items: disabled },
+  ]
+})
 let sequence = 0
 let timer: number | undefined
 
@@ -53,14 +64,10 @@ async function load() {
   }
 }
 
-function statusLabel(status: ExecutionRecord['status']) {
-  return t({ success: '成功', failed: '失败', skipped: '已跳过', interrupted: '中断', running: '运行中' }[status])
-}
-
-function duration(record: ExecutionRecord) {
-  if (record.status === 'running') return t('运行中')
-  const seconds = record.duration_seconds
-  if (seconds === null || seconds === undefined) return '—'
+function duration(item: SummaryItem) {
+  if (item.status === 'running') return t('运行中')
+  const seconds = item.duration_seconds
+  if (seconds === null || seconds === undefined) return ''
   const total = Math.max(0, Math.round(seconds))
   const hours = Math.floor(total / 3600)
   const minutes = Math.floor((total % 3600) / 60)
@@ -80,70 +87,64 @@ onBeforeUnmount(() => {
   <section v-if="name" class="card execution-summary" aria-labelledby="execution-summary-title">
     <header class="summary-head">
       <div class="summary-heading">
+        <span class="summary-icon"><AppIcon name="layers" :size="17" /></span>
         <h2 id="execution-summary-title">{{ t('今日执行') }}</h2>
-        <span v-if="summary">{{ summary.date }}</span>
       </div>
-      <div class="summary-total">
-        <strong>{{ summary?.total || 0 }}</strong><span>{{ t('次已结束') }}</span>
-        <span v-if="summary?.counts.running" class="summary-running">{{ summary.counts.running }} {{ t('运行中') }}</span>
-        <button type="button" class="summary-refresh" :title="t('刷新')" :disabled="loading" @click="load">
-          <AppIcon name="refresh" :size="13" />
-        </button>
-      </div>
+      <button type="button" class="summary-refresh" :title="t('刷新')" :disabled="loading" @click="load">
+        <AppIcon name="refresh" :size="13" />
+      </button>
     </header>
+    <div v-if="failed" class="summary-error" role="status">{{ t('执行摘要加载失败') }}</div>
     <div class="summary-counts" aria-live="polite">
-      <span class="success"><b>{{ summary?.counts.success || 0 }}</b>{{ t('成功') }}</span>
-      <span class="failed"><b>{{ summary?.counts.failed || 0 }}</b>{{ t('失败') }}</span>
-      <span class="skipped"><b>{{ summary?.counts.skipped || 0 }}</b>{{ t('已跳过') }}</span>
-      <span class="interrupted"><b>{{ summary?.counts.interrupted || 0 }}</b>{{ t('中断') }}</span>
-    </div>
-    <div v-if="records.length" class="summary-records">
-      <div v-for="record in records" :key="record.id" class="summary-record" :data-status="record.status">
-        <span class="record-dot" aria-hidden="true"></span>
-        <span class="record-task">{{ record.task_name || record.task }}</span>
-        <time :datetime="record.started_at">{{ timeFormat.format(new Date(record.started_at)) }}</time>
-        <span class="record-duration">{{ duration(record) }}</span>
-        <span class="record-status">{{ statusLabel(record.status) }}</span>
+      <div v-for="stat in stats" :key="stat.key" class="summary-stat" :data-status="stat.key"
+        :tabindex="stat.items.length ? 0 : undefined">
+        <span class="stat-value">{{ stat.value }}</span><span>{{ stat.label }}</span>
+        <div v-if="stat.items.length" class="stat-tooltip" role="tooltip">
+          <div v-for="item in stat.items" :key="item.id || item.task" class="tooltip-item">
+            <span class="tooltip-task">{{ item.task_name || item.task }}</span>
+            <time v-if="item.started_at" :datetime="item.started_at">{{ timeFormat.format(new Date(item.started_at)) }}</time>
+            <span v-if="duration(item)" class="tooltip-duration">{{ duration(item) }}</span>
+          </div>
+        </div>
       </div>
     </div>
-    <p v-else class="summary-empty" role="status">
-      {{ loading ? t('加载中…') : failed ? t('执行摘要加载失败') : t('暂无今日执行记录') }}
-    </p>
+    <footer class="summary-footer"><span>{{ summary?.date || '—' }}</span><span>{{ name }}</span></footer>
   </section>
 </template>
 
 <style scoped>
-.execution-summary { margin-top:18px; padding:16px 18px; }
-.summary-head, .summary-heading, .summary-total { display:flex; align-items:center; gap:10px; }
-.summary-head { justify-content:space-between; }
+.execution-summary { position:relative; z-index:2; display:flex; flex-direction:column; width:100%; min-height:150px; margin:0; padding:14px 16px; }
+.summary-head, .summary-heading { display:flex; align-items:center; gap:8px; }
+.summary-head { flex:none; width:100%; min-width:0; height:34px; justify-content:space-between; }
 .summary-heading h2 { font-size:16px; font-weight:600; }
-.summary-heading > span { color:var(--text-3); font-size:11px; }
-.summary-total { color:var(--text-2); font-size:12px; }
-.summary-total > strong { color:var(--text); font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
-.summary-running { padding:3px 8px; border-radius:999px; color:var(--green); background:var(--green-soft); }
+.summary-icon { display:grid; width:34px; height:34px; flex:none; place-items:center; border-radius:9px; background:var(--accent-soft); color:var(--accent-2); }
 .summary-refresh { display:grid; width:28px; height:28px; place-items:center; border:0; border-radius:7px; background:transparent; color:var(--text-2); }
 .summary-refresh:hover { background:var(--card-2); color:var(--text); }
 .summary-refresh:disabled { opacity:.45; cursor:wait; }
-.summary-counts { display:flex; flex-wrap:wrap; gap:8px 20px; margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--card-2); }
-.summary-counts > span { display:flex; align-items:center; gap:6px; color:var(--text-2); font-size:12px; }
-.summary-counts b { color:var(--text); font-weight:600; font-variant-numeric:tabular-nums; }
-.summary-counts .success b, .record-dot { color:var(--green); }
-.summary-counts .failed b { color:var(--red); }
-.summary-records { margin-top:8px; }
-.summary-record { display:grid; grid-template-columns:7px minmax(0,1fr) auto 52px 48px; align-items:center; gap:10px; padding:9px 2px; font-size:12px; }
-.summary-record + .summary-record { border-top:1px solid var(--border); }
-.record-dot { width:6px; height:6px; border-radius:50%; background:currentColor; }
-.summary-record[data-status='failed'] .record-dot { color:var(--red); }
-.summary-record[data-status='skipped'] .record-dot { color:var(--text-3); }
-.summary-record[data-status='interrupted'] .record-dot { color:var(--yellow); }
-.record-task { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.summary-record time, .record-duration { color:var(--text-2); font-variant-numeric:tabular-nums; }
-.record-duration { text-align:right; }
-.record-status { color:var(--text-2); text-align:right; }
-.summary-empty { padding:18px 0 4px; color:var(--text-3); font-size:12px; text-align:center; }
+.summary-error { color:var(--red); font-size:12px; }
+.summary-counts { display:grid; flex:none; grid-template-columns:repeat(3, minmax(0,1fr)); align-items:center; gap:8px; min-width:0; min-height:54px; margin-top:9px; padding-top:9px; border-top:1px solid var(--border); }
+.summary-stat { position:relative; display:flex; align-items:center; gap:6px; color:var(--text-2); font-size:12px; outline:none; }
+.stat-value { color:var(--text); font-weight:600; font-variant-numeric:tabular-nums; }
+.summary-stat[data-status='success'] .stat-value { color:var(--green); }
+.summary-stat[data-status='failed'] .stat-value { color:var(--red); }
+.summary-stat[data-status='disabled'] { margin-left:0; }
+.summary-footer { display:flex; flex:none; align-items:center; justify-content:space-between; gap:10px; min-height:30px; margin-top:auto; padding-top:10px; border-top:1px solid var(--border); color:var(--text-3); font-size:11px; }
+.summary-footer span:last-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.stat-tooltip { position:absolute; z-index:5; top:calc(100% + 14px); left:0; display:none; width:320px; max-height:300px; overflow:auto; padding:6px 10px; border:1px solid var(--border); border-radius:9px; background:var(--card); box-shadow:var(--shadow-hover); color:var(--text-2); font-size:12px; }
+.summary-stat:last-child .stat-tooltip { right:0; left:auto; }
+.summary-stat:is(:hover, :focus-visible, :focus-within) .stat-tooltip { display:block; }
+.summary-counts:hover .summary-stat:not(:hover) .stat-tooltip { display:none; }
+.summary-stat:focus-visible { border-radius:4px; box-shadow:0 0 0 2px var(--accent-soft); }
+.tooltip-item { display:flex; align-items:center; gap:12px; min-height:30px; }
+.tooltip-item + .tooltip-item { border-top:1px solid var(--border); }
+.tooltip-task { flex:1; min-width:0; overflow:hidden; color:var(--text); text-overflow:ellipsis; white-space:nowrap; }
+.tooltip-item time, .tooltip-duration { flex:none; font-variant-numeric:tabular-nums; }
+.tooltip-duration { width:42px; text-align:right; }
 @media (max-width:720px) {
-  .summary-record { grid-template-columns:7px minmax(0,1fr) auto; }
-  .summary-record time { text-align:right; }
-  .record-duration, .record-status { display:none; }
+  .execution-summary { width:100%; }
+  .summary-head, .summary-counts { width:100%; }
+  .summary-head { justify-content:space-between; }
+  .summary-stat[data-status='disabled'] { margin-left:0; }
+  .stat-tooltip, .summary-stat:last-child .stat-tooltip { right:auto; left:0; width:min(320px, calc(100vw - 80px)); }
 }
 </style>

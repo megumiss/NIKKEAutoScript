@@ -855,16 +855,21 @@ class NikkeAutoScript:
         """执行一次已派发任务并记录真实结果；记录存储失败不改变调度、重试或返回值。"""
         from module.webui.execution_history import finish_execution, start_execution
 
+        self.config.execution_result = None
         attempt_id = start_execution(self.config_name, task)
         try:
             success = self.run(command, skip_first_screenshot=skip_first_screenshot)
         except Exception as exc:
             finish_execution(self.config_name, attempt_id, 'failed', type(exc).__name__)
             raise
-        finish_execution(
-            self.config_name, attempt_id, 'success' if success else 'failed',
-            '' if success else 'task_not_completed',
-        )
+        if self.stop_event is not None and self.stop_event.is_set():
+            finish_execution(self.config_name, attempt_id, 'unfinished', 'task_stopped')
+            return success
+        outcome = self.config.execution_result
+        if outcome:
+            finish_execution(self.config_name, attempt_id, outcome['status'], outcome.get('reason', ''))
+        else:
+            finish_execution(self.config_name, attempt_id, 'unfinished', 'result_not_reported')
         return success
 
     def run_once(self, command, skip_first_screenshot=False):

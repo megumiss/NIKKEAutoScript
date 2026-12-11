@@ -75,6 +75,13 @@ async def task_execution_summary(request: Request):
     result = await asyncio.to_thread(execution_summary, name, manager.alive)
     for record in result['records']:
         record['task_name'] = lang.t(f"Task.{record.get('task', '')}.name")
+    disabled_tasks = []
+    for task_data in State.config_updater.read_file(name).values():
+        task = Function(task_data)
+        if task.enable or task.command in ('', 'NKAS', 'Unknown'):
+            continue
+        disabled_tasks.append({'task': task.command, 'task_name': lang.t(f'Task.{task.command}.name')})
+    result['disabled_tasks'] = disabled_tasks
     return JSONResponse(result)
 
 

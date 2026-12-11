@@ -492,7 +492,9 @@ class Interception(UI):
         try:
             self._run()
         except NoOpportunity:
-            pass
+            self.config.task_result('skipped', 'no_opportunities')
+        else:
+            self.config.task_result('success')
         self.config.task_delay(schedule=True)
 
 

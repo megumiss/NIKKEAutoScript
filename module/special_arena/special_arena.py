@@ -251,8 +251,10 @@ class SpecialArena(UI, ArenaBase):
             self.ensure_into_special_arena()
         except SpecialArenaIsUnavailable:
             logger.warning('Waiting for the next season')
-            pass
+            self.config.task_result('skipped', 'arena_unavailable')
         except SpecialArenaTimesReached:
             logger.warning('Reach the number of battle times')
-            pass
+            self.config.task_result('skipped', 'times_reached')
+        else:
+            self.config.task_result('success')
         self.config.task_delay(schedule=True)

@@ -345,12 +345,18 @@ class Conversation(UI):
                 self.communicate()
             except ChooseNextNIKKETooLong as e:
                 logger.error(e)
+                self.config.task_result('failed', 'choose_next_too_long')
             except NoOpportunitiesRemain as e:
                 logger.error(e)
+                self.config.task_result('skipped', 'no_opportunities')
             except ConversationQueueIsEmpty as e:
                 logger.error(e)
+                self.config.task_result('skipped', 'conversation_queue_empty')
             except ConversationFavouriteDone:
-                pass
+                self.config.task_result('skipped', 'already_done')
+            else:
+                self.config.task_result('success')
         else:
             logger.info('There are no opportunities remaining')
+            self.config.task_result('skipped', 'no_opportunities')
         self.config.task_delay(schedule=True)

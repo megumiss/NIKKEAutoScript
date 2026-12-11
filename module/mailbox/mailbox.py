@@ -36,6 +36,8 @@ class Mailbox(UI):
         if MAIN_GOTO_MAILBOX.match(self.device.image, threshold=0.74):
             self.ui_ensure(page_mailbox)
             self.check()
+            self.config.task_result('success')
         else:
             logger.info('The mailbox has no letters that need to be checked.')
+            self.config.task_result('skipped', 'no_letters')
         self.config.task_delay(schedule=True)

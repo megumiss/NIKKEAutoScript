@@ -99,6 +99,8 @@ class NikkeConfig(ConfigUpdater, ManualConfig, GeneratedConfig, ConfigWatcher):
         # Task to run and bind.
         # Task means the name of the function to run in AzurLaneAutoScript class.
         self.task: Function
+        # 当前任务由业务模块明确上报的实际结果，不随配置重载或任务排期改变。
+        self.execution_result = None
         # Template config is used for dev tools
         self.is_template_config = config_name.startswith("template")
 
@@ -405,6 +407,17 @@ class NikkeConfig(ConfigUpdater, ManualConfig, GeneratedConfig, ConfigWatcher):
         else:
             logger.info(f"Task call: {task} (skipped because disabled by user)")
             return False
+
+    def task_result(self, status, reason=''):
+        """上报当前任务的实际结果，供调度器写入执行历史。
+
+        仅业务模块确认实际状态后调用；success 表示完成有效操作，skipped 表示因无任务
+        内容、无剩余次数、已完成或功能未启用而跳过，failed 表示已捕获的业务失败。
+        同一任务包含多个子项时，只要有一个有效完成就不应把整体上报为 skipped。
+        """
+        if status not in ('success', 'failed', 'skipped'):
+            raise ValueError(f'Invalid task result: {status}')
+        self.execution_result = {'status': status, 'reason': str(reason)[:200]}
 
     @staticmethod
     def task_stop(message=""):

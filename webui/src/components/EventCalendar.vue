@@ -510,7 +510,7 @@ onBeforeUnmount(() => {
 .calendar-head { border-bottom:1px solid var(--border); }
 .calendar-heading, .calendar-actions, .calendar-views, .calendar-period, .calendar-navigation { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
 .calendar-heading { gap:10px; }
-.calendar-heading h2 { font-size:17px; font-weight:700; }
+.calendar-heading h2 { font-size:16px; font-weight:600; }
 .calendar-icon { display:grid; width:34px; height:34px; place-items:center; border-radius:9px; background:var(--accent-soft); color:var(--accent-2); }
 .calendar-source { display:inline-flex; align-items:center; gap:4px; padding:4px 0; color:var(--text-2); font-size:11px; text-decoration:none; transition:color .16s; }
 .calendar-source:is(:hover, :focus-visible) { color:var(--accent-2); }

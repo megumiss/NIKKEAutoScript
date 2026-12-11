@@ -475,6 +475,7 @@ class WarehouseStats(UI):
             items = flatten_groups(groups)
             if not items:
                 logger.warning('WarehouseStats: No items configured, skip scan.')
+                self.config.task_result('skipped', 'no_items_configured')
                 return
 
             # 扫描并回填 count
@@ -494,12 +495,15 @@ class WarehouseStats(UI):
                 logger.warning(
                     f'WarehouseStats: Scan result is empty (recognized=0), keep existing csv unchanged: {csv_path}'
                 )
+                self.config.task_result('skipped', 'no_items_recognized')
                 return
 
             rows = write_inventory_csv(csv_path, items_to_write)
             logger.info(f'WarehouseStats: Saved {rows} rows to csv: {csv_path}')
+            self.config.task_result('success')
         except WarehouseStatsScanError:
             logger.error('WarehouseStats Scan failed.')
+            self.config.task_result('failed', 'scan_failed')
 
         self.config.task_delay(schedule=True)
 

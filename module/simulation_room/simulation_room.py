@@ -283,9 +283,13 @@ class SimulationRoom(UI):
             logger.error('The simulation has already been started')
             logger.critical('Please end the current simulation and restart it')
             self.handle_failed()
+            self.config.task_result('failed', 'simulation_in_progress')
         except OperationFailed:
             logger.warning('failed to overcome the current battle, will skip simulation task')
             self.handle_failed()
+            self.config.task_result('failed', 'battle_failed')
+        else:
+            self.config.task_result('success')
         self.config.task_delay(schedule=True)
 
     def handle_failed(self, skip_first_screenshot=True):

@@ -301,5 +301,8 @@ class Commission(UI):
             self.dispatch()
         except NoOpportunity:
             logger.warning('Commission running or allready done')
+            self.config.task_result('skipped', 'already_done')
+        else:
+            self.config.task_result('success')
 
         self.config.task_delay(schedule=True)

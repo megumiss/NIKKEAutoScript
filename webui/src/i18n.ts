@@ -142,6 +142,7 @@ export const staticLabels: Record<string, Record<string, string>> = {
   '次已结束': { 'en-US': 'finished', 'ja-JP': '件完了' },
   '成功': { 'en-US': 'Succeeded', 'ja-JP': '成功' }, '失败': { 'en-US': 'Failed', 'ja-JP': '失敗' },
   '已跳过': { 'en-US': 'Skipped', 'ja-JP': 'スキップ' }, '中断': { 'en-US': 'Interrupted', 'ja-JP': '中断' },
+  '未完成': { 'en-US': 'Not completed', 'ja-JP': '未完了' },
   '暂无今日执行记录': { 'en-US': 'No executions recorded today', 'ja-JP': '本日の実行記録はありません' },
   '执行摘要加载失败': { 'en-US': 'Unable to load execution summary', 'ja-JP': '実行サマリーを読み込めません' },
   '自动滚动': { 'en-US': 'Auto-scroll', 'ja-JP': '自動スクロール' }, '当前任务': { 'en-US': 'Current task', 'ja-JP': '現在のタスク' }, '清空': { 'en-US': 'Clear', 'ja-JP': 'クリア' },

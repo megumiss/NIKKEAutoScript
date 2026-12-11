@@ -232,8 +232,10 @@ class UnionRaid(UI):
             self.ensure_into_union()
             self.ensure_into_unionraid()
         except UnionRaidIsUnavailable:
-            pass
+            self.config.task_result('skipped', 'raid_unavailable')
         except NoOpportunityRemain:
-            pass
+            self.config.task_result('skipped', 'no_opportunities')
+        else:
+            self.config.task_result('success')
 
         self.config.task_delay(schedule=True)
