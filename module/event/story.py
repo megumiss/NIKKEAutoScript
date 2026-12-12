@@ -700,6 +700,7 @@ class EventStory(EventBase):
             self.STORY_STAGE_11(f'{open_story}_clear'), offset=80, threshold=0.9
         ):
             max_clicks = 0
+            stage_popup_timer = Timer(5)
             while 1:
                 self.device.screenshot()
 
@@ -713,17 +714,12 @@ class EventStory(EventBase):
                             continue
                     break
 
-                # 关卡检查
-                if self.appear(self.STORY_STAGE_11(open_story), offset=80, threshold=0.9) and self.appear_then_click(
-                    self.STORY_STAGE_11(f'{open_story}'), offset=80, threshold=0.9
-                ):
-                    self.device.sleep(0.5)
-                    continue
+                stage_check = self.appear(self.event_assets.STORY_STAGE_CHECK, offset=30)
+                if stage_check:
+                    stage_popup_timer.clear()
 
                 # 快速战斗
-                if self.appear(self.event_assets.STORY_STAGE_CHECK, offset=30) and self.appear_then_click(
-                    FIGHT_QUICKLY, threshold=20, interval=1
-                ):
+                if stage_check and self.appear_then_click(FIGHT_QUICKLY, threshold=20, interval=1):
                     continue
 
                 # 票max
@@ -752,6 +748,23 @@ class EventStory(EventBase):
                     and self.appear_then_click(FIGHT_CLOSE, offset=10, interval=1)
                 ):
                     break
+
+                if stage_check:
+                    continue
+
+                # 等待弹窗期间不重复点击，超时后才允许重试
+                if stage_popup_timer.started():
+                    if not stage_popup_timer.reached():
+                        continue
+                    stage_popup_timer.clear()
+
+                # 关卡检查
+                if self.appear(self.STORY_STAGE_11(open_story), offset=80, threshold=0.9) and self.appear_then_click(
+                    self.STORY_STAGE_11(f'{open_story}'), offset=80, threshold=0.9
+                ):
+                    stage_popup_timer.start()
+                    self.device.sleep(0.5)
+                    continue
         else:
             logger.info('Stage 11 not cleared')
             return
