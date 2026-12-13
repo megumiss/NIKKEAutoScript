@@ -346,6 +346,8 @@ class CampaignExecutor:
             self.session.target_inputs = self.interrupted_inputs
         target = goal['position']
         kwargs = dict(max_moves=TARGET_MOVES, purpose=purpose)
+        if self.purpose == 'story' and kind == 'advance' and not self.session.ex_bypass.obstacles:
+            kwargs['short_advance'] = True
         if kind == 'enemy' and goal.get('enemy_kind', 'normal') != 'normal':
             kwargs['enemy_kind'] = goal['enemy_kind']
         if kind == 'elevator':
