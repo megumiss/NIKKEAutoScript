@@ -74,7 +74,7 @@ def remembered_blocks(session, field, objects, drag=(0., 0.), gain=1., previous_
         return blocks, remaining
     snapshot = dict(localization='accepted', minimap={'mode': 'compact'},
                     roi_to_map=viewport['roi_to_map'], objects=objects)
-    for block in annotated_curtains(snapshot, session.owner.cut.chart):
+    for block in annotated_curtains(snapshot, session.owner.cut.chart, field):
         reference = annotated.get(block['annotation_id'])
         if reference is None:
             continue
@@ -93,7 +93,7 @@ def confirm_annotated(session, field, snapshot, squad):
     的原状态、几何与时间戳。立柱只建立后续复核跟踪组，不能代替能量幕检测或授权解除封锁。
     """
     chart = session.owner.cut.chart
-    first = {item['annotation_id']: item for item in annotated_curtains(snapshot, chart)}
+    first = {item['annotation_id']: item for item in annotated_curtains(snapshot, chart, field)}
     if not first:
         raise BarrierUnconfirmed('当前帧没有可唯一关联标注的光幕，保留既有封锁。')
     first_count = len(curtains(snapshot))
@@ -101,7 +101,7 @@ def confirm_annotated(session, field, snapshot, squad):
     field, snapshot = capture(session, squad)
     if not snapshot.get('objects_observed'):
         raise BarrierUnconfirmed('预标注光幕复核帧的对象检测不可用。')
-    second = annotated_curtains(snapshot, chart)
+    second = annotated_curtains(snapshot, chart, field)
     references = []
     for item in second:
         if item['annotation_id'] not in first:
@@ -209,7 +209,7 @@ def review_centered(session, snapshot, identifier):
             viewport = project(snapshot['roi_to_map'], goto.GAZE)
             if np.linalg.norm(viewport - target) > 12:
                 raise ValueError('复核期间镜头偏离已确认光幕位置。')
-            visible = annotated_curtains(snapshot, chart)
+            visible = annotated_curtains(snapshot, chart, field)
             block = next((item for item in visible if item['annotation_id'] == annotation_id), None)
             if block is None:
                 if len(visible) != len(curtains(snapshot)):

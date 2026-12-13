@@ -4,6 +4,7 @@
 光幕由实际检测及已关联立柱在客户区帧间跟踪；仅在已触发机关的切镜阶段用双柱方向校验解锁对象。
 """
 
+import cv2
 import numpy as np
 
 from module.campaign.navigation.controls import (ARROW_GROUND_OFFSET, EXPANDED_CENTER, GAZE,
@@ -154,10 +155,29 @@ def unique_curtains(objects):
     return unique
 
 
-def annotated_curtains(snapshot, chart):
+def visible_curtain_surface(field, box):
+    """在原图检测框内部复核光幕亮细线的覆盖，排除立柱旁的空地与机关光晕。
+
+    能量幕有分布在幕面内的蜂窝亮纹，用灰度减局部背景提取细线，不依赖场景色调。
+    采样避开检测框边沿，避免贴边立柱和建筑轮廓充当幕面。该判据只提供光幕存在的佐证，
+    纹理不足不能据此解除已记录的光幕。
+    """
+    left, top, right, bottom = np.rint(box).astype(int)
+    h_inset = round((right - left) * .11)
+    v_inset = round((bottom - top) * .12)
+    patch = field[top + v_inset:bottom - v_inset, left + h_inset:right - h_inset]
+    if not patch.size:
+        return False
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    local_background = cv2.GaussianBlur(gray, (0, 0), 1.65)
+    return bool(np.mean(gray.astype(np.int16) - local_background > 8) >= .045)
+
+
+def annotated_curtains(snapshot, chart, field):
     """把实际检测到的光幕按最近预标注位置关联，返回标注封锁几何与同帧检测证据。
 
-    必须有本帧已接受的紧凑配准，投影只用于选择标注，不作为最终封路位置；不设绝对距离上限。
+    必须有本帧已接受的紧凑配准与原图幕面纹理。投影只用于选择标注，不作为最终封路位置；
+    不设绝对距离上限，保留镜头边缘的可见真幕。
     高度重叠的重复检测先合并；最近与次近距离差小于 ANNOTATION_GAP、空间上分离的多个光幕
     竞争同一标注时仍不返回该关联。立柱单独可见不构成光幕存在证据；两点标注直接作为封锁段，
     中心点标注按当地道路估计切口。
@@ -172,6 +192,8 @@ def annotated_curtains(snapshot, chart):
         try:
             offset = curtain_foot(item) - np.asarray(VIEWPORT_PIXEL, float)
         except ValueError:
+            continue
+        if not visible_curtain_surface(field, item['box']):
             continue
         position = viewport + np.linalg.solve(GROUND_TO_CLIENT, offset)
         if not np.isfinite(position).all():
