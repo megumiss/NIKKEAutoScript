@@ -240,14 +240,17 @@ class MapMatcher:
                 result['roi_to_map'] = (np.asarray(result['roi_to_map']) @ np.diag([*scale, 1.])).tolist()
         return result
 
-    def match_panel(self, panel, road, valid, player, review=None, expected_position=None):
+    def match_panel(self, panel, road, valid, player, review=None, expected_position=None, *, use_cache=True):
         """连续帧先局部定位，失败后全图搜索平移，尺度仍不可信时最多补一次全参数搜索。
 
         面板尺寸变化、显式小队坐标约束和定位失败都会清除位置先验。局部结果必须沿用已验证的
         尺度参数、通过原接受门限且远离窗口边界；连续局部命中达到上限后恢复全图平移搜索。
         局部失配不等于尺度失配，先保留已确认的尺度网格在全图找位，仍失败才丢弃尺度缓存；
-        回退不拖动、不重取图，最终失败仍交给调用方恢复。
+        回退不拖动、不重取图，最终失败仍交给调用方恢复。use_cache=False 供跨帧复核重算旧帧，
+        该次搜索既不采用、也不更新当前帧的热启动缓存。
         """
+        if not use_cache:
+            return self._match_panel(panel, road, valid, player, review, expected_position, use_cache=False)
         shape = tuple(panel.shape[:2])
         if getattr(self, 'warm_shape', None) != shape:
             self.warm_parameters, self.warm_margin = None, None
@@ -307,7 +310,8 @@ class MapMatcher:
             self.local_margin = result['coarse_margin']
         self.local_steps = getattr(self, 'local_steps', 0) + 1 if result['search_scope'] == 'local' else 0
 
-    def _match_panel(self, panel, road, valid, player, review=None, expected_position=None, local=False):
+    def _match_panel(self, panel, road, valid, player, review=None, expected_position=None, local=False, *,
+                     use_cache=True):
         """按尺度参数网格和道路 IoU 配准，局部模式只裁剪平移搜索范围。
 
         局部窗口围绕上一可信面板中心构造，各候选按自己的投影保留完整模板支撑域；裁剪原点
@@ -378,9 +382,9 @@ class MapMatcher:
             return [item for item in search_candidates(coarse_seed, sorted(parameters)) if item is not None]
 
         # seed_matcher 等旁路构造的实例没有热启动字段；热启动只对持有完整画布的实例有意义。
-        warm = (self.local_parameters if local else getattr(self, 'warm_parameters', None))
-        if expected is not None:
-            warm = None
+        warm = None
+        if use_cache and expected is None:
+            warm = self.local_parameters if local else getattr(self, 'warm_parameters', None)
         warm_hit = False
         if warm is not None:
             steps = sorted({b for _, b in PARAMETER_GRID})
@@ -456,7 +460,7 @@ class MapMatcher:
             result.update(expected_position=expected.tolist(), anchor_error=float(np.linalg.norm(point - expected)))
         # 只有全网格 accepted 才更新热启动：needs_review 的定位不可信，把它的参数喂给下一帧
         # 会把漂移延续下去；accepted 复用同一参数直接命中，后续帧全部走小网格并复用 margin。
-        if expected is None and accepted and not warm_hit and hasattr(self, 'warm_parameters'):
+        if use_cache and expected is None and accepted and not warm_hit and hasattr(self, 'warm_parameters'):
             self.warm_parameters = (result['a'], result['b'])
             self.warm_margin = float(margin)
         if review is not None:
