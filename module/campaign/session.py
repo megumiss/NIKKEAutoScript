@@ -674,14 +674,17 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         logger.warning(f'展开地图定位连续 {LOCALIZE_RETRIES + 1} 次未通过，耗时 {watch}，按定位失败处理。')
         raise error
 
-    def short_move_for_localization(self):
+    def short_move_for_localization(self, *, recover_camera_stall=False):
         """展开地图定位失败后向附近开阔道路短移一次，改变下一轮的地图道路特征。
 
         先用新的紧凑小地图定位确认小队位置，再从 80～160 地图像素外选择净空至少 40 的道路点；
         候选不得靠近当前已确认的敌人 60 地图像素以内。每个候选都经过道路连通与既有镜头规划、
         EX 避让、弹窗和输入闸门检查，只有取得有效落点才发送一次点击并等待停稳。
         没有安全候选、紧凑定位未通过或规划失败时抛出异常，不使用固定屏幕方向盲移。
+        主线要求镜头停滞进入限次恢复时，不继续在同一镜头下轮换候选。
         """
+        from module.campaign.navigation.camera_navigation import CameraPlanningStalled
+
         goto.map_close(self.win)
         snapshot = self.snapshot()
         observation = self.reusable_report()
@@ -705,8 +708,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             target = np.array([xs[candidate], ys[candidate]], float)
             try:
                 self.localizer.route(position, target)
-                click = self.plan(observation, target)
-            except (NoConnectedRoad, ValueError) as exc:
+                click = self.plan(observation, target, recover_camera_stall=recover_camera_stall)
+            except (NoConnectedRoad, ValueError, CameraPlanningStalled) as exc:
+                if recover_camera_stall and isinstance(exc, CameraPlanningStalled):
+                    raise
                 failure = exc
                 continue
             logger.info(f'定位恢复短移：目标 {points_text(target)}，距小队 {distances[candidate]:.1f} 地图像素，'
@@ -883,7 +888,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         logger.info(f'地面机关 {goal["id"]} 直点后尚未确认触发，继续地图标注导航。')
         return False
 
-    def plan(self, observation, target, enemy_assist=False, enemy_kind='normal'):
+    def plan(self, observation, target, enemy_assist=False, enemy_kind='normal', *, recover_camera_stall=False):
         """用已确认的小队定位开始镜头规划，紧凑定位不足时仅重试一次完整展开定位。
 
         紧凑快照只提供底图位置，不冒充展开 ROI 的投影基准。起始镜头不一致或跟踪需要展开
@@ -891,9 +896,12 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         闭环更新起点。窗口、弹窗和路线停滞异常不捕获，也不补发清理输入。
         纯镜头找敌人后的已知起点不进入实时小队定位回退；规划器在首拖前独立建立视野校正基准，
         仍不足以规划时直接停止，不以旧小队坐标替代镜头位置。
+        recover_camera_stall 启用时，首次规划已确认的镜头停滞直接进入主线恢复。紧凑定位不足
+        引起的展开重试仍沿用目标失败处理，保留重试阶段的异常原因。
         enemy_kind 传递原目标类型，Boss 脚圈辅助不得关联成普通敌人。
         """
         from module.campaign.navigation.barrier_navigation import BarrierUnconfirmed, curtains
+        from module.campaign.navigation.camera_navigation import CameraPlanningStalled
         self.planned_enemy_click = None
         self.planned_movement_click = None
         options = {'enemy_kind': enemy_kind} if enemy_kind != 'normal' else {}
@@ -925,8 +933,11 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             enemy_assist = False
         try:
             click = super().plan(observation, target, enemy_assist=enemy_assist, **options)
-        except ValueError as exc:
-            if observation.get('squad_source') == 'known':
+        except (ValueError, CameraPlanningStalled) as exc:
+            known_squad = observation.get('squad_source') == 'known'
+            if isinstance(exc, CameraPlanningStalled) and (recover_camera_stall or known_squad):
+                raise
+            if known_squad:
                 raise RuntimeError(f'当前镜头无法完成移动规划：{exc}；停止执行，不重新寻找小队圆环。') from exc
             if observation.get('minimap_mode') != 'compact':
                 raise
@@ -943,7 +954,11 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             raise SquadPositionChanged(observation['position'], updated['position'])
         if self.ex_bypass.obstacles:
             target = self.ex_bypass.waypoint(self.owner.cut.road, updated['position'], original_target)
-        click = super().plan(updated, target, enemy_assist=enemy_assist, **options)
+        try:
+            click = super().plan(updated, target, enemy_assist=enemy_assist, **options)
+        except CameraPlanningStalled as exc:
+            # 已因紧凑规划不足消耗展开重试，这次仍失败时沿用目标失败路径。
+            raise ValueError(f'展开重试未取得移动落点：{exc}') from exc
         self.prepare_move_progress(updated, target, click)
         self.planned_enemy_click = dict(click=np.asarray(click).tolist(), target=np.asarray(target).tolist(),
                                        direct=np.array_equal(target, original_target))
