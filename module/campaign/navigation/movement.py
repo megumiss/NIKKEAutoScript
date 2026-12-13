@@ -16,6 +16,7 @@ def navigate(
 
     session 提供观测、规划、输入及停稳接口，target、到达半径和位置差都使用原图像素。
     到点模式按 required_near 次连续近点观测确认；收集品和敌人模式在附近进行有限试点，耗尽后返回 needs_review。
+    生产主线的中途路点可由停稳后的同路线推进证据确认已通过，并交回上层继续原目的地。
     arrival_radius 缺省取 goto.SQUAD_REACH（圆环覆盖半径）：点击放行残差与到点判定必须同源，
     否则镜头认为已到而到点循环不认，会空转触发停滞。
     生产会话可提供 review_move_progress，在真实点击后的可信定位检查同道路历史最优路程。
@@ -129,8 +130,11 @@ def navigate(
                 continue
             exit_near = 0
         review_progress = getattr(session, 'review_move_progress', None)
-        if review_progress is not None:
-            review_progress(observation)
+        progress = review_progress(observation) if review_progress is not None else None
+        if purpose == 'position' and elevators is None and progress and progress.get('passed_waypoint'):
+            session.finish_view()
+            return dict(state='arrived', message='已沿原路线越过中途路点。', movement_clicks=clicks,
+                        position=position.tolist(), distance=float(np.linalg.norm(target - position)))
         transferring = bool(legs)
         approach = target
         if transferring:

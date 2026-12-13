@@ -228,24 +228,40 @@ def observe_camera(session, squad_position, *, known_squad=False):
     return report
 
 
-def wait_for_squad(session):
+def movement_frame(session, delay):
+    """等待一次移动采样，沿用窗口、取消、弹窗和收集提示闸门。"""
+    session.pause(delay)
+    session.check()
+    field = goto.capture_client(session.win)
+    session.identity(field)
+    session.check_collectible(field)
+    return field
+
+
+def wait_for_squad(session, *, observe_motion=None):
     """采样紧凑小地图，连续四帧道路稳定后返回最后一帧客户区图像。
 
     普通移动与机关切镜使用同一判据，不读取小队圆环，也不将停稳视为到达或机关触发证据。
     四帧共同有效区域内至少保留 200 个道路像素，后续帧相对首帧的道路差异比例均小于 0.005。
     道路提取失败清空连续采样，最多采样 120 轮；取消、身份和收集提示仍经过原有闸门。
     返回后由调用方独立定位小队或确认光幕，超时不追加移动点击。
+    若提供中途路点观测，前四秒在原一秒间隔内补采画面，确认后停止补采；补采不计入停稳帧数。
     """
     from module.campaign.vision.perception import compact_road_masks
 
     goto.map_close(session.win)
     roads = []
     for index in range(120):
-        session.pause(1)
-        session.check()
-        field = goto.capture_client(session.win)
-        session.identity(field)
-        session.check_collectible(field)
+        delay = 1.
+        if observe_motion is not None and index < 4:
+            for _ in range(3):
+                delay -= .25
+                if observe_motion(movement_frame(session, .25)):
+                    observe_motion = None
+                    break
+        field = movement_frame(session, delay)
+        if observe_motion is not None and observe_motion(field):
+            observe_motion = None
         if index % 10 == 0:
             session.emit(state='moving', message='正在等待小地图道路停稳…', wait_samples=index + 1)
         try:
