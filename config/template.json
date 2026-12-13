@@ -82,7 +82,8 @@
       "GameResolutionCompat": true,
       "ScreenRotate": false,
       "CloseAutoHdr": true,
-      "DisableVoice": false
+      "DisableVoice": false,
+      "AutoRestoreResolution": false
     },
     "Vdd": {
       "VddScreen": false,

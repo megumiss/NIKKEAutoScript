@@ -453,10 +453,11 @@ class ProcessManager:
             )
 
     def _run_stop_cleanup(self) -> None:
-        """手动停止时实例进程被直接 kill，其 _post_action/atexit 不会执行，
-        由 GUI 进程代为清理：真机实例还原非虚拟屏模式的分辨率；
-        win 实例还原屏幕方向、禁用 VDD 虚拟屏。
-        游戏声音恢复依赖游戏窗口句柄，不在此处处理。"""
+        """手动停止实例后，由 Web UI 代为恢复显示和窗口状态。
+
+        实例进程被直接终止时不会执行退出清理。这里复位真机分辨率，或为 PC 实例
+        还原屏幕方向、关闭自动管理的 VDD 并在拓扑稳定后还原游戏窗口。
+        """
         # 真机清理只读配置 JSON，不实例化 NikkeConfig，避免 win 提前返回把它跳过
         self._restore_physical_device_resolution()
         try:
@@ -467,6 +468,8 @@ class ProcessManager:
             return
         if config.Client_Platform != 'win':
             return
+        rotated = False
+        vdd_stopping = False
         if config.PCClient_ScreenRotate:
             # 实例进程被 kill，内存里回填的屏幕序号不会带过来；此刻 VDD 仍开着，
             # 先按 VddType 重新解析一次，解析失败时不能用旧序号旋转实体屏
@@ -486,15 +489,26 @@ class ProcessManager:
             if screen_n is not None:
                 try:
                     from module.device.win.game_control import WinClient
+                    rotated = True
                     WinClient.screen_rotate(screen_n)
                 except Exception as e:
                     logger.warning(f'Failed to restore screen orientation on stop: {e}')
         if config.Vdd_VddScreen and config.Vdd_VddAutoManage:
             try:
                 from module.device.win.vdd import vdd_auto_stop
+                vdd_stopping = True
                 vdd_auto_stop(config)
             except Exception as e:
                 logger.warning(f'Failed to disable VDD screen on stop: {e}')
+        if config.PCClient_AutoRestoreResolution:
+            try:
+                from module.device.win.window_restore import restore_window_state_after_display_cleanup
+
+                restore_window_state_after_display_cleanup(
+                    config, self.config_name, vdd_stopping=vdd_stopping, rotated=rotated
+                )
+            except Exception as e:
+                logger.warning(f'Failed to restore game window geometry on stop: {e}')
 
     def _thread_log_queue_handler(self) -> None:
         while self.alive:
