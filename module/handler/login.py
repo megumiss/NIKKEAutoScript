@@ -15,6 +15,7 @@ class LoginHandler(UI):
         """
         logger.hr('App login')
 
+        self._login_reward_confirm_timer = None
         confirm_timer = Timer(5, count=6).start()
         click_timer = Timer(0.3)
         orientation_timer = Timer(10)

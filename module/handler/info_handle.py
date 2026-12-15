@@ -43,29 +43,29 @@ class InfoHandler(ModuleBase):
         if not in_login:
             return False
 
-        # 完成提示不是页面标识，只在本次领取后的短确认窗口内用于关闭。
+        # 完成提示仅在本次登录领取后用于关闭；超时只开放领取重试，继续保留提示检测。
         confirm_timer = getattr(self, '_login_reward_confirm_timer', None)
-        if confirm_timer is not None and not confirm_timer.reached():
-            if not self.appear_any([NO_REWARD, CANNOT_REWARD], offset=30):
+        if confirm_timer is not None:
+            if self.appear_any([NO_REWARD, CANNOT_REWARD], offset=30):
+                close_timer = self.interval_timer.setdefault('LOGIN_REWARD_CLOSE', Timer(1))
+                if not close_timer.reached():
+                    return True
+
+                if self.appear(GOTO_BACK, offset=30):
+                    if not self.appear_then_click(GOTO_BACK, offset=30, interval=1):
+                        return True
+                    logger.info('Close login reward via back button')
+                else:
+                    self.device.click_xy(5, 420)
+                    logger.info(f'Click {point2str(5, 420)} @ LOGIN_REWARD_CLOSE')
+
+                close_timer.reset()
+                # 提示仍存在时继续重试关闭，提示消失后等待页面稳定。
+                self._login_reward_confirm_timer = Timer(2).start()
+                return True
+
+            if not confirm_timer.reached():
                 return False
-
-            close_timer = self.interval_timer.setdefault('LOGIN_REWARD_CLOSE', Timer(1))
-            if not close_timer.reached():
-                return False
-
-            if self.appear(GOTO_BACK, offset=30):
-                if not self.appear_then_click(GOTO_BACK, offset=30, interval=1):
-                    return False
-                logger.info('Close login reward via back button')
-            else:
-                self.device.click_xy(5, 420)
-                logger.info(f'Click {point2str(5, 420)} @ LOGIN_REWARD_CLOSE')
-
-            close_timer.reset()
-            self._login_reward_confirm_timer = None
-            return True
-
-        self._login_reward_confirm_timer = None
 
         # 仅限制领取文字的 OCR 频率，不阻挡领取后的完成提示检测。
         current_time = time.time()
