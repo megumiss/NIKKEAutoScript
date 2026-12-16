@@ -15,6 +15,7 @@ const router = createRouter({
     { path: '/settings', component: App },
     { path: '/deploy', component: App },
     { path: '/logs', component: App },
+    { path: '/tools/lost-sector/:sector?', component: App },
     { path: '/tools/:tab(hosts|world|shortcuts|clone|driver|console)?', component: App },
     { path: '/console', redirect: '/tools/console' },
     { path: '/links', component: App },

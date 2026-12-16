@@ -18,6 +18,7 @@ const PAGES: SearchPage[] = [
   { key: 'settings', label: '更新', group: '系统', path: '/settings' },
   { key: 'about', label: '关于', group: '系统', path: '/about' },
   { key: 'tools', label: '常用工具', group: '其他', path: '/tools' },
+  { key: 'tools-lost-sector', label: '迷失地区', group: '游戏助手', path: '/tools/lost-sector' },
   { key: 'tools-hosts', label: 'Hosts 修改', group: '常用工具', path: '/tools/hosts' },
   { key: 'tools-world', label: '游戏区服', group: '常用工具', path: '/tools/world' },
   { key: 'tools-shortcuts', label: '快捷键设置', group: '常用工具', path: '/tools/shortcuts' },

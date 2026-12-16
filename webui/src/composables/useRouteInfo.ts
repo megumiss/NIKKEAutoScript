@@ -13,9 +13,11 @@ export function useRouteInfo() {
   const isDeploy = computed(() => route.path === '/deploy')
   const isLogs = computed(() => route.path === '/logs')
   const isTools = computed(() => route.path.startsWith('/tools'))
+  const isLostSector = computed(() => route.path.startsWith('/tools/lost-sector'))
+  const lostSectorId = computed(() => String(route.params.sector || ''))
   const toolsTab = computed(() => String(route.params.tab || 'hosts'))
   const isLinks = computed(() => route.path === '/links')
   const isAbout = computed(() => route.path === '/about')
   const isWorkspace = computed(() => Boolean(selectedName.value))
-  return { selectedName, selectedPage, selectedTask, isDashboard, isManage, isSettings, isDeploy, isLogs, isTools, toolsTab, isLinks, isAbout, isWorkspace }
+  return { selectedName, selectedPage, selectedTask, isDashboard, isManage, isSettings, isDeploy, isLogs, isTools, isLostSector, lostSectorId, toolsTab, isLinks, isAbout, isWorkspace }
 }

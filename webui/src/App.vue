@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, watch } from 'vue'
+import { defineAsyncComponent, onBeforeUnmount, onMounted, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useRoute, useRouter } from 'vue-router'
 import AnnouncementCenter from './components/AnnouncementCenter.vue'
@@ -27,6 +27,7 @@ import ScheduleView from './views/ScheduleView.vue'
 import SettingsView from './views/SettingsView.vue'
 import TaskView from './views/TaskView.vue'
 import ToolsView from './views/ToolsView.vue'
+const LostSectorView = defineAsyncComponent(() => import('./views/LostSectorView.vue'))
 import { useDeployStore } from './stores/deploy'
 import { useInstancesStore } from './stores/instances'
 import { useLinksStore } from './stores/links'
@@ -41,7 +42,7 @@ import { entryRequired } from './api/security'
 
 const route = useRoute()
 const router = useRouter()
-const { selectedName, selectedPage, isDashboard, isManage, isSettings, isDeploy, isLogs, isTools, isLinks, isWorkspace } = useRouteInfo()
+const { selectedName, selectedPage, isDashboard, isManage, isSettings, isDeploy, isLogs, isTools, isLostSector, isLinks, isWorkspace } = useRouteInfo()
 
 const toast = useToastStore()
 const { toasts } = storeToRefs(toast)
@@ -153,6 +154,7 @@ onBeforeUnmount(() => {
       <DeployView v-else-if="isDeploy" />
       <LogsView v-else-if="isLogs" />
       <LinksView v-else-if="isLinks" />
+      <LostSectorView v-else-if="isLostSector" />
       <ToolsView v-else-if="isTools" />
       <AboutView v-else />
     </main>
