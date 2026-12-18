@@ -1,442 +1,1262 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { t } from '../i18n'
-import { actorPoint, buildTerrain, diamondPath, fitBounds, gridToScreen, routePoints, type Bounds, type ScreenPoint } from '../features/lost-sector/geometry'
-import { localized, type ActorDefinition, type GridPoint, type LevelDefinition, type MapEntity, type RouteSegment, type RuntimeState } from '../features/lost-sector/model'
+import {
+  actorCarrier, actorMembers, boxCarrier, boxPosition, carriedBoxIds, effectiveActorPosition,
+  isBridgePresent, isDoorOpen, isPlateActive, isPlateBroken, plateWeight, portalStateInfo, rotatedCells,
+  terminalTurns, type Callout, type GridPoint, type LevelDefinition, type RouteSegment, type RuntimeState,
+} from '../features/lost-sector/model'
+import {
+  SCENE_HEIGHT, SCENE_WIDTH, gridToWorld, projectGrid, projectWorld, sceneObjectWorld,
+  type ProjectedPoint, type SceneDefinition, type SceneObject,
+} from '../features/lost-sector/scene'
+
+type SelectionKind = 'actor' | 'plate' | 'door' | 'portal' | 'terminal' | 'rock' | 'hardRock' | 'bridge'
+  | 'rapture' | 'carryBox' | 'hackBox' | 'bombBox' | 'capacity' | 'goal'
+interface MapSelection { id: string; kind: SelectionKind | ''; x: number; y: number }
+interface HitTarget {
+  id: string; kind: SelectionKind; gridX: number; gridY: number; label: string
+  x: number; y: number; f: number; radius: number
+}
+interface ActorView {
+  id: string; name: string; kind: string; role: string; color: string; gridX: number; gridY: number
+  projected: ProjectedPoint; lift: number; icon: string; iconSize: number; circleRadius: number
+  riding: boolean; carrierId: string; members: number; badge: string; passengers: number; boxes: string[]
+  active: boolean; selected: boolean
+}
+interface RouteView extends RouteSegment {
+  color: string; path: string; points: ProjectedPoint[]; arrow: string; end: ProjectedPoint; hasTimes: boolean
+}
+interface CalloutView extends Callout {
+  path: string; center: ProjectedPoint; labelX: number; labelY: number; width: number
+}
 
 const props = withDefaults(defineProps<{
   level: LevelDefinition
   state: RuntimeState
   routes: RouteSegment[]
-  visualPositions: Record<string, GridPoint>
+  callouts: Callout[]
   currentStep: number
+  visualPositions: Record<string, GridPoint>
   activeActorId?: string
-}>(), { activeActorId: '' })
-const emit = defineEmits<{ selectEntity: [string]; selectActor: [string] }>()
+  animating?: boolean
+}>(), { activeActorId: '', animating: false })
+const emit = defineEmits<{ select: [selection: MapSelection] }>()
 
-const svgRef = ref<SVGSVGElement>()
-const terrain = computed(() => buildTerrain(props.level.map))
-const view = ref<Bounds>({ x: 0, y: 0, width: 100, height: 100 })
-const showLabels = ref(true)
-const follow = ref(true)
+const SCENE_W = SCENE_WIDTH
+const SCENE_H = SCENE_HEIGHT
+const COLORS: Record<string, string> = {
+  blue: '#48bbff', red: '#ff696e', plain: '#abecff', green: '#6df1ad', yellow: '#ffe577',
+  orange: '#ffac56', indigo: '#939eff', violet: '#d590ff', cyan: '#62e3ff', white: '#fff7df',
+}
+const TRACK_COLORS = ['#72ebff', '#9df08d', '#ffd36f', '#d5abff']
+const ACTOR_ICONS: Record<string, string> = {
+  squad: 'ele_marker_selected_squad', basic: 'icn_assist_squad_default', flyCarry: 'icn_assist_squad_convertfly',
+  punch: 'icn_assist_destroy', hack: 'icn_assist_hacking', transport: 'icn_assist_transport',
+  repair: 'icn_repair', insulator: 'icn_assist_squad_electric', bridgeWalker: 'icn_assist_squad_convertground',
+  bridgeFlyer: 'icn_assist_squad_convertfly',
+}
+const PLATE_ICONS: Record<string, string> = {
+  hold: 'fx_io_button_down', timed: 'fx_io_button_timed', assist: 'fx_io_button_assistsuqad',
+}
+const FX_ICON_NAMES = [
+  'fx_io_button_down', 'fx_io_button_timed', 'fx_io_button_assistsuqad', 'icn_assist_squad_hexahedron',
+  'icn_squadplus', 'icn_assist_hacking', 'icn_questionmark', 'icn_quiz_mark',
+]
+const KIND_LABELS: Record<string, string> = {
+  actor: '角色', plate: '踏板', door: '门', portal: '传送门', terminal: '控制台', bridge: '动态桥',
+  capacity: '扩容格', goal: '目标箱', carryBox: '搬运箱', hackBox: '黑客箱', bombBox: '炸弹', rock: '岩石群',
+  hardRock: '硬岩', rapture: '异构体群',
+}
+
+const viewportRef = ref<HTMLElement>()
+const lightCanvasRef = ref<HTMLCanvasElement>()
+const scene = shallowRef<SceneDefinition | null>(null)
+const loadingScene = ref(true)
+const sceneError = ref('')
+const viewportSize = ref({ width: 900, height: 640 })
+const baseScale = ref(1)
+const zoom = ref(1)
+const tx = ref(0)
+const ty = ref(0)
+const viewMode = ref<'game' | 'fit'>('game')
+const follow = ref(false)
+const labels = ref(false)
+const legendOpen = ref(false)
 const selectedId = ref('')
-const squadOffsets = [[-7, -8], [0, -12], [7, -8], [-4, -1], [4, -1]]
 const dragging = ref(false)
-let initialized = false
-let gesture: { id: number; x: number; y: number; view: Bounds; moved: boolean } | null = null
-let observer: ResizeObserver | undefined
+const iconImages: Record<string, HTMLImageElement> = {}
+const sceneCache = new Map<string, SceneDefinition>()
+let resizeObserver: ResizeObserver | undefined
+let gesture: { id: number; x: number; y: number; tx: number; ty: number; captured: boolean } | null = null
+let dragDistance = 0
+let suppressClick = false
 
-const viewBox = computed(() => `${view.value.x} ${view.value.y} ${view.value.width} ${view.value.height}`)
-const zoomText = computed(() => `${Math.round(terrain.value.bounds.width / view.value.width * 100)}%`)
-const dense = computed(() => view.value.width > 1900)
-const activeRoutes = computed(() => props.routes.map((route, index) => ({
-  ...route,
-  points: routePoints(route.points),
-  color: ['#f4f6f8', '#70dfa0', '#c792ea', '#64e5ff'][route.track ?? index % 4],
-  arrowId: `ls-arrow-${index}`,
-  end: actorPoint(route.points[route.points.length - 1]),
-})))
+const sceneId = computed(() => props.level.id)
+const mapSrc = computed(() => `/static/lost-sector/maps/${sceneId.value}.webp`)
+const propsSrc = computed(() => `/static/lost-sector/props/${sceneId.value}.webp`)
+const totalScale = computed(() => baseScale.value * zoom.value)
+const worldStyle = computed(() => ({
+  width: `${SCENE_W}px`, height: `${SCENE_H}px`,
+  transform: `translate(${tx.value}px, ${ty.value}px) scale(${totalScale.value})`,
+}))
+const zoomText = computed(() => `${Math.round(zoom.value * 100)}%`)
 
-function entityCenter(entity: MapEntity): ScreenPoint {
-  const size = entity.size || [1, 1]
-  const point = gridToScreen({ x: entity.position.x + size[0] / 2, y: entity.position.y + size[1] / 2 })
-  return { x: point.x, y: point.y - 8 }
-}
-function entityArea(entity: MapEntity): string {
-  if (['goal', 'box', 'door', 'terminal'].includes(entity.kind)) return ''
-  return (entity.cells?.length ? entity.cells : [entity.position]).map(point => diamondPath(point.x, point.y)).join('')
-}
-function entityWeight(entity: MapEntity): number {
-  let total = 0
-  for (const actor of props.level.actors) {
-    const runtime = props.state.actors[actor.id]
-    if (!runtime || runtime.carrierId || runtime.asleep) continue
-    const position = props.visualPositions[actor.id] || runtime.position
-    if (position.x === entity.position.x && position.y === entity.position.y) total += actor.kind === 'squad' ? runtime.members || 0 : actor.weight || 1
+/** 预加载动态光效画布所需的实际游戏图标；加载完成后重绘灯光层。 */
+function ensureIcons(): void {
+  for (const name of FX_ICON_NAMES) {
+    if (iconImages[name]) continue
+    const image = new Image()
+    image.onload = () => renderEffects()
+    image.src = `/static/lost-sector/icons/${name}.png`
+    iconImages[name] = image
   }
-  for (const item of props.level.map.entities) {
-    if (item.kind !== 'box') continue
-    const runtime = props.state.entities[item.id]
-    const position = runtime?.position || item.position
-    if (!runtime?.carrierId && position.x === entity.position.x && position.y === entity.position.y) total += 1
-  }
-  return total
 }
-function runtimePosition(entity: MapEntity, runtime: RuntimeState['entities'][string]): MapEntity {
-  return runtime.position ? { ...entity, position: runtime.position } : entity
-}
-function displayCells(entity: MapEntity, runtime: RuntimeState['entities'][string]): GridPoint[] {
-  const meta = entity.meta || {}
-  let cells = (entity.cells?.length ? entity.cells : [entity.position]).map(point => ({ ...point }))
-  if (entity.variant === 'dynamic' && runtime.present === false && Array.isArray(meta.absentCells)) cells = (meta.absentCells as GridPoint[]).map(point => ({ ...point }))
-  if (entity.variant !== 'rotate' || !runtime.angle || !meta.area) return cells
-  const area = meta.area as { x: number; y: number; size: number }
-  const cx = area.x + area.size / 2, cy = area.y + area.size / 2
-  const turns = Math.round(runtime.angle / 90) % 4
-  return cells.map(point => {
-    let x = point.x + .5, y = point.y + .5
-    for (let index = 0; index < turns; index++) {
-      const dx = x - cx, dy = y - cy
-      x = cx - dy
-      y = cy + dx
+
+/** 按关卡 ID 读取场景相机和对象真实坐标，缓存后供切换步骤和重新进入复用。 */
+async function loadScene(): Promise<void> {
+  const id = props.level.id
+  loadingScene.value = true
+  sceneError.value = ''
+  try {
+    let data = sceneCache.get(id)
+    if (!data) {
+      const response = await fetch(`/static/lost-sector/scenes/${encodeURIComponent(id)}.json`, { cache: 'no-cache' })
+      if (!response.ok) throw new Error(`场景数据读取失败 (${response.status})`)
+      data = await response.json() as SceneDefinition
+      sceneCache.set(id, data)
     }
-    return { x: Math.round(x - .5), y: Math.round(y - .5) }
-  })
-}
-const entityViews = computed(() => props.level.map.entities.map(entity => {
-  const rawRuntime = props.state.entities[entity.id] || {}
-  const positioned = runtimePosition(entity, rawRuntime)
-  const weight = entityWeight(positioned)
-  const occupied = positioned.kind === 'plate' && positioned.variant === 'hold' && weight > 0
-    && (!positioned.requiredMembers || weight >= positioned.requiredMembers)
-  const runtime = { ...rawRuntime, active: Boolean(rawRuntime.active || occupied) }
-  const cells = displayCells(positioned, runtime)
-  const display = cells.length ? { ...positioned, cells } : positioned
-  return {
-    entity: display,
-    runtime,
-    hidden: Boolean(runtime.carrierId || (entity.kind === 'rock' && runtime.broken) || runtime.detonated),
-    center: entityCenter(display),
-    area: entityArea(display),
-    weight,
+    if (props.level.id !== id) return
+    scene.value = data
+    ensureIcons()
+    await nextTick()
+    updateViewportSize()
+    resetView(false)
+    renderEffects()
+  } catch (exception: any) {
+    if (props.level.id === id) sceneError.value = exception?.message || '场景数据读取失败'
+  } finally {
+    if (props.level.id === id) loadingScene.value = false
   }
-}).filter(item => !item.hidden).sort((a, b) => a.center.y - b.center.y))
+}
 
-interface ActorView {
-  definition: ActorDefinition
-  runtime: RuntimeState['actors'][string]
-  point: ScreenPoint
-  stack: number
-  passengers: string[]
+function updateViewportSize(): void {
+  const rect = viewportRef.value?.getBoundingClientRect()
+  if (rect && rect.width > 1 && rect.height > 1) viewportSize.value = { width: rect.width, height: rect.height }
 }
-const actorViews = computed(() => {
-  const visible = props.level.actors.filter(actor => {
-    const runtime = props.state.actors[actor.id]
-    return runtime && (!runtime.carrierId || props.visualPositions[actor.id])
-  })
-  const groups = new Map<string, number>()
-  const views: ActorView[] = visible.map(definition => {
-    const runtime = props.state.actors[definition.id]
-    const position = props.visualPositions[definition.id] || runtime.position
-    const key = `${Math.round(position.x * 10)},${Math.round(position.y * 10)}`
-    const stack = groups.get(key) || 0
-    groups.set(key, stack + 1)
-    const point = actorPoint(position)
-    point.x += (stack % 3 - Math.min(stack, 2) / 2) * 15
-    point.y -= Math.floor(stack / 3) * 12
-    return {
-      definition,
-      runtime,
-      point,
-      stack,
-      passengers: props.level.actors.filter(actor => props.state.actors[actor.id]?.carrierId === definition.id && !props.visualPositions[actor.id]).map(actor => localized(actor.name)),
-    }
-  })
-  return views.sort((a, b) => a.point.y - b.point.y)
-})
 
-function colorClass(item: typeof entityViews.value[number]): string {
-  const color = item.runtime.color || item.entity.meta?.color || (['red', 'blue'].includes(item.entity.variant || '') ? item.entity.variant : '')
-  return color ? `color-${color}` : ''
+function recalcBaseScale(): void {
+  if (!scene.value) return
+  const { width, height } = viewportSize.value
+  const fitScale = Math.min(width / SCENE_W, height / SCENE_H)
+  const frameHeight = scene.value.camera?.frameHeight
+  baseScale.value = viewMode.value === 'game' && frameHeight
+    ? Math.min(width / (frameHeight * 16 / 9), height / frameHeight)
+    : fitScale
 }
-function kindLabel(kind: MapEntity['kind']): string {
-  return t({ plate: '踏板', door: '门', portal: '传送门', goal: '箱子', enemy: '异构体群', rock: '岩石', box: '搬运箱', terminal: '控制台', bridge: '桥', capacity: '编队扩充格', hazard: '危险地形' }[kind] || kind)
-}
-function entityDescription(item: typeof entityViews.value[number]): string {
-  const states = []
-  if (item.runtime.open !== undefined) states.push(t(item.runtime.open ? '已开启' : '已关闭'))
-  if (item.runtime.active) states.push(t('已激活'))
-  if (item.runtime.collected) states.push(t('已收集'))
-  if (item.runtime.defeated) states.push(t('已击败'))
-  if (item.runtime.broken && !item.runtime.repaired) states.push(t('故障'))
-  if (item.entity.requiredMembers) states.push(`${item.weight} / ${item.entity.requiredMembers} ${t('人')}`)
-  return [kindLabel(item.entity.kind), item.entity.label, ...states].join(' · ')
-}
-function actorDescription(item: ActorView): string {
-  const members = item.definition.kind === 'squad' ? ` · ${item.runtime.members || 0} ${t('人')}` : ''
-  const passengers = item.passengers.length ? ` · ${t('搭载')}: ${item.passengers.join(', ')}` : ''
-  return `${localized(item.definition.name)}${members}${passengers}`
-}
-function selectEntity(id: string) { selectedId.value = id; emit('selectEntity', id) }
-function selectActor(id: string) { emit('selectActor', id) }
 
-/** 将当前 SVG 视口适配到完整有效地形，保留容器宽高比。 */
-function fit() {
-  const rect = svgRef.value?.getBoundingClientRect()
-  view.value = fitBounds(terrain.value.bounds, rect?.width || 800, rect?.height || 600)
+/** 重置为游戏校准视角或全图视角，并清理缩放和跟随状态。 */
+function resetView(disableFollow = true): void {
+  if (!scene.value) return
+  recalcBaseScale()
+  zoom.value = 1
+  const [centerX, centerY] = viewMode.value === 'game' && scene.value.camera?.frameHeight
+    ? scene.value.camera.origin
+    : [SCENE_W / 2, SCENE_H / 2]
+  tx.value = viewportSize.value.width / 2 - baseScale.value * centerX
+  ty.value = viewportSize.value.height / 2 - baseScale.value * centerY
+  if (disableFollow) follow.value = false
 }
-/** 以指定角色为中心设置局部视口，供角色 chips 和播放定位按钮调用。 */
-function focusActor(id: string) {
-  const actor = actorViews.value.find(item => item.definition.id === id)
-  if (!actor) return
-  view.value = fitBounds({ x: actor.point.x - 260, y: actor.point.y - 210, width: 520, height: 420 }, svgRef.value?.clientWidth || 800, svgRef.value?.clientHeight || 600)
+
+function setViewMode(mode: 'game' | 'fit'): void {
+  viewMode.value = mode
+  resetView(true)
 }
-function focusRoutes() {
-  const points = props.routes.flatMap(route => route.points.map(actorPoint))
-  if (!points.length) { focusActor(props.activeActorId); return }
-  const minX = Math.min(...points.map(point => point.x)), maxX = Math.max(...points.map(point => point.x))
-  const minY = Math.min(...points.map(point => point.y)), maxY = Math.max(...points.map(point => point.y))
-  const width = Math.max(520, maxX - minX + 300), height = Math.max(400, maxY - minY + 260)
-  view.value = fitBounds({ x: (minX + maxX) / 2 - width / 2, y: (minY + maxY) / 2 - height / 2, width, height }, svgRef.value?.clientWidth || 800, svgRef.value?.clientHeight || 600)
+
+/** 以屏幕锚点为缩放中心，范围限制为 45% 到 600%，与本地查看器保持一致。 */
+function zoomBy(factor: number, anchor?: { x: number; y: number }): void {
+  const point = anchor || { x: viewportSize.value.width / 2, y: viewportSize.value.height / 2 }
+  const nextZoom = Math.max(.45, Math.min(6, zoom.value * factor))
+  const ratio = nextZoom / zoom.value
+  tx.value = point.x - (point.x - tx.value) * ratio
+  ty.value = point.y - (point.y - ty.value) * ratio
+  zoom.value = nextZoom
+  follow.value = false
 }
-function zoom(factor: number, clientX?: number, clientY?: number) {
-  const rect = svgRef.value?.getBoundingClientRect()
+
+function onWheel(event: WheelEvent): void {
+  const rect = viewportRef.value?.getBoundingClientRect()
   if (!rect) return
-  const anchorX = clientX === undefined ? view.value.x + view.value.width / 2 : view.value.x + (clientX - rect.left) / rect.width * view.value.width
-  const anchorY = clientY === undefined ? view.value.y + view.value.height / 2 : view.value.y + (clientY - rect.top) / rect.height * view.value.height
-  const width = Math.max(180, Math.min(terrain.value.bounds.width * 4, view.value.width * factor))
-  const height = view.value.height * width / view.value.width
-  const rx = (anchorX - view.value.x) / view.value.width, ry = (anchorY - view.value.y) / view.value.height
-  view.value = { x: anchorX - width * rx, y: anchorY - height * ry, width, height }
+  zoomBy(Math.exp(-event.deltaY * .0013), { x: event.clientX - rect.left, y: event.clientY - rect.top })
 }
-function onPointerDown(event: PointerEvent) {
-  if (event.button !== 0 || (event.target as Element).closest('.entity,.actor')) return
-  svgRef.value?.focus({ preventScroll: true })
-  gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, view: { ...view.value }, moved: false }
-  dragging.value = true
-  svgRef.value?.setPointerCapture(event.pointerId)
+
+function onPointerDown(event: PointerEvent): void {
+  if (event.button !== 0 || !viewportRef.value) return
+  gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, tx: tx.value, ty: ty.value, captured: false }
+  dragDistance = 0
 }
-function onPointerMove(event: PointerEvent) {
+
+function onPointerMove(event: PointerEvent): void {
   if (!gesture || gesture.id !== event.pointerId) return
-  const rect = svgRef.value!.getBoundingClientRect()
   const dx = event.clientX - gesture.x, dy = event.clientY - gesture.y
-  if (Math.abs(dx) + Math.abs(dy) > 3) gesture.moved = true
-  view.value = { ...gesture.view, x: gesture.view.x - dx / rect.width * gesture.view.width, y: gesture.view.y - dy / rect.height * gesture.view.height }
+  dragDistance = Math.max(dragDistance, Math.abs(dx) + Math.abs(dy))
+  if (dragDistance <= 3) return
+  if (!gesture.captured) {
+    viewportRef.value?.setPointerCapture(event.pointerId)
+    gesture.captured = true
+  }
+  dragging.value = true
+  follow.value = false
+  tx.value = gesture.tx + dx
+  ty.value = gesture.ty + dy
 }
-function onPointerUp(event: PointerEvent) {
-  if (gesture?.id !== event.pointerId) return
+
+function onPointerUp(event: PointerEvent): void {
+  if (!gesture || gesture.id !== event.pointerId) return
+  if (dragDistance > 4) {
+    suppressClick = true
+    window.setTimeout(() => { suppressClick = false; dragDistance = 0 }, 0)
+  }
+  if (gesture.captured && viewportRef.value?.hasPointerCapture(event.pointerId)) viewportRef.value.releasePointerCapture(event.pointerId)
   gesture = null
   dragging.value = false
 }
-function onKeydown(event: KeyboardEvent) {
-  if (event.key === '+' || event.key === '=') { event.preventDefault(); zoom(.8) }
-  if (event.key === '-') { event.preventDefault(); zoom(1.25) }
-  if (event.key === '0') { event.preventDefault(); fit() }
+
+function onViewportClick(): void {
+  if (suppressClick) return
+  selectedId.value = ''
+  emit('select', { id: '', kind: '', x: 0, y: 0 })
 }
 
-watch(() => props.level.id, async () => { selectedId.value = ''; await nextTick(); fit() })
-watch(() => props.currentStep, () => { if (follow.value) nextTick(focusRoutes) })
-onMounted(async () => {
-  await nextTick()
-  fit()
-  zoom(.84)
-  initialized = true
-  observer = new ResizeObserver(() => { if (!initialized) fit() })
-  if (svgRef.value) observer.observe(svgRef.value)
+/** 将指定场景坐标移到视口中心，并在需要时提高缩放以便看清对象。 */
+function focusProjectedPoint(point: ProjectedPoint, minZoom = 1.7): void {
+  if (!scene.value) return
+  if (minZoom > zoom.value) zoom.value = Math.min(6, minZoom)
+  const scale = baseScale.value * zoom.value
+  tx.value = viewportSize.value.width / 2 - point.x * scale
+  ty.value = viewportSize.value.height / 2 - point.y * scale
+  follow.value = false
+}
+
+/** 将一组投影点形成的包围盒中心移到视口中央，供跟随步骤和聚焦区域使用。 */
+function focusProjectedBox(points: ProjectedPoint[], minZoom = 1.35): void {
+  if (!points.length) return
+  const xs = points.map(point => point.x), ys = points.map(point => point.y)
+  const center: ProjectedPoint = {
+    x: (Math.min(...xs) + Math.max(...xs)) / 2,
+    y: (Math.min(...ys) + Math.max(...ys)) / 2,
+    f: points.reduce((sum, point) => sum + point.f, 0) / points.length,
+  }
+  focusProjectedPoint(center, minZoom)
+}
+
+let lastLevelId = ''
+watch(() => props.level.id, async id => {
+  if (lastLevelId === id) return
+  lastLevelId = id
+  selectedId.value = ''
+  follow.value = false
+  zoom.value = 1
+  await loadScene()
+}, { immediate: true })
+
+watch(() => props.state, () => nextTick(renderEffects))
+watch(labels, () => nextTick(renderEffects))
+
+watch(() => props.currentStep, () => {
+  if (follow.value) nextTick(focusCurrentAction)
 })
-onBeforeUnmount(() => observer?.disconnect())
-defineExpose({ fit, focusActor, focusRoutes })
+
+onMounted(() => {
+  lastLevelId = props.level.id
+  ensureIcons()
+  updateViewportSize()
+  if (viewportRef.value) {
+    resizeObserver = new ResizeObserver(entries => {
+      const rect = entries[0]?.contentRect
+      if (!rect || rect.width < 10 || rect.height < 10) return
+      const wasReset = zoom.value === 1
+      viewportSize.value = { width: rect.width, height: rect.height }
+      recalcBaseScale()
+      if (wasReset) resetView(false)
+      else renderEffects()
+    })
+    resizeObserver.observe(viewportRef.value)
+  }
+  window.addEventListener('keydown', onMapKeydown)
+})
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  window.removeEventListener('keydown', onMapKeydown)
+})
+
+/** 地图区域聚焦时支持加减号缩放、0 复位和 G 切换游戏/全图视角。 */
+function onMapKeydown(event: KeyboardEvent): void {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('input,textarea,select,[contenteditable]')) return
+  if (!viewportRef.value?.contains(document.activeElement) && document.activeElement !== document.body) return
+  if (event.key === '+' || event.key === '=') zoomBy(1.25)
+  else if (event.key === '-') zoomBy(.8)
+  else if (event.key === '0') resetView()
+  else if (event.key.toLowerCase() === 'g') setViewMode(viewMode.value === 'game' ? 'fit' : 'game')
+}
+
+const SCENE_GROUPS = [
+  'plates', 'doors', 'portals', 'terminals', 'rockClusters', 'hardRocks', 'bridges',
+  'raptureClusters', 'carryBoxes', 'hackBoxes', 'bombBoxes', 'capacityPads', 'goals', 'actors',
+] as const
+
+const sceneObjects = computed<Map<string, SceneObject>>(() => {
+  const map = new Map<string, SceneObject>()
+  if (!scene.value) return map
+  for (const group of SCENE_GROUPS) {
+    for (const object of scene.value[group] || []) {
+      if (object.id) map.set(object.id, object)
+    }
+  }
+  for (const object of scene.value.extra || []) {
+    if (object.id) map.set(object.id, object)
+  }
+  return map
+})
+
+/** 返回对象或格点在 2000×1375 场景层中的投影坐标。 */
+function projectGridPoint(x: number, y: number): ProjectedPoint | null {
+  return scene.value ? projectGrid(scene.value, x, y) : null
+}
+
+/** 优先按对象真实世界坐标投影，缺失时回退到关卡格点；同时返回对象对应场景记录。 */
+function projectObjectPoint(id: string, fallbackX = 0, fallbackY = 0): { point: ProjectedPoint; object?: SceneObject } | null {
+  const current = scene.value
+  if (!current) return null
+  const object = sceneObjects.value.get(id)
+  return { point: projectWorld(sceneObjectWorld(current, object, fallbackX, fallbackY), current.camera), object }
+}
+
+function sceneLabelWidth(text: string, fontSize = 22): number {
+  return Math.max(44, Array.from(text).reduce((sum, char) => sum + (char.charCodeAt(0) > 255 ? fontSize : fontSize * .62), 0) + 20)
+}
+
+const actorColor = (actorId?: string): string => props.level.actors.find(actor => actor.id === actorId)?.color || '#70e8ff'
+
+const actorViews = computed<ActorView[]>(() => {
+  const current = scene.value
+  if (!current) return []
+  return props.level.actors.map(actor => {
+    const animated = Object.prototype.hasOwnProperty.call(props.visualPositions, actor.id)
+    const grid = props.visualPositions[actor.id] || effectiveActorPosition(props.state, actor.id)
+    const projected = projectGrid(current, grid.x, grid.y)
+    const carrierId = actorCarrier(props.state, actor.id)
+    const riding = Boolean(carrierId) && !animated
+    const passengers = props.level.actors.filter(other => other.id !== actor.id && actorCarrier(props.state, other.id) === actor.id).length
+    const boxes = carriedBoxIds(props.state, actor.id)
+    const isSquad = actor.role === 'squad'
+    const members = actorMembers(props.state, actor)
+    const iconName = ACTOR_ICONS[actor.kind] || ACTOR_ICONS.basic
+    return {
+      id: actor.id, name: actor.name, kind: actor.kind, role: actor.role, color: actor.color || '#70e8ff',
+      gridX: grid.x, gridY: grid.y, projected, lift: projected.f * (isSquad ? 1.7 : 1.45),
+      icon: `/static/lost-sector/icons/${iconName}.png`,
+      iconSize: Math.max(26, Math.min(96, projected.f * (isSquad ? 2.7 : 2.35))),
+      circleRadius: Math.max(14, Math.min(44, projected.f * 1.4)),
+      riding, carrierId, members,
+      badge: isSquad ? String(members) : (actor.count && actor.count > 1 ? String(actor.count) : ''),
+      passengers, boxes, active: props.activeActorId === actor.id, selected: selectedId.value === actor.id,
+    }
+  }).sort((a, b) => a.projected.y - b.projected.y)
+})
+const visibleActors = computed(() => actorViews.value.filter(actor => !actor.riding))
+
+const routeViews = computed<RouteView[]>(() => {
+  const current = scene.value
+  if (!current) return []
+  return props.routes.map((route, index) => {
+    const points = route.points.map(point => projectGrid(current, point.x, point.y))
+    const path = points.map((point, pointIndex) => `${pointIndex ? 'L' : 'M'}${point.x.toFixed(1)},${point.y.toFixed(1)}`).join('')
+    const color = actorColor(route.actorId) || TRACK_COLORS[index % TRACK_COLORS.length]
+    const end = points[points.length - 1] || { x: 0, y: 0, f: 1 }
+    const prev = points[points.length - 2] || end
+    const dx = end.x - prev.x, dy = end.y - prev.y
+    const length = Math.hypot(dx, dy)
+    const size = Math.max(10, Math.min(20, end.f * .65))
+    let arrow = ''
+    if (length > 1) {
+      const ux = dx / length, uy = dy / length
+      const tip = { x: end.x + ux * size * .25, y: end.y + uy * size * .25 }
+      const left = { x: end.x - ux * size - uy * size * .55, y: end.y - uy * size + ux * size * .55 }
+      const right = { x: end.x - ux * size + uy * size * .55, y: end.y - uy * size - ux * size * .55 }
+      arrow = `M${tip.x.toFixed(1)},${tip.y.toFixed(1)}L${left.x.toFixed(1)},${left.y.toFixed(1)}L${right.x.toFixed(1)},${right.y.toFixed(1)}Z`
+    }
+    return { ...route, color, path, points, arrow, end, hasTimes: Boolean(route.times?.length) }
+  })
+})
+
+function projectArea(callout: Callout): { points: ProjectedPoint[]; path: string; center: ProjectedPoint; top: number } {
+  const current = scene.value!
+  const [wx, wy, wz] = gridToWorld(current, callout.x, callout.y)
+  const halfX = Math.max(1, callout.w), halfZ = Math.max(1, callout.h)
+  const points = [
+    projectWorld([wx - halfX, wy + .08, wz - halfZ], current.camera),
+    projectWorld([wx + halfX, wy + .08, wz - halfZ], current.camera),
+    projectWorld([wx + halfX, wy + .08, wz + halfZ], current.camera),
+    projectWorld([wx - halfX, wy + .08, wz + halfZ], current.camera),
+  ]
+  const center = {
+    x: points.reduce((sum, point) => sum + point.x, 0) / points.length,
+    y: points.reduce((sum, point) => sum + point.y, 0) / points.length,
+    f: points.reduce((sum, point) => sum + point.f, 0) / points.length,
+  }
+  return {
+    points, center, path: points.map((point, index) => `${index ? 'L' : 'M'}${point.x.toFixed(1)},${point.y.toFixed(1)}`).join('') + 'Z',
+    top: Math.min(...points.map(point => point.y)),
+  }
+}
+
+const calloutViews = computed<CalloutView[]>(() => {
+  if (!scene.value) return []
+  return props.callouts.map(callout => {
+    const projected = projectArea(callout)
+    return {
+      ...callout, path: projected.path, center: projected.center,
+      labelX: projected.center.x, labelY: projected.top - 28, width: sceneLabelWidth(callout.label || callout.key, 22),
+    }
+  })
+})
+
+function boxProjection(family: 'bomb' | 'hack' | 'carry', id: string, fallback: GridPoint): ProjectedPoint | null {
+  const current = scene.value
+  if (!current) return null
+  const runtimeMap = family === 'bomb' ? props.state.bombBoxPositions : family === 'hack' ? props.state.hackBoxPositions : props.state.carryBoxPositions
+  if (Object.prototype.hasOwnProperty.call(runtimeMap || {}, id)) {
+    const position = runtimeMap[id]
+    return position ? projectGrid(current, position.x, position.y) : null
+  }
+  return projectObjectPoint(id, fallback.x, fallback.y)?.point || null
+}
+
+function cellsProjection(id: string, fallback: GridPoint[]): ProjectedPoint[] {
+  const current = scene.value
+  if (!current) return []
+  const sceneObject = sceneObjects.value.get(id)
+  const realCells = (sceneObject?.blocks || sceneObject?.cells || []) as Array<{ pos?: number[]; x?: number; y?: number }>
+  return fallback.map((cell, index) => {
+    const matched = realCells[index]
+    if (matched?.pos?.length) return projectWorld(matched.pos, current.camera)
+    return projectGrid(current, cell.x, cell.y)
+  })
+}
+
+const hitTargets = computed<HitTarget[]>(() => {
+  const current = scene.value
+  if (!current) return []
+  const result: HitTarget[] = []
+  const add = (id: string, kind: SelectionKind, gridX: number, gridY: number, projection: ProjectedPoint | null, radiusScale = 1.7, labelOverride = ''): void => {
+    if (!projection) return
+    const label = labelOverride || KIND_LABELS[kind] || kind
+    result.push({ id, kind, gridX, gridY, label, x: projection.x, y: projection.y, f: projection.f, radius: Math.max(22, projection.f * radiusScale) })
+  }
+  for (const plate of props.level.map.plates) add(plate.id, 'plate', plate.x, plate.y, projectObjectPoint(plate.id, plate.x, plate.y)?.point || null, 1.9)
+  for (const door of props.level.map.doors) add(door.id, 'door', door.x, door.y, projectObjectPoint(door.id, door.x, door.y)?.point || null, 3.2)
+  for (const portal of props.level.map.portals) {
+    const title = portalStateInfo(props.level, props.state, portal.id)?.title
+    add(portal.id, 'portal', portal.x, portal.y, projectObjectPoint(portal.id, portal.x, portal.y)?.point || null, 2, title)
+  }
+  for (const terminal of props.level.map.terminals) add(terminal.id, 'terminal', terminal.x, terminal.y, projectObjectPoint(terminal.id, terminal.x, terminal.y)?.point || null, 2.1)
+  for (const pad of props.level.map.capacityPads) add(pad.id, 'capacity', pad.x, pad.y, projectObjectPoint(pad.id, pad.x, pad.y)?.point || null, 1.9)
+  for (const goal of props.level.map.goals) add(goal.id, 'goal', goal.x, goal.y, projectObjectPoint(goal.id, goal.x, goal.y)?.point || null, 1.9)
+  for (const bridge of props.level.map.bridges) {
+    const cells = [...bridge.presentCells, ...bridge.absentCells]
+    const points = cells.map(cell => projectGrid(current, cell.x, cell.y))
+    if (!points.length) continue
+    const center: ProjectedPoint = {
+      x: points.reduce((sum, point) => sum + point.x, 0) / points.length,
+      y: points.reduce((sum, point) => sum + point.y, 0) / points.length,
+      f: points.reduce((sum, point) => sum + point.f, 0) / points.length,
+    }
+    add(bridge.id, 'bridge', bridge.buttonX, bridge.buttonY, center, 2.1)
+  }
+  for (const box of props.level.map.carryBoxes) if (!boxCarrier(props.state, box.id)) add(box.id, 'carryBox', box.x, box.y, boxProjection('carry', box.id, box), 1.6)
+  for (const box of props.level.map.hackBoxes) if (!boxCarrier(props.state, box.id)) add(box.id, 'hackBox', box.x, box.y, boxProjection('hack', box.id, box), 1.6)
+  for (const box of props.level.map.bombBoxes) if (!boxCarrier(props.state, box.id)) add(box.id, 'bombBox', box.x, box.y, boxProjection('bomb', box.id, box), 1.6)
+  for (const rock of props.level.map.hardRocks) add(rock.id, 'hardRock', rock.x, rock.y, projectObjectPoint(rock.id, rock.x, rock.y)?.point || null, 1.6)
+  for (const cluster of props.level.map.rockClusters) {
+    const points = cellsProjection(cluster.id, cluster.cells)
+    if (!points.length) continue
+    const center: ProjectedPoint = {
+      x: points.reduce((sum, point) => sum + point.x, 0) / points.length,
+      y: points.reduce((sum, point) => sum + point.y, 0) / points.length,
+      f: points.reduce((sum, point) => sum + point.f, 0) / points.length,
+    }
+    add(cluster.id, 'rock', cluster.cells[0]?.x || 0, cluster.cells[0]?.y || 0, center, 2.2)
+  }
+  for (const cluster of props.level.map.raptureClusters) {
+    const points = cellsProjection(cluster.id, cluster.blocks)
+    if (!points.length) continue
+    const center: ProjectedPoint = {
+      x: points.reduce((sum, point) => sum + point.x, 0) / points.length,
+      y: points.reduce((sum, point) => sum + point.y, 0) / points.length,
+      f: points.reduce((sum, point) => sum + point.f, 0) / points.length,
+    }
+    add(cluster.id, 'rapture', cluster.blocks[0]?.x || 0, cluster.blocks[0]?.y || 0, center, 2.3)
+  }
+  return result
+})
+
+const selectedAnchor = computed(() => {
+  const hit = hitTargets.value.find(item => item.id === selectedId.value)
+  if (hit) return { x: hit.x, y: hit.y, radius: hit.radius * 1.2 }
+  const actor = actorViews.value.find(item => item.id === selectedId.value)
+  if (actor) return { x: actor.projected.x, y: actor.projected.y - actor.lift, radius: Math.max(actor.circleRadius, actor.iconSize * .48) }
+  return null
+})
+
+const miniCells = computed(() => {
+  const result: Array<{ x: number; y: number }> = []
+  const grid = scene.value?.miniGrid || []
+  grid.forEach((row, y) => Array.from(row).forEach((cell, x) => { if (cell === '.') result.push({ x, y }) }))
+  return result
+})
+const miniWidth = computed(() => Math.max(1, ...(scene.value?.miniGrid || ['']).map(row => row.length)))
+const miniHeight = computed(() => Math.max(1, (scene.value?.miniGrid || []).length))
+const miniActors = computed(() => actorViews.value.filter(actor => !actor.riding).map(actor => ({
+  id: actor.id, x: actor.gridX + .5, y: actor.gridY + .5, color: actor.color,
+})))
+const miniGoals = computed(() => props.level.map.goals.map(goal => ({
+  id: goal.id, x: goal.x + .5, y: goal.y + .5,
+  color: props.state.boxesCollected.includes(goal.id) ? '#ffcf70' : goal.kind === 'final' ? '#ffae45' : '#e8f7ff',
+})))
+const miniTarget = computed(() => {
+  const callout = [...props.callouts].reverse().find(item => item.role !== 'start')
+  return callout ? { x: callout.x + .5, y: callout.y + .5 } : null
+})
+
+function selectObject(id: string, kind: SelectionKind, x: number, y: number): void {
+  if (suppressClick) return
+  selectedId.value = id
+  emit('select', { id, kind, x, y })
+}
+
+function selectHit(hit: HitTarget): void {
+  selectObject(hit.id, hit.kind, hit.gridX, hit.gridY)
+}
+
+/** 在关卡定义中解析稳定 ID 的类别与格点，供隐藏箱子或文字芯片回退定位。 */
+function resolveDefinition(id: string): { kind: SelectionKind; gridX: number; gridY: number } | null {
+  const map = props.level.map
+  for (const [kind, items] of [
+    ['plate', map.plates], ['door', map.doors], ['portal', map.portals], ['terminal', map.terminals],
+    ['capacity', map.capacityPads], ['goal', map.goals], ['hardRock', map.hardRocks],
+    ['carryBox', map.carryBoxes], ['hackBox', map.hackBoxes], ['bombBox', map.bombBoxes],
+  ] as Array<[SelectionKind, Array<{ id: string; x: number; y: number }>]>) {
+    const item = items.find(entry => entry.id === id)
+    if (item) return { kind, gridX: item.x, gridY: item.y }
+  }
+  const bridge = map.bridges.find(entry => entry.id === id)
+  if (bridge) return { kind: 'bridge', gridX: bridge.buttonX, gridY: bridge.buttonY }
+  const rock = map.rockClusters.find(entry => entry.id === id)
+  if (rock) return { kind: 'rock', gridX: rock.cells[0]?.x || 0, gridY: rock.cells[0]?.y || 0 }
+  const rapture = map.raptureClusters.find(entry => entry.id === id)
+  if (rapture) return { kind: 'rapture', gridX: rapture.blocks[0]?.x || 0, gridY: rapture.blocks[0]?.y || 0 }
+  const actor = props.level.actors.find(entry => entry.id === id)
+  if (actor) {
+    const position = effectiveActorPosition(props.state, id)
+    return { kind: 'actor', gridX: position.x, gridY: position.y }
+  }
+  return null
+}
+
+/** 选中并聚焦一个对象；支持当前不可见的被搬运箱子回退到静态场景位置。 */
+function focusObjectId(id: string, emitSelection = true): boolean {
+  const hit = hitTargets.value.find(item => item.id === id)
+  if (hit) {
+    if (emitSelection) selectObject(hit.id, hit.kind, hit.gridX, hit.gridY)
+    focusProjectedPoint({ x: hit.x, y: hit.y, f: hit.f }, 1.7)
+    return true
+  }
+  const definition = resolveDefinition(id)
+  if (!definition) return false
+  const projection = projectObjectPoint(id, definition.gridX, definition.gridY)?.point
+  if (!projection) return false
+  if (emitSelection) selectObject(id, definition.kind, definition.gridX, definition.gridY)
+  focusProjectedPoint(projection, 1.7)
+  return true
+}
+
+/** 解析攻略分段中的 locate 字符串并定位到对应对象或当前目标框。 */
+function focusLocate(locate?: string): void {
+  if (!locate) return
+  const rawId = locate.split(':').pop() || ''
+  if (focusObjectId(rawId)) return
+  const callout = calloutViews.value.find(item => item.key === locate || item.key === rawId)
+  if (callout) focusCallout(callout)
+}
+
+function focusCallout(callout: CalloutView): void {
+  focusProjectedPoint(callout.center, 1.45)
+}
+
+/** 聚焦指定实际角色并同步通知播放器打开对象检查器。 */
+function focusActor(actorId: string): void {
+  const actor = actorViews.value.find(item => item.id === actorId)
+  if (!actor) return
+  selectObject(actor.id, 'actor', actor.gridX, actor.gridY)
+  focusProjectedPoint({ x: actor.projected.x, y: actor.projected.y - actor.lift, f: actor.projected.f }, 1.7)
+}
+
+/** 把当前步骤目标框或路线包围盒移到视口中央，供跟随开关和自动播放使用。 */
+function focusCurrentAction(): void {
+  const target = [...calloutViews.value].reverse().find(item => item.role !== 'start')
+  if (target) {
+    focusProjectedPoint(target.center, 1.35)
+    return
+  }
+  const points = routeViews.value.flatMap(route => route.points)
+  if (points.length) focusProjectedBox(points, 1.25)
+}
+
+function toggleFollow(): void {
+  follow.value = !follow.value
+  if (follow.value) focusCurrentAction()
+}
+
+function clearSelection(): void {
+  selectedId.value = ''
+}
+
+function fitView(): void {
+  resetView(true)
+}
+
+defineExpose({ focusActor, focusLocate, focusObjectId, focusStep: focusCurrentAction, clearSelection, fitView, focusCurrentAction, zoomBy })
+
+const TAU = Math.PI * 2
+
+function canvasPath(ctx: CanvasRenderingContext2D, points: Array<{ x: number; y: number }>, fill: string | null, stroke: string | null, width = 1): void {
+  if (!points.length) return
+  ctx.beginPath()
+  ctx.moveTo(points[0].x, points[0].y)
+  for (let index = 1; index < points.length; index++) ctx.lineTo(points[index].x, points[index].y)
+  ctx.closePath()
+  if (fill) { ctx.fillStyle = fill; ctx.fill() }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.stroke() }
+}
+
+function canvasGlow(ctx: CanvasRenderingContext2D, x: number, y: number, radius: number, color: string, strength = .5): void {
+  const gradient = ctx.createRadialGradient(x, y, 0, x, y, Math.max(1, radius))
+  gradient.addColorStop(0, color)
+  gradient.addColorStop(1, `${color}00`)
+  ctx.save()
+  ctx.globalCompositeOperation = 'lighter'
+  ctx.globalAlpha = strength
+  ctx.fillStyle = gradient
+  ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2)
+  ctx.restore()
+}
+
+function canvasRing(ctx: CanvasRenderingContext2D, point: { x: number; y: number }, radius: number, color: string, fill: string | null, width = 2, dash?: number[]): void {
+  ctx.save()
+  if (dash?.length) ctx.setLineDash(dash)
+  ctx.beginPath()
+  ctx.ellipse(point.x, point.y, radius, radius * .8, 0, 0, TAU)
+  if (fill) { ctx.fillStyle = fill; ctx.fill() }
+  ctx.strokeStyle = color
+  ctx.lineWidth = width
+  ctx.stroke()
+  ctx.restore()
+}
+
+function roundRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, radius: number): void {
+  const r = Math.min(radius, width / 2, height / 2)
+  ctx.beginPath()
+  ctx.moveTo(x + r, y)
+  ctx.arcTo(x + width, y, x + width, y + height, r)
+  ctx.arcTo(x + width, y + height, x, y + height, r)
+  ctx.arcTo(x, y + height, x, y, r)
+  ctx.arcTo(x, y, x + width, y, r)
+  ctx.closePath()
+}
+
+function canvasLabel(ctx: CanvasRenderingContext2D, x: number, y: number, text: string, color = '#fbfdff', size = 24): void {
+  ctx.save()
+  ctx.font = `700 ${size}px "Segoe UI", "Microsoft YaHei UI", sans-serif`
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  const width = ctx.measureText(text).width + size * .7
+  ctx.fillStyle = 'rgba(3,18,30,.92)'
+  roundRectPath(ctx, x - width / 2, y - size * .72, width, size * 1.44, size * .3)
+  ctx.fill()
+  ctx.fillStyle = color
+  ctx.fillText(text, x, y + size * .04)
+  ctx.restore()
+}
+
+function canvasSticker(ctx: CanvasRenderingContext2D, name: string, x: number, y: number, size: number): void {
+  const image = iconImages[name]
+  if (!image?.complete || !image.naturalWidth) return
+  const width = size * Math.min(1, image.width / image.height)
+  const height = size * Math.min(1, image.height / image.width)
+  ctx.drawImage(image, x - width / 2, y - height / 2, width, height)
+}
+
+function canvasCell(
+  ctx: CanvasRenderingContext2D,
+  object: SceneObject,
+  color: string,
+  dashed = false,
+  width = 1,
+  height = 1,
+): void {
+  const current = scene.value!
+  const [wx, wy, wz] = sceneObjectWorld(current, object, object.x, object.y)
+  const corners = [[-1, 1], [width * 2 - 1, 1], [width * 2 - 1, 1 - height * 2], [-1, 1 - height * 2]]
+    .map(([dx, dz]) => projectWorld([wx + dx, wy + .05, wz + dz], current.camera))
+  ctx.save()
+  if (dashed) ctx.setLineDash([8, 8])
+  canvasPath(ctx, corners, `${color}${dashed ? '12' : '55'}`, `${color}df`, 3)
+  ctx.restore()
+}
+
+/** 在 2000×1375 光照画布上重绘门、踏板、桥、终端、目标与障碍的真实游戏风格动态效果。 */
+function renderEffects(): void {
+  const canvas = lightCanvasRef.value
+  const current = scene.value
+  if (!canvas || !current) return
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.clearRect(0, 0, SCENE_W, SCENE_H)
+  const cam = current.camera
+  const project = (pos: number[]): ProjectedPoint => projectWorld(pos, cam)
+  const gridPoint = (x: number, y: number): ProjectedPoint => projectGrid(current, x, y)
+
+  // 场景附加物：提示牌、问答角色与光幕只能通过实时图层表现。
+  for (const extra of current.extra || []) {
+    if (!extra.pos?.length) continue
+    const point = project(extra.pos)
+    if (extra.kind === 'MembraneSpawner') {
+      canvasRing(ctx, point, point.f * 1.1, '#b6faff', '#4dbfff55', 2)
+      canvasGlow(ctx, point.x, point.y, point.f * 2.5, '#4bb8ff', .4)
+    } else if (extra.kind === 'NPCSpawner') {
+      canvasSticker(ctx, 'icn_questionmark', point.x, point.y - point.f, point.f * 2.1)
+    } else if (extra.kind === 'DisplayObject') {
+      canvasSticker(ctx, 'icn_quiz_mark', point.x, point.y - point.f, point.f * 2.1)
+    }
+  }
+
+  // 门：关闭时绘制彩色蜂窝光幕，打开时只保留地面基线提示。
+  for (const door of props.level.map.doors) {
+    const sceneDoor = sceneObjects.value.get(door.id)
+    const world = sceneObjectWorld(current, sceneDoor, door.x, door.y)
+    const axis = sceneDoor?.axis || (door.orientation === 'horizontal' ? [1, 0, 0] : [0, 0, -1])
+    const projected = project(world)
+    const color = COLORS[door.kind] || COLORS.plain
+    const at = (u: number, v: number): ProjectedPoint => project([
+      world[0] + axis[0] * u, world[1] + v, world[2] + axis[2] * u,
+    ])
+    const open = isDoorOpen(props.state, door.id)
+    ctx.save()
+    if (!open) {
+      ctx.shadowColor = color
+      ctx.shadowBlur = projected.f * .42
+      canvasPath(ctx, [at(-2.45, .1), at(2.45, .1), at(2.45, 3.15), at(-2.45, 3.15)], `${color}75`, color, 2)
+      ctx.shadowBlur = 0
+      for (let row = 0; row < 4; row++) {
+        for (let col = -2; col <= 2; col++) {
+          const u = col * .87 + (row % 2) * .43 - .2
+          const hex = Array.from({ length: 6 }, (_, index) => at(
+            u + .49 * Math.sin(index * Math.PI / 3),
+            .5 + row * .73 + .49 * Math.cos(index * Math.PI / 3),
+          ))
+          canvasPath(ctx, hex, null, '#ffffff9c', 1.35)
+        }
+      }
+      canvasGlow(ctx, projected.x, projected.y - projected.f * 1.1, projected.f * 3, color, .32)
+    } else {
+      canvasPath(ctx, [at(-2.3, 0), at(2.3, 0)], null, color, 2)
+    }
+    ctx.restore()
+  }
+
+  // 踏板：状态环、人数需求与游戏原版压板图标贴花。
+  for (const plate of props.level.map.plates) {
+    const scenePlate = sceneObjects.value.get(plate.id)
+    const world = sceneObjectWorld(current, scenePlate, plate.x, plate.y)
+    const projected = project(world)
+    const large = scenePlate?.large === true
+    const sceneKind = String(scenePlate?.kind || plate.kind)
+    const active = isPlateActive(props.level, props.state, plate)
+    const broken = isPlateBroken(props.state, plate)
+    const color = active
+      ? '#65ffe2'
+      : plate.kind === 'toggleColor'
+        ? COLORS[props.state.colorStates[plate.id] ?? plate.initialColor ?? 'white'] || '#baf5ff'
+        : plate.timed?.color ? COLORS[plate.timed.color] || '#baf5ff' : '#fffef4'
+    const radius = projected.f * (large ? 2.12 : 1.05)
+    const center = { x: projected.x, y: projected.y - .2 * projected.f }
+    canvasGlow(ctx, projected.x, projected.y, radius * 2.3, color, .23)
+    ctx.save()
+    ctx.shadowColor = color
+    ctx.shadowBlur = 10
+    const hasDecal = sceneKind === 'hold' || sceneKind === 'timed' || sceneKind === 'assist' || Boolean(plate.timed)
+    if (!large) canvasRing(ctx, center, radius, color, hasDecal ? null : `${color}55`, Math.max(1.4, projected.f * .12))
+    else if (active) canvasRing(ctx, center, radius * 1.28, color, `${color}45`, 3)
+    if (plate.requiredMembers || broken) {
+      canvasLabel(ctx, projected.x, projected.y + radius * .92, broken ? '×' : String(plate.requiredMembers), broken ? '#ff8c99' : color, 24)
+    }
+    ctx.restore()
+
+    const icon = sceneKind === 'assist' ? PLATE_ICONS.assist
+      : plate.timed || sceneKind === 'timed' ? PLATE_ICONS.timed
+        : sceneKind === 'hold' ? PLATE_ICONS.hold : ''
+    if (icon && !(large && sceneKind === 'hold')) {
+      const y = world[1] + (large ? .53 : .25)
+      const p = project([world[0], y, world[2]])
+      const u = project([world[0] + 1, y, world[2]])
+      const v = project([world[0], y, world[2] - 1])
+      ctx.save()
+      ctx.setTransform(u.x - p.x, u.y - p.y, v.x - p.x, v.y - p.y, p.x, p.y)
+      ctx.fillStyle = active ? '#007a70' : '#30364ecc'
+      ctx.beginPath()
+      ctx.arc(0, 0, large ? 1.1 : .87, 0, TAU)
+      ctx.fill()
+      canvasSticker(ctx, icon, 0, 0, large ? 3.4 : 2.78)
+      ctx.restore()
+    }
+  }
+
+  // 成对电梯按运行时方向区分入口与出口，普通传送门保留蓝色光环。
+  for (const portal of props.level.map.portals) {
+    const projected = projectObjectPoint(portal.id, portal.x, portal.y)?.point
+    if (!projected) continue
+    const info = portalStateInfo(props.level, props.state, portal.id)
+    const center = { x: projected.x, y: projected.y - projected.f * .58 }
+    const radius = projected.f * 1.52
+    if (!info || info.portalType !== 1) {
+      const color = info?.portalType === 2 && info.role === 'exit' ? '#b58cff' : '#29adff'
+      canvasGlow(ctx, center.x, center.y, projected.f * 3.8, color, .5)
+      canvasRing(ctx, center, radius, '#d8fbff', `${color}55`, 2.8, info?.portalType === 2 && info.role === 'exit' ? [10, 8] : undefined)
+      if (labels && info) canvasLabel(
+        ctx, projected.x, projected.y + projected.f * 1.75,
+        info.role === 'both' ? `双向 ↔ ${info.targetId}` : info.role === 'entry' ? `入口 → ${info.targetId}` : `出口 ← ${info.targetId}`, '#c9f5ff', 20,
+      )
+      continue
+    }
+    const isEntry = info.role === 'entry'
+    const color = isEntry ? '#61ffe0' : '#ffbe6b'
+    canvasGlow(ctx, center.x, center.y, projected.f * (isEntry ? 4.3 : 3.3), color, isEntry ? .6 : .32)
+    canvasRing(ctx, center, radius, isEntry ? '#effffb' : color, `${color}${isEntry ? '55' : '38'}`, isEntry ? 3.2 : 2.4, isEntry ? undefined : [10, 8])
+    if (isEntry) canvasRing(ctx, center, radius * 1.22, '#61ffe0aa', null, 2)
+    canvasLabel(
+      ctx, projected.x, projected.y + projected.f * 1.75,
+      isEntry ? `入口 → ${info.targetId}` : `出口 ← ${info.targetId}`,
+      isEntry ? '#b8fff2' : '#ffd8a3', Math.max(16, Math.min(22, projected.f * 1.05)),
+    )
+  }
+
+  // 目标箱的模型已由道具层渲染，这里只叠加收集状态，避免重复贴图。
+  for (const goal of props.level.map.goals) {
+    const projected = projectObjectPoint(goal.id, goal.x, goal.y)?.point
+    if (!projected) continue
+    const collected = props.state.boxesCollected.includes(goal.id)
+    const finalBox = goal.kind === 'final'
+    const center = { x: projected.x, y: projected.y - projected.f * .55 }
+    if (!collected) {
+      canvasGlow(ctx, center.x, center.y, projected.f * 2.1, finalBox ? '#ffae48' : '#e8fbff', finalBox ? .22 : .09)
+      continue
+    }
+    canvasGlow(ctx, projected.x, projected.y - projected.f * .25, projected.f * 2.8, '#65ffd2', .34)
+    canvasRing(ctx, { x: projected.x, y: projected.y + projected.f * .25 }, projected.f * 1.65, '#8fffe4', '#4dffc533', Math.max(1.6, projected.f * .1))
+    const badge = { x: projected.x + projected.f * .95, y: center.y - projected.f * .9 }
+    const badgeRadius = Math.max(8, projected.f * .42)
+    ctx.save()
+    ctx.fillStyle = '#0b3f36eb'
+    ctx.strokeStyle = '#a7ffec'
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    ctx.arc(badge.x, badge.y, badgeRadius, 0, TAU)
+    ctx.fill()
+    ctx.stroke()
+    ctx.strokeStyle = '#f1fffb'
+    ctx.lineWidth = Math.max(2, badgeRadius * .28)
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    ctx.beginPath()
+    ctx.moveTo(badge.x - badgeRadius * .44, badge.y + badgeRadius * .02)
+    ctx.lineTo(badge.x - badgeRadius * .1, badge.y + badgeRadius * .36)
+    ctx.lineTo(badge.x + badgeRadius * .48, badge.y - badgeRadius * .34)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  for (const pad of props.level.map.capacityPads) {
+    const projected = projectObjectPoint(pad.id, pad.x, pad.y)?.point
+    if (!projected) continue
+    const active = props.state.latchActivated.includes(pad.id)
+    const radius = Math.max(15, projected.f * 1.35)
+    canvasGlow(ctx, projected.x, projected.y, radius * 2.8, active ? '#62ffe0' : '#80dfff', active ? .34 : .2)
+    ctx.save()
+    ctx.fillStyle = active ? '#0d4a46e8' : '#0c344ae8'
+    ctx.strokeStyle = active ? '#9dffe8' : '#7ddbfa'
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    ctx.arc(projected.x, projected.y - projected.f * 1.15, radius, 0, TAU)
+    ctx.fill()
+    ctx.stroke()
+    ctx.restore()
+    canvasSticker(ctx, 'icn_squadplus', projected.x, projected.y - projected.f * 1.15, radius * 1.65)
+    canvasLabel(ctx, projected.x, projected.y + radius * .9, String(pad.members), active ? '#a8ffeb' : '#8feaff', 22)
+  }
+
+  // 动态桥：当前构型实线高亮，另一构型用虚线保留可行走位置提示。
+  for (const bridge of props.level.map.bridges) {
+    const color = COLORS[bridge.color] || '#baf5ff'
+    const present = isBridgePresent(props.state, bridge.id)
+    const activeCells = present ? bridge.presentCells : bridge.absentCells
+    const alternateCells = present ? bridge.absentCells : bridge.presentCells
+    for (const cell of activeCells) canvasCell(ctx, cell, color, false)
+    for (const cell of alternateCells) canvasCell(ctx, cell, color, true)
+    const button = projectGrid(current, bridge.buttonX, bridge.buttonY)
+    canvasGlow(ctx, button.x, button.y, button.f * 2.6, color, present ? .45 : .22)
+    canvasRing(ctx, { x: button.x, y: button.y }, button.f * 1.2, color, present ? `${color}55` : null, Math.max(2, button.f * .12))
+    canvasLabel(ctx, button.x, button.y + button.f * 1.55, bridge.id, present ? color : '#bfe9f5', 22)
+  }
+
+  // 终端：旋转桥按累计转数重算桥板，骰子终端还原骰面、编号格与六面体。
+  for (const terminal of props.level.map.terminals) {
+    const projected = projectObjectPoint(terminal.id, terminal.x, terminal.y)?.point
+    const color = terminal.dice ? '#8edbff' : '#66d7ff'
+    if (terminal.rotate) {
+      const turns = terminalTurns(props.state, terminal.id)
+      for (const bridge of terminal.rotate.bridges) {
+        canvasCell(ctx, { x: bridge.area.x, y: bridge.area.y }, '#77efff', true, bridge.area.size, bridge.area.size)
+        for (const cell of rotatedCells(bridge.cells, bridge.area, turns, terminal.rotate.direction)) {
+          canvasCell(ctx, cell, '#59ceff', false)
+        }
+      }
+    }
+    if (terminal.dice) {
+      const dice = terminal.dice
+      canvasCell(ctx, { x: dice.area.x, y: dice.area.y }, '#acebff', true, dice.area.w, dice.area.h)
+      for (const tile of dice.tiles) {
+        const tileColor = COLORS[tile.color] || '#8edbff'
+        canvasCell(ctx, { x: tile.x, y: tile.y }, tileColor, false)
+        if (tile.order !== undefined) {
+          const point = projectGrid(current, tile.x, tile.y)
+          canvasLabel(ctx, point.x, point.y, String(tile.order), '#effcff', 20)
+        }
+      }
+      for (const die of dice.dice) {
+        const faceColor = COLORS[die.faces.top] || '#dcefff'
+        const cell = { x: die.x, y: die.y }
+        canvasCell(ctx, cell, faceColor, false)
+        const point = projectGrid(current, die.x, die.y)
+        canvasSticker(ctx, 'icn_assist_squad_hexahedron', point.x, point.y - point.f * .5, point.f * 2.05)
+      }
+    }
+    if (projected) {
+      const hacked = props.state.terminalsHacked.includes(terminal.id)
+      const turns = terminalTurns(props.state, terminal.id)
+      const radius = Math.max(14, projected.f * 1.35)
+      const center = { x: projected.x, y: projected.y - projected.f * 1.2 }
+      canvasGlow(ctx, projected.x, projected.y, radius * 3, hacked ? '#5cffd3' : color, hacked ? .35 : .22)
+      ctx.save()
+      ctx.fillStyle = hacked ? '#0e4a3fdd' : '#0c344ae8'
+      ctx.strokeStyle = hacked || turns ? '#8ef7e6' : '#75cdea'
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.arc(center.x, center.y, radius, 0, TAU)
+      ctx.fill()
+      ctx.stroke()
+      ctx.restore()
+      canvasSticker(ctx, terminal.dice ? 'icn_assist_squad_hexahedron' : 'icn_assist_hacking', center.x, center.y, radius * 1.65)
+      if (turns) canvasLabel(ctx, projected.x, projected.y + radius * .75, `${turns * 90}°`, '#a5f7ff', 21)
+    }
+  }
+
+  // 异构体群与击败后的障碍状态。
+  for (const cluster of props.level.map.raptureClusters) {
+    const points = cellsProjection(cluster.id, cluster.blocks)
+    const defeated = props.state.defeatedRaptures.includes(cluster.id)
+    for (const point of points) {
+      if (defeated) {
+        canvasGlow(ctx, point.x, point.y, point.f * 1.7, '#62ffd0', .15)
+        continue
+      }
+      const s = Math.max(5, Math.min(11, point.f * .45))
+      ctx.save()
+      ctx.shadowColor = '#21080c'
+      ctx.shadowBlur = 5
+      canvasPath(ctx, [
+        { x: point.x - s, y: point.y - s }, { x: point.x, y: point.y - s * .55 },
+        { x: point.x + s, y: point.y - s }, { x: point.x + s * .77, y: point.y + s * .19 },
+        { x: point.x, y: point.y + s }, { x: point.x - s * .77, y: point.y + s * .19 },
+      ], '#be3544', '#ffada7', 1.6)
+      canvasPath(ctx, [
+        { x: point.x - s * .47, y: point.y - s * .22 },
+        { x: point.x + s * .47, y: point.y - s * .22 },
+        { x: point.x, y: point.y + s * .32 },
+      ], '#ffe1ca', null)
+      ctx.restore()
+    }
+  }
+
+  for (const cluster of props.level.map.rockClusters) {
+    if (!props.state.rocksBroken.includes(cluster.id)) continue
+    const points = cellsProjection(cluster.id, cluster.cells)
+    for (const point of points) canvasGlow(ctx, point.x, point.y, point.f * 1.8, '#62ffd0', .16)
+  }
+  for (const rock of props.level.map.hardRocks) {
+    if (!props.state.rocksBroken.includes(rock.id)) continue
+    const point = projectObjectPoint(rock.id, rock.x, rock.y)?.point
+    if (point) canvasGlow(ctx, point.x, point.y, point.f * 2, '#62ffd0', .2)
+  }
+}
 </script>
 
 <template>
-  <div class="sector-map-shell">
-    <div class="map-toolbar">
-      <button class="map-tool" :title="t('缩小')" @click="zoom(1.25)"><AppIcon name="minus" :size="15" /><span class="sr-only">{{ t('缩小') }}</span></button>
-      <span class="map-zoom">{{ zoomText }}</span>
-      <button class="map-tool" :title="t('放大')" @click="zoom(.8)"><AppIcon name="plus" :size="15" /><span class="sr-only">{{ t('放大') }}</span></button>
-      <button class="map-tool text-tool" @click="fit"><AppIcon name="grid" :size="14" />{{ t('全部') }}</button>
-      <button class="map-tool text-tool" :disabled="!activeActorId" @click="focusActor(activeActorId)"><AppIcon name="map" :size="14" />{{ t('定位角色') }}</button>
-      <button class="map-tool text-tool" :class="{ active: follow }" :aria-pressed="follow" @click="follow = !follow">{{ t('自动跟随') }}</button>
-      <button class="map-tool text-tool" :class="{ active: showLabels }" :aria-pressed="showLabels" @click="showLabels = !showLabels">{{ t('编号') }}</button>
+  <div
+    ref="viewportRef" class="ls-map-viewport" :class="{ dragging, fit: viewMode === 'fit' }" tabindex="0"
+    aria-label="迷失地区游戏地图" @wheel.prevent="onWheel" @pointerdown="onPointerDown"
+    @pointermove="onPointerMove" @pointerup="onPointerUp" @pointercancel="onPointerUp" @click="onViewportClick"
+  >
+    <div class="ls-map-toolbar" @pointerdown.stop @click.stop>
+      <div class="ls-mode-switch">
+        <button type="button" :class="{ active: viewMode === 'game' }" @click="setViewMode('game')">游戏视角</button>
+        <button type="button" :class="{ active: viewMode === 'fit' }" @click="setViewMode('fit')">全图</button>
+      </div>
+      <button class="ls-map-tool" type="button" aria-label="缩小" title="缩小" @click="zoomBy(.8)"><AppIcon name="minus" :size="14" /></button>
+      <span class="ls-map-zoom">{{ zoomText }}</span>
+      <button class="ls-map-tool" type="button" aria-label="放大" title="放大" @click="zoomBy(1.25)"><AppIcon name="plus" :size="14" /></button>
+      <button class="ls-map-tool text" type="button" title="复位视角 (0)" @click="resetView()"><AppIcon name="refresh" :size="13" /><span>复位</span></button>
+      <button class="ls-map-tool text" :class="{ active: labels }" type="button" title="显示对象编号" @click="labels = !labels"><AppIcon name="book" :size="13" /><span>标签</span></button>
+      <button class="ls-map-tool text" :class="{ active: legendOpen }" type="button" title="打开图例" @click="legendOpen = !legendOpen"><AppIcon name="layers" :size="13" /><span>图例</span></button>
     </div>
-    <svg ref="svgRef" class="sector-map" :class="{ dragging }" :viewBox="viewBox" role="img" :aria-label="localized(level.title)" tabindex="0" @pointerdown="onPointerDown" @pointermove="onPointerMove" @pointerup="onPointerUp" @pointercancel="onPointerUp" @wheel.prevent="zoom($event.deltaY > 0 ? 1.15 : .87, $event.clientX, $event.clientY)" @keydown="onKeydown">
-      <defs>
-        <radialGradient id="ls-map-bg" cx="48%" cy="42%" r="75%"><stop offset="0" stop-color="#1c2c39" /><stop offset=".62" stop-color="#101b25" /><stop offset="1" stop-color="#091119" /></radialGradient>
-        <linearGradient id="ls-floor-top" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#e3e2de" /><stop offset=".48" stop-color="#d5d5d1" /><stop offset="1" stop-color="#c7cbca" /></linearGradient>
-        <linearGradient id="ls-flight-top" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#354b58" /><stop offset="1" stop-color="#263b47" /></linearGradient>
-        <linearGradient id="ls-box-top" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff0ae" /><stop offset="1" stop-color="#c99b3f" /></linearGradient>
-        <pattern id="ls-bg-grid" width="72" height="72" patternUnits="userSpaceOnUse"><path d="M72 0H0V72" fill="none" stroke="#5d7484" stroke-width=".6" opacity=".13" /></pattern>
-        <pattern id="ls-bridge-planks" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(26)"><rect width="12" height="12" fill="#65747a" /><path d="M0 0V12" stroke="#c4ced1" stroke-width="2" /></pattern>
-        <pattern id="ls-honeycomb" width="14" height="12" patternUnits="userSpaceOnUse"><path d="M3 1 9 1 13 6 9 11 3 11 0 6Z" fill="none" stroke="#fff" stroke-width="1" opacity=".8" /></pattern>
-        <filter id="ls-entity-shadow" x="-80%" y="-80%" width="260%" height="280%"><feDropShadow dx="0" dy="5" stdDeviation="4" flood-color="#000" flood-opacity=".55" /></filter>
-        <filter id="ls-route-glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="2.2" result="blur" /><feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge></filter>
-        <filter id="ls-target-glow" x="-100%" y="-100%" width="300%" height="300%"><feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#ffd166" flood-opacity=".7" /></filter>
-        <marker v-for="route in activeRoutes" :key="route.arrowId" :id="route.arrowId" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10 3 5Z" :fill="route.color" /></marker>
-      </defs>
-      <rect class="map-backdrop" :x="view.x" :y="view.y" :width="view.width" :height="view.height" fill="url(#ls-map-bg)" />
-      <rect class="map-grid" :x="view.x" :y="view.y" :width="view.width" :height="view.height" fill="url(#ls-bg-grid)" />
-      <g class="terrain" aria-hidden="true">
-        <path class="terrain-left floor" :d="terrain.left.floor" /><path class="terrain-right floor" :d="terrain.right.floor" />
-        <path class="terrain-left flight" :d="terrain.left.flight" /><path class="terrain-right flight" :d="terrain.right.flight" />
-        <path class="terrain-top floor" :d="terrain.top.floor" /><path class="terrain-top flight" :d="terrain.top.flight" />
-        <path class="terrain-marks" :d="terrain.marks" />
-        <path class="terrain-sheen" :d="terrain.top.floor" />
-        <path class="terrain-outline" :d="terrain.outline" />
-        <path class="wall-side left" :d="terrain.wallLeft" /><path class="wall-side right" :d="terrain.wallRight" />
-        <path class="wall-top" :d="terrain.wallTop" /><path class="wall-outline" :d="terrain.wallTop" />
-      </g>
-      <g class="routes" aria-hidden="true">
-        <template v-for="route in activeRoutes" :key="route.id">
-          <polyline class="route-outline" :points="route.points" :class="route.kind" />
-          <polyline class="route-line" :class="route.kind" :points="route.points" :style="{ stroke: route.color }" :marker-end="`url(#${route.arrowId})`" />
-          <circle class="route-target-halo" :cx="route.end.x" :cy="route.end.y" r="14" :style="{ stroke: route.color }" />
-          <circle class="route-target" :cx="route.end.x" :cy="route.end.y" r="7" :style="{ stroke: route.color }" />
-        </template>
-      </g>
-      <g class="entities">
-        <g v-for="item in entityViews" :key="item.entity.id" class="entity" :class="[item.entity.kind, item.entity.variant, colorClass(item), { active: item.runtime.active, open: item.runtime.open, complete: item.runtime.collected || item.runtime.defeated, broken: item.runtime.broken && !item.runtime.repaired, armed: item.runtime.armed, charged: item.runtime.charged, absent: item.runtime.present === false, selected: selectedId === item.entity.id }]" role="button" tabindex="0" :aria-label="entityDescription(item)" @click.stop="selectEntity(item.entity.id)" @keydown.enter.stop="selectEntity(item.entity.id)" @keydown.space.prevent.stop="selectEntity(item.entity.id)">
-          <title>{{ entityDescription(item) }}</title>
-          <path v-if="item.area" class="entity-area" :d="item.area" />
-          <g :transform="`translate(${item.center.x} ${item.center.y})`">
-            <g class="entity-visual-scale">
-            <template v-if="item.entity.kind === 'plate' || item.entity.kind === 'capacity'">
-              <g class="object-visual plate-visual">
-                <ellipse class="plate-base" cy="1" rx="18" ry="9" />
-                <ellipse class="plate-mark" rx="15" ry="7.5" />
-                <ellipse class="plate-ring-inner" rx="10" ry="5" />
-                <ellipse class="plate-glyph" rx="4" ry="2" />
-                <path v-if="item.entity.variant === 'toggleColor'" class="plate-toggle" d="M-6-5-1-8 4-5M6 5 1 8-4 5" />
-                <path v-if="item.entity.seconds" class="plate-clock" d="M0-6V0L4 2" />
-                <path v-if="item.entity.kind === 'capacity'" class="capacity-plus" d="M-5 0H5M0-4V4" />
-                <path v-if="item.runtime.broken && !item.runtime.repaired" class="plate-broken" d="M-6-6 6 6M6-6-6 6" />
-                <ellipse v-if="item.runtime.active" class="plate-light" rx="18" ry="9" />
-              </g>
-              <text v-if="showLabels && (!dense || item.runtime.active)" y="-23">{{ item.entity.label }}</text>
-              <text v-if="item.entity.requiredMembers" class="entity-sub" y="-34">{{ item.weight }}/{{ item.entity.requiredMembers }}</text>
-            </template>
-            <template v-else-if="item.entity.kind === 'door'">
-              <g class="object-visual door-visual" :transform="item.entity.orientation === 'vertical' ? 'rotate(90)' : ''">
-                <path class="door-post-side" d="M-25-18-18-22-18 5-25 9ZM18-22 25-18 25 9 18 5Z" />
-                <path class="door-post" d="M-25-18-18-22-12-18-12 4-18 8-25 4ZM18-22 25-18 31-14 31 7 25 11 18 5Z" />
-                <path class="door-cap" d="M-25-18-18-24-12-20-18-15ZM18-22 25-26 31-22 25-17Z" />
-                <g class="door-bars"><path class="door-field" d="M-12-16 18-20 18 0-12 4Z" /></g>
-              </g>
-              <text v-if="showLabels && !dense" y="-34">{{ item.entity.label }}</text>
-            </template>
-            <template v-else-if="item.entity.kind === 'portal'">
-              <g class="object-visual portal-visual">
-                <ellipse class="portal-base" cy="2" rx="23" ry="11" />
-                <ellipse class="portal-ring outer" rx="20" ry="9" /><ellipse class="portal-ring" rx="14" ry="6" /><ellipse class="portal-core" rx="8" ry="3" />
-                <path class="portal-fin" d="M-17-7-12-15-8-8M17-7 12-15 8-8" />
-              </g>
-              <text v-if="showLabels && (!dense || activeRoutes.some(route => route.label && localized(route.label) === item.entity.label))" y="-25">{{ item.entity.label }}</text>
-            </template>
-            <template v-else-if="item.entity.kind === 'goal' || item.entity.kind === 'box'">
-              <g class="object-visual chest-visual">
-                <ellipse class="object-shadow" cy="6" rx="17" ry="7" />
-                <g v-if="item.entity.kind === 'box' && item.entity.variant === 'bomb'" class="bomb-visual"><circle class="bomb-body" cy="-4" r="12" /><path class="bomb-highlight" d="M-6-10Q-2-15 4-11" /><path class="bomb-fuse" d="M5-15 9-22 14-20" /><circle v-if="item.runtime.armed" class="bomb-light" cx="14" cy="-20" r="3" /></g>
-                <template v-else><path class="box-front" d="M-13-7 0 0 0 14-13 7Z" /><path class="box-side" d="M0 0 13-7 13 7 0 14Z" />
-                <path class="box-mark" d="M-13-7 0-14 13-7 0 0Z" />
-                <path class="box-lid" d="M-13-7-10-14 0-20 10-14 13-7 0-14Z" />
-                <path class="box-band" d="M-3-12 3-12 3-2 8 0 8 8 3 10 3 2-3 5Z" />
-                <path v-if="item.entity.variant === 'hack'" class="hack-circuit" d="M-7-7 0-3 7-7M0-3V5M-4 1H4" />
-                <circle class="box-lock" cy="1" r="3" /></template>
-              </g>
-              <text v-if="showLabels && !dense" y="-29">{{ item.entity.label }}</text>
-            </template>
-            <template v-else-if="item.entity.kind === 'enemy'">
-              <g class="object-visual enemy-visual">
-                <ellipse class="object-shadow" cy="5" rx="24" ry="9" />
-                <g v-for="offset in [-11, 0, 11]" :key="offset" class="enemy-unit" :transform="`translate(${offset} ${Math.abs(offset) / 3})`">
-                  <path class="enemy-leg" d="M-6 3-9 10M6 3 9 10M-5-2-10-6M5-2 10-6" />
-                  <path class="enemy-body" d="M-7-9 0-14 7-9 6 3 0 7-6 3Z" />
-                  <path class="enemy-armor" d="M-5-8 0-11 5-8 4-3-4-3Z" /><circle class="enemy-core" cy="-5" r="2.7" />
-                </g>
-              </g>
-              <text v-if="showLabels && !dense" y="-29">{{ item.entity.label }}</text>
-            </template>
-            <template v-else-if="item.entity.kind === 'terminal'">
-              <g class="object-visual terminal-visual">
-                <ellipse class="object-shadow" cy="5" rx="15" ry="6" />
-                <path class="terminal-base" d="M-12 1 0-5 12 1 0 8Z" />
-                <path class="terminal-mark" d="M-9-18 0-23 9-18 9-3 0 2-9-3Z" />
-                <path class="terminal-screen" d="M-5-15 0-18 5-15 0-12Z" />
-                <circle class="terminal-light" cx="-3" cy="-7" r="1.5" /><circle class="terminal-light" cx="3" cy="-9" r="1.5" />
-                <path v-if="item.entity.variant === 'rotate'" class="rotate-icon" d="M-13-20Q-18-9-8-5M-13-20-16-15M-13-20-8-17M13-2Q18-13 8-17M13-2 16-7M13-2 8-5" />
-                <g v-else-if="item.entity.variant === 'dice'" class="dice-pips"><circle cx="-3" cy="-15" r="1.2" /><circle cx="3" cy="-13" r="1.2" /><circle cx="0" cy="-10" r="1.2" /></g>
-              </g>
-              <text v-if="showLabels && !dense" y="-31">{{ item.entity.label }}</text>
-            </template>
-            <template v-else-if="item.entity.kind === 'rock'">
-              <g class="object-visual rock-visual"><path class="rock-mark back" d="M-15 2-11-10-2-14 4-5 2 5-9 9Z" /><path class="rock-mark" d="M-3 5 0-12 10-16 17-5 12 8 2 12Z" /><path class="rock-facet" d="M0-12 6-3 17-5M6-3 12 8M6-3-3 5" /></g>
-              <text v-if="showLabels && !dense" y="-26">{{ item.entity.label }}</text>
-            </template>
-            <template v-else-if="item.entity.kind === 'bridge'">
-              <path class="bridge-rail" d="M-22-4 22-4M-22 4 22 4" />
-              <text v-if="showLabels && !dense" y="-19">{{ item.entity.label }}</text>
-            </template>
-            <template v-else-if="item.entity.kind === 'hazard'">
-              <path class="hazard-bolt" d="M-3-17 7-17 1-7 8-7-6 9-1-3-8-3Z" />
-            </template>
+
+    <div class="ls-map-watermark">{{ level.title }}<span>{{ level.map.width }} × {{ level.map.height }}</span></div>
+
+    <button
+      v-if="scene?.miniGrid?.length" class="ls-mini-map" type="button" title="地图缩略图 · 点击查看全图"
+      @pointerdown.stop @click.stop="setViewMode('fit')"
+    >
+      <svg :viewBox="`0 0 ${miniWidth} ${miniHeight}`" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+        <rect v-for="(cell, index) in miniCells" :key="index" :x="cell.x" :y="cell.y" width="1" height="1" rx=".13" class="mini-cell" />
+        <circle v-for="goal in miniGoals" :key="goal.id" :cx="goal.x" :cy="goal.y" r=".62" :fill="goal.color" />
+        <circle v-for="actor in miniActors" :key="actor.id" :cx="actor.x" :cy="actor.y" r=".82" :fill="actor.color" />
+        <circle v-if="miniTarget" class="mini-target" :cx="miniTarget.x" :cy="miniTarget.y" r="1.25" />
+      </svg>
+    </button>
+
+    <div v-if="legendOpen" class="ls-map-legend" @pointerdown.stop @click.stop>
+      <span><i class="legend-dot plate"></i>压板</span><span><i class="legend-dot door"></i>光幕 / 门</span>
+      <span><i class="legend-dot portal"></i>传送门 / 电梯</span><span><i class="legend-dot terminal"></i>终端</span>
+      <span><i class="legend-dot goal"></i>目标箱</span><span><i class="legend-dot enemy"></i>异构体群</span>
+      <span><i class="legend-dot actor"></i>当前角色</span><span><i class="legend-dot route"></i>当前路线</span>
+    </div>
+
+    <div v-if="loadingScene" class="ls-map-state"><span class="ls-map-spinner"></span><div><strong>正在加载游戏地图…</strong><p>读取真实地形、道具层与透视相机</p></div></div>
+    <div v-else-if="sceneError" class="ls-map-state error">
+      <AppIcon name="alert-triangle" :size="22" /><div><strong>地图场景读取失败</strong><p>{{ sceneError }}</p></div>
+    </div>
+
+    <div v-else class="ls-scene-world" :style="worldStyle">
+      <img class="scene-haze" :src="mapSrc" alt="" draggable="false" />
+      <img class="scene-terrain" :src="mapSrc" alt="" draggable="false" />
+      <img class="scene-props" :src="propsSrc" alt="" draggable="false" />
+      <canvas ref="lightCanvasRef" class="scene-lights" :width="SCENE_W" :height="SCENE_H"></canvas>
+
+      <svg class="scene-overlay" :viewBox="`0 0 ${SCENE_W} ${SCENE_H}`" :width="SCENE_W" :height="SCENE_H" aria-hidden="true">
+        <g class="scene-routes">
+          <template v-for="(route, index) in routeViews" :key="index">
+            <path class="scene-route-halo" :d="route.path" :stroke="route.color" />
+            <path
+              class="scene-route-line" :class="{ dashed: route.dashed, animated: animating, pre: route.pre }"
+              :d="route.path" :stroke="route.color" :stroke-width="route.hasTimes ? 9 : 7.5"
+            />
+            <path v-if="route.arrow" class="scene-route-arrow" :d="route.arrow" :fill="route.color" />
+            <g v-if="route.label" class="scene-route-label" :transform="`translate(${route.end.x + 24},${route.end.y - 22})`">
+              <rect x="-16" y="-17" width="32" height="34" rx="11" /><text y="1">{{ route.label }}</text>
+            </g>
+          </template>
+        </g>
+
+        <g class="scene-callouts">
+          <g
+            v-for="callout in calloutViews" :key="`${callout.key}-${callout.x}-${callout.y}`"
+            class="scene-callout" :class="callout.role" @click.stop="focusLocate(callout.key)"
+          >
+            <path class="scene-callout-halo" :d="callout.path" />
+            <path class="scene-callout-frame" :d="callout.path" />
+            <g class="scene-callout-tag" :transform="`translate(${callout.labelX},${callout.labelY})`">
+              <rect :x="-callout.width / 2" y="-16" :width="callout.width" height="32" rx="13" />
+              <text y="1">{{ callout.label }}</text>
             </g>
           </g>
         </g>
-      </g>
-      <g class="actors">
-        <g v-for="item in actorViews" :key="item.definition.id" class="actor" :class="[item.definition.kind, { asleep: item.runtime.asleep }]" :transform="`translate(${item.point.x} ${item.point.y})`" role="button" tabindex="0" :aria-label="actorDescription(item)" @click.stop="selectActor(item.definition.id)" @keydown.enter.stop="selectActor(item.definition.id)">
-          <title>{{ actorDescription(item) }}</title>
-          <g class="actor-visual">
-            <ellipse class="actor-shadow" cy="9" rx="23" ry="9" />
-            <path class="actor-platform-side" d="M-21 2 0-9 21 2 21 8 0 18-21 8Z" />
-            <path class="actor-base" d="M-21 0 0-11 21 0 0 11Z" :style="{ stroke: item.definition.color || '#40b0ff' }" />
-            <path class="actor-direction" d="M-4 7 0 11 4 7" :style="{ stroke: item.definition.color || '#40b0ff' }" />
-            <g v-if="item.definition.kind === 'robot'" class="robot-visual">
-              <g v-if="item.definition.robotType === 'transport'" class="robot-transport">
-                <path class="robot-canopy" d="M-19-8-10-19 10-19 19-8 13 4-13 4Z" />
-                <path class="robot-spokes" d="M0-19-19-8M0-19 19-8M0-19V4M-10-19-13 4M10-19 13 4M-19-8 19-8" />
-                <path class="robot-platform" d="M-14 4 0 11 14 4 0-3Z" />
-              </g>
-              <g v-else-if="item.definition.robotType === 'insulator'" class="robot-insulator">
-                <path class="robot-cage" d="M-16-13 0-23 16-13 16 2 0 12-16 2Z" />
-                <path class="robot-cage inner" d="M-9-10 0-16 9-10 9-1 0 5-9-1Z" />
-                <path class="robot-spokes" d="M0-23V-16M-16-13-9-10M16-13 9-10M-16 2-9-1M16 2 9-1M0 12V5M-16-13 0-3 16-13M-16 2 0-3 16 2" />
-                <path class="robot-bolt" d="M1-11-4-3H1L-1 3 5-6H1Z" />
-              </g>
-              <g v-else class="robot-standard">
-                <ellipse v-if="['flyingCarrier','flyingBridge'].includes(item.definition.robotType || '')" class="robot-rotor" cy="-17" rx="19" ry="6" />
-                <path class="robot-leg" d="M-8 1-11 7M8 1 11 7" />
-                <path class="robot-body" d="M-11-14 0-20 11-14 10 1 0 7-10 1Z" />
-                <path class="robot-armor" d="M-7-12 0-16 7-12 5-5-5-5Z" />
-                <path v-if="item.definition.robotType === 'flyingCarrier'" class="robot-carrier" d="M-7-11 0-15 7-11 0-7ZM-7-11V-3L0 1 7-3V-11M0-7V1" />
-                <path v-if="item.definition.robotType === 'punch'" class="robot-fists" d="M-17-8-11-12-7-8-8-1-15 0-19-4ZM17-8 11-12 7-8 8-1 15 0 19-4Z" />
-                <path v-if="item.definition.robotType === 'hack'" class="robot-antenna" d="M0-20V-27M-7-24Q0-31 7-24M-4-21Q0-25 4-21" />
-                <path v-if="item.definition.robotType === 'repair'" class="robot-repair" d="M-3-13H3V-8H8V-2H3V3H-3V-2H-8V-8H-3Z" />
-                <path v-if="['bridge','flyingBridge'].includes(item.definition.robotType || '')" class="robot-bridge" d="M-10-12H10M-10-7H10M-10-2H10M-7-14V0M0-14V0M7-14V0" />
-              </g>
-            </g>
-            <g v-else class="squad-visual">
-              <path class="squad-base" d="M-13-4 0-11 13-4 13 3 0 10-13 3Z" :style="{ stroke: item.definition.color || '#40b0ff' }" />
-              <g v-for="(offset, index) in squadOffsets" :key="index" class="squad-member" :transform="`translate(${offset[0]} ${offset[1]})`"><circle cy="-3" r="3.1" /><path class="member-body" d="M-4 4-3 0 3 0 4 4Z" /><path class="member-hair" d="M-3-3Q-3-7 0-7T3-3L1-4 0-2-2-4Z" /></g>
-              <text class="squad-count" x="13" y="-17">{{ item.runtime.members || 0 }}</text>
-            </g>
+
+        <g class="scene-hits">
+          <g v-for="hit in hitTargets" :key="hit.id" class="scene-hit" @click.stop="selectHit(hit)">
+            <circle :cx="hit.x" :cy="hit.y" :r="hit.radius" />
+            <title>{{ hit.id }} · {{ hit.label }}</title>
           </g>
-          <rect class="actor-label-bg" x="-34" y="-48" width="68" height="17" rx="8" />
-          <text class="actor-label" y="-36">{{ localized(item.definition.name) }}</text>
-          <g v-if="item.passengers.length" class="passenger-badge" transform="translate(20 -24)"><circle r="9" /><text class="passenger-count" y="4">+{{ item.passengers.length }}</text></g>
         </g>
-      </g>
-    </svg>
-    <div class="map-hint">{{ t('拖动平移，滚轮缩放；+ / − 缩放，0 适配全图') }}</div>
+
+        <g v-if="labels" class="scene-object-labels" aria-hidden="true">
+          <g v-for="hit in hitTargets" :key="hit.id" :transform="`translate(${hit.x},${hit.y - hit.f * 1.05})`">
+            <rect :x="-sceneLabelWidth(hit.id, 21) / 2" y="-15" :width="sceneLabelWidth(hit.id, 21)" height="30" rx="12" />
+            <text y="1">{{ hit.id }}</text>
+          </g>
+        </g>
+
+        <circle
+          v-if="selectedAnchor" class="scene-selection-ring" :cx="selectedAnchor.x" :cy="selectedAnchor.y"
+          :r="selectedAnchor.radius" aria-hidden="true"
+        />
+
+        <g class="scene-actors">
+          <g
+            v-for="actor in visibleActors" :key="actor.id" class="scene-actor"
+            :class="{ active: actor.active, selected: actor.selected, squad: actor.role === 'squad' }"
+            :style="{ '--actor-color': actor.color }" :data-actor-id="actor.id"
+            @click.stop="selectObject(actor.id, 'actor', actor.gridX, actor.gridY)"
+          >
+            <circle class="scene-actor-hit" :cx="actor.projected.x" :cy="actor.projected.y - actor.lift" :r="Math.max(actor.circleRadius * 1.45, actor.iconSize * .5)" />
+            <g :transform="`translate(${actor.projected.x},${actor.projected.y - actor.lift})`">
+              <template v-if="actor.role === 'squad'">
+                <circle v-if="actor.active || actor.selected" class="actor-active-ring" :r="actor.circleRadius * 1.5" />
+                <image
+                  class="actor-squad-icon" :href="actor.icon" :x="-actor.iconSize / 2" :y="-actor.iconSize / 2"
+                  :width="actor.iconSize" :height="actor.iconSize" preserveAspectRatio="xMidYMid meet"
+                />
+              </template>
+              <template v-else>
+                <circle class="actor-robot-disc" :r="actor.circleRadius" />
+                <image
+                  class="actor-robot-icon" :href="actor.icon" :x="-actor.iconSize * .36" :y="-actor.iconSize * .36"
+                  :width="actor.iconSize * .72" :height="actor.iconSize * .72" preserveAspectRatio="xMidYMid meet"
+                />
+              </template>
+              <g v-if="actor.badge" class="scene-badge" :transform="`translate(${actor.circleRadius * .95},${actor.circleRadius * .72})`">
+                <circle :r="Math.max(10, actor.circleRadius * .48)" />
+                <text y="4">{{ actor.badge }}</text>
+              </g>
+              <g v-if="actor.passengers" class="scene-passenger-badge" :transform="`translate(${-actor.circleRadius * .92},${-actor.circleRadius * .95})`">
+                <circle :r="Math.max(10, actor.circleRadius * .48)" />
+                <text y="4">{{ actor.passengers }}</text>
+              </g>
+              <g v-if="actor.boxes.length" class="scene-box-badge" :transform="`translate(${actor.circleRadius * .88},${-actor.circleRadius * 1.02})`">
+                <rect x="-28" y="-14" width="56" height="28" rx="9" />
+                <text y="4">{{ actor.boxes[0] }}</text>
+              </g>
+            </g>
+            <g v-if="labels || actor.active || actor.selected" class="scene-actor-name" :transform="`translate(${actor.projected.x},${actor.projected.y + actor.projected.f * 1.05})`">
+              <rect :x="-sceneLabelWidth(actor.name, 22) / 2" y="-16" :width="sceneLabelWidth(actor.name, 22)" height="32" rx="13" />
+              <text y="1">{{ actor.name }}</text>
+            </g>
+            <title>{{ actor.name }} · {{ actor.role === 'squad' ? `${actor.members} 人` : actor.kind }}</title>
+          </g>
+        </g>
+      </svg>
+    </div>
+
+    <div class="ls-scene-vignette" aria-hidden="true"></div>
   </div>
 </template>
 
 <style scoped>
-.sector-map-shell { position: relative; min-height: 560px; height: 100%; overflow: hidden; background: #091119; }
-.sector-map { display: block; width: 100%; height: 100%; min-height: 560px; outline: 0; touch-action: none; cursor: grab; user-select: none; }
-.sector-map.dragging { cursor: grabbing; }.sector-map:focus-visible { box-shadow: inset 0 0 0 3px var(--accent); }.map-backdrop,.map-grid { pointer-events: all; }
-.map-toolbar { position: absolute; z-index: 4; bottom: 14px; left: 14px; right: auto; display: flex; gap: 6px; align-items: center; max-width: calc(100% - 28px); flex-wrap: wrap; justify-content: flex-start; padding: 5px; border: 1px solid rgba(135,160,178,.2); border-radius: 11px; background: rgba(7,14,21,.82); backdrop-filter: blur(10px); }
-.map-tool { display: inline-flex; gap: 5px; align-items: center; justify-content: center; min-width: 32px; height: 32px; padding: 0 8px; border: 1px solid transparent; border-radius: 7px; color: #c6d2dc; background: transparent; transition: color .16s,border-color .16s,background .16s; }
-.map-tool:hover,.map-tool.active { border-color: #82979f; color: #bcefff; background: #263e48; }.map-tool:disabled { opacity: .35; cursor: not-allowed; }.map-zoom { min-width: 36px; color: #91a6b5; font: 10px var(--font-mono,monospace); text-align: center; }.text-tool { font-size: 11px; }
-.terrain { filter: drop-shadow(0 18px 20px rgba(0,0,0,.24)); }.terrain-left.floor { fill: #718189; }.terrain-right.floor { fill: #5d707a; }.terrain-top.floor { fill: url(#ls-floor-top); }
-.terrain-left.flight,.terrain-right.flight,.terrain-top.flight { display: none; }.terrain-marks { fill: none; stroke: #758086; stroke-width: .8; opacity: .52; vector-effect: non-scaling-stroke; }.terrain-sheen { fill: none; stroke: rgba(255,255,255,.4); stroke-width: .7; vector-effect: non-scaling-stroke; }
-.terrain-outline { fill: none; stroke: #858f93; stroke-width: .55; opacity: .38; vector-effect: non-scaling-stroke; }
-.wall-side.left { fill: #7e8d94; }.wall-side.right { fill: #657982; }.wall-top { fill: #e5e4e0; stroke: #a2aaac; stroke-width: 1.1; vector-effect: non-scaling-stroke; }.wall-outline { fill: none; stroke: #f8f7f3; stroke-width: .8; opacity: .75; vector-effect: non-scaling-stroke; }
-.routes { pointer-events: none; }.route-outline,.route-line { fill: none; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }.route-outline { stroke: #33464f; stroke-width: 5px; opacity: .72; }.route-line { stroke-width: 2.4px; }.route-line.jump,.route-line.rotate { stroke-dasharray: 7 6; }.route-line.flight { stroke-width: 2.8px; }.route-line.wait { stroke-dasharray: 2 6; }.route-outline.jump,.route-outline.rotate { stroke-dasharray: 7 6; }.route-target { fill: #edf8ff; stroke-width: 1.5px; vector-effect: non-scaling-stroke; }.route-target-halo { fill: none; stroke-width: 1px; opacity: .5; vector-effect: non-scaling-stroke; }
-.entity { cursor: pointer; outline: 0; }.entity-visual-scale { transform: scale(1.25); transform-origin: 0 0; }.object-visual,.actor-visual { filter: none; }.actor-visual { transform: scale(1.1); transform-origin: 0 0; }.entity:focus-visible .entity-area,.entity.selected .entity-area { stroke: #62d9ef; stroke-width: 2px; }.entity text { fill: #f3f6f7; font-size: 9px; font-weight: 600; text-anchor: middle; paint-order: stroke; stroke: #26373f; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }.entity .entity-sub { fill: #bcefff; font-size: 9px; }.object-shadow,.actor-shadow { fill: rgba(22,35,42,.22); }
-.entity-area { fill: rgba(62,78,86,.2); stroke: #dce5e8; stroke-width: 1px; vector-effect: non-scaling-stroke; }.plate .entity-area,.capacity .entity-area { fill: transparent; stroke: transparent; }.plate-base { fill: rgba(77,91,97,.3); stroke: #aeb9bd; stroke-width: 1.5px; }.plate-mark,.plate-ring-inner { fill: none; stroke: #f1f5f5; stroke-width: 2.2px; }.plate-ring-inner { stroke-width: 1.2px; }.plate-glyph { fill: none; stroke: #eef4f5; stroke-width: 1.2px; }.plate-light { fill: none; stroke: #62d9ef; stroke-width: 2px; }.plate-toggle,.plate-clock,.capacity-plus { fill: none; stroke: #263f4a; stroke-width: 1.5px; }.plate-broken { fill: none; stroke: #d85c68; stroke-width: 2px; }.plate text,.capacity text { fill: #f3f6f7; }
-.door-post-side { fill: #60727a; }.door-post { fill: #e9eeee; stroke: #a5b1b5; stroke-width: .8; }.door-cap { fill: #2b4955; }.door-field { fill: url(#ls-honeycomb); stroke: #f4ffff; stroke-width: 1px; opacity: .9; }.door.open .door-bars { opacity: .05; }.door.open .door-cap { fill: #62d9ef; }.door text { fill: #f3f6f7; }
-.portal .entity-area { fill: rgba(99,120,134,.28); stroke: #d7e2e8; }.portal-base { fill: #45545f; stroke: #b8c4cf; stroke-width: 1.5px; }.portal-ring { fill: none; stroke: #edf8ff; stroke-width: 2px; }.portal-ring.outer { stroke: #a9b8c2; stroke-width: 3px; }.portal-core { fill: #edf8ff; opacity: .85; }.portal-fin { fill: none; stroke: #d7e0e5; stroke-width: 3px; stroke-linecap: round; }
-.goal .box-mark,.box .box-mark { fill: #c8d0d1; stroke: #f2f5f5; stroke-width: 1px; }.box-front { fill: #65767c; }.box-side { fill: #475c64; }.box-lid { fill: #d7dddd; stroke: #f2f5f5; stroke-width: 1px; }.box-band { fill: #eef2f2; }.box-lock { fill: #62d9ef; stroke: #40545c; stroke-width: 1px; }.bomb-body { fill: #30363e; stroke: #d7e0e5; stroke-width: 1.5px; }.bomb-highlight { fill: none; stroke: #9da9b0; stroke-width: 2px; stroke-linecap: round; }.bomb-fuse { fill: none; stroke: #dce5e8; stroke-width: 2px; }.bomb-light { fill: #ff718e; }.hack-circuit { fill: none; stroke: #d8fbff; stroke-width: 1.5px; }.goal.final .box-mark { fill: #bcefff; stroke: #f4ffff; }.goal.final .box-lid { fill: #8db9c4; stroke: #e9fcff; }.goal.final .box-front { fill: #567680; }.goal.final .box-side { fill: #3c5963; }.goal.complete { opacity: .28; }.box .box-front { fill: #65767c; }.box .box-side { fill: #475c64; }
-.enemy .entity-area { fill: rgba(255,85,119,.18); stroke: #ff718e; }.enemy-leg { fill: none; stroke: #a4afb6; stroke-width: 3px; stroke-linecap: round; }.enemy-body { fill: #30363c; stroke: #89959e; stroke-width: 1px; }.enemy-armor { fill: #59636a; }.enemy-core { fill: #ff718e; }.enemy.complete { opacity: .25; }.enemy text { fill: #ffb0be; }
-.terminal-base { fill: #52666f; }.terminal-mark { fill: #cbd5d8; stroke: #f2f7f7; stroke-width: 1px; }.terminal-screen { fill: #62d9ef; }.terminal-light { fill: #f2f7f7; }.rotate-icon { fill: none; stroke: #334b55; stroke-width: 1.7px; stroke-linecap: round; }.dice-pips { fill: #334b55; }.terminal.active .terminal-mark { fill: #a9e8f2; stroke: #f4ffff; }
-.rock .entity-area { fill: rgba(74,76,80,.65); stroke: #8f959c; }.rock-mark { fill: #60666d; stroke: #a9b0b8; stroke-width: 1px; }.rock-mark.back { fill: #454b51; }.rock-facet { fill: none; stroke: #8e969e; stroke-width: 1px; }.bridge .entity-area { fill: url(#ls-bridge-planks); stroke: #dce5e8; }.bridge-rail { fill: none; stroke: #dce5e8; stroke-width: 1.5px; }.bridge.absent .entity-area { fill: rgba(16,25,35,.25); stroke-dasharray: 5 4; opacity: .65; }.bridge.absent .bridge-rail { opacity: 0; }.hazard .entity-area { fill: rgba(98,217,239,.16); stroke: #bcefff; stroke-dasharray: 3 2; }.hazard-bolt { fill: #e8fbff; }
-.enemy-visual { transform: scale(1.2); transform-origin: 0 0; }.rock.hard .rock-mark { fill: #3d454c; stroke: #717c85; }.box.charged .box-mark { fill: #a9f5ff; filter: url(#ls-target-glow); }.box.charged .hack-circuit { stroke: #fff; }.bridge.color-red .entity-area { fill: rgba(229,72,77,.35); }.bridge.color-blue .entity-area { fill: rgba(59,130,214,.35); }.bridge.color-green .entity-area { fill: rgba(48,164,108,.35); }.bridge.color-orange .entity-area { fill: rgba(247,107,21,.35); }.bridge.color-yellow .entity-area { fill: rgba(213,185,35,.35); }.bridge.color-purple .entity-area { fill: rgba(142,78,198,.35); }
-.plate.color-red .plate-mark,.door.color-red .door-cap { fill: #e5484d; }.plate.color-blue .plate-mark,.door.color-blue .door-cap { fill: #3b82d6; }.plate.color-green .plate-mark,.door.color-green .door-cap { fill: #30a46c; }.plate.color-orange .plate-mark,.door.color-orange .door-cap { fill: #f76b15; }.plate.color-yellow .plate-mark,.door.color-yellow .door-cap { fill: #d5b923; }.plate.color-purple .plate-mark,.door.color-purple .door-cap { fill: #8e4ec6; }.door.color-red .door-bars path { stroke: #ff7d85; }.door.color-blue .door-bars path { stroke: #75a7ff; }.door.color-green .door-bars path { stroke: #70dfa0; }.door.color-orange .door-bars path { stroke: #ffad66; }.door.color-yellow .door-bars path { stroke: #f5e768; }.door.color-purple .door-bars path { stroke: #d5a0ff; }.bridge.color-red .entity-area { stroke: #ff7d85; }.bridge.color-blue .entity-area { stroke: #75a7ff; }.bridge.color-green .entity-area { stroke: #70dfa0; }.bridge.color-orange .entity-area { stroke: #ffad66; }.bridge.color-yellow .entity-area { stroke: #f5e768; }.bridge.color-purple .entity-area { stroke: #d5a0ff; }
-.actor { cursor: pointer; outline: 0; }.actor-shadow { opacity: .7; }.actor-platform-side { fill: #1a2934; }.actor-base { fill: rgba(25,44,56,.94); stroke-width: 2px; vector-effect: non-scaling-stroke; }.actor-direction { fill: none; stroke-width: 2px; stroke-linecap: round; }.robot-leg { fill: none; stroke: #65747f; stroke-width: 3px; }.robot-body { stroke: #17222b; stroke-width: 1.5px; }.robot-armor { fill: rgba(20,30,38,.55); }.robot-rotor { fill: none; stroke: #d7e0e7; stroke-width: 2px; }.squad-base { stroke: #17222b; stroke-width: 1px; }.squad-member { fill: #f3d7c5; stroke: #2b3b46; stroke-width: .8px; }.squad-member .member-body { fill: #eef4f8; }.squad-member .member-hair { stroke: none; }.squad-member:nth-of-type(1) .member-hair { fill: #e8edf2; }.squad-member:nth-of-type(2) .member-hair { fill: #ffd166; }.squad-member:nth-of-type(3) .member-hair { fill: #c792ea; }.squad-member:nth-of-type(4) .member-hair { fill: #62d0ff; }.squad-member:nth-of-type(5) .member-hair { fill: #ff8a70; }.robot-fists { fill: #8b9097; stroke: #d5dade; stroke-width: 1px; }.robot-antenna { fill: none; stroke: #7fe7fa; stroke-width: 2px; stroke-linecap: round; }.robot-repair { fill: #d7ffe9; stroke: #287a61; stroke-width: 1px; }.robot-shield { fill: #b7d8ff; stroke: #345b8c; stroke-width: 1.2px; fill-rule: evenodd; }.robot-bridge { fill: none; stroke: #fff0ae; stroke-width: 2px; }.actor-symbol { fill: #fff; font-size: 9px; font-weight: 800; text-anchor: middle; pointer-events: none; }.squad-count { fill: #fff; font-size: 10px; font-weight: 800; paint-order: stroke; stroke: #101923; stroke-width: 3px; }.actor-label-bg { fill: rgba(7,14,21,.92); stroke: #5d7484; stroke-width: .8px; }.actor-label { fill: #fff; font-size: 10px; font-weight: 700; text-anchor: middle; pointer-events: none; }.actor:focus-visible .actor-base { stroke: #fff; stroke-width: 4px; }.actor.asleep { opacity: .45; }.passenger-badge circle { fill: #ffd166; stroke: #101923; stroke-width: 2px; }.passenger-count { fill: #101923; font-size: 10px; font-weight: 800; text-anchor: middle; }
-.robot-body { fill: #52666f; stroke: #eef4f5; stroke-width: 1.4px; }.robot-armor { fill: #263f49; }.robot-canopy,.robot-cage { fill: rgba(226,237,239,.25); stroke: #f2f7f7; stroke-width: 1.5px; }.robot-cage.inner { fill: none; stroke-width: 1px; }.robot-spokes { fill: none; stroke: #dce7e9; stroke-width: 1px; }.robot-platform { fill: #6e8188; stroke: #eef4f5; stroke-width: 1.2px; }.robot-bolt { fill: #bcefff; }.robot-carrier,.robot-bridge { fill: none; stroke: #f2f7f7; stroke-width: 1.5px; }.robot-fists { fill: #7b898e; stroke: #eef4f5; stroke-width: 1px; }.robot-antenna { stroke: #f2f7f7; }.robot-repair { fill: #eef4f5; stroke: #52666f; stroke-width: 1px; }.squad-base { fill: rgba(45,65,74,.85); stroke-width: 1.5px; }.squad-member .member-hair { fill: #e8edf2; }.squad-member .member-body { fill: #dce5e8; }.actor-label-bg { fill: rgba(25,42,50,.88); stroke: #82979f; stroke-width: .7px; }.passenger-badge circle { fill: #bcefff; }
-.map-hint { position: absolute; top: 12px; right: 12px; left: 12px; color: #8297a6; font-size: 10.5px; text-align: center; pointer-events: none; }.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
-@keyframes target-pulse { from { opacity: .25; } to { opacity: .85; } }
-@media (prefers-reduced-motion:reduce) { .route-target-halo { animation: none; }.map-tool { transition: none; } }
-@media (max-width: 768px) { .sector-map-shell,.sector-map { min-height: 470px; }.map-tool { min-width: 40px; height: 40px; }.map-zoom { display: none; }.text-tool { font-size: 11px; } }
+.ls-map-viewport { position: relative; width: 100%; height: 100%; min-height: 440px; overflow: hidden; outline: 0; cursor: grab; touch-action: none; user-select: none; background: radial-gradient(circle at 50% 45%, #15313d 0, #0c1d26 43%, #071016 100%); }
+.ls-map-viewport.dragging { cursor: grabbing; }
+.ls-scene-world { position: absolute; top: 0; left: 0; transform-origin: 0 0; will-change: transform; }
+.scene-haze { position: absolute; top: -120px; left: -160px; width: 2320px; height: 1595px; opacity: .28; filter: blur(25px) brightness(1.35); pointer-events: none; }
+.scene-terrain { position: absolute; top: 0; left: 0; width: 2000px; height: 1375px; pointer-events: none; filter: drop-shadow(0 20px 44px rgba(0,0,0,.45)); }
+.scene-props { position: absolute; top: 0; left: 0; width: 2000px; height: 1375px; pointer-events: none; filter: drop-shadow(0 8px 10px rgba(0,0,0,.25)); }
+.scene-lights { position: absolute; top: 0; left: 0; width: 2000px; height: 1375px; pointer-events: none; }
+.scene-overlay { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif; }
+.ls-scene-vignette { position: absolute; inset: 0; z-index: 3; background: radial-gradient(ellipse at 50% 48%, transparent 30%, rgba(4,14,20,.27) 62%, rgba(2,8,12,.81) 100%); pointer-events: none; }
+
+.ls-map-toolbar { position: absolute; z-index: 8; top: 10px; right: 10px; display: flex; gap: 5px; align-items: center; justify-content: flex-end; max-width: calc(100% - 20px); flex-wrap: wrap; }
+.ls-mode-switch { display: flex; gap: 2px; padding: 3px; border: 1px solid rgba(119,200,223,.22); border-radius: 11px; background: rgba(5,18,27,.82); backdrop-filter: blur(8px); }
+.ls-mode-switch button { height: 29px; padding: 0 11px; border: 0; border-radius: 8px; color: #9fc0cb; background: transparent; font-size: 11px; font-weight: 650; }
+.ls-mode-switch button:hover { color: #edfcff; }
+.ls-mode-switch button.active { color: #061a22; background: linear-gradient(135deg, #7ce7fa, #42b7ed); box-shadow: 0 2px 8px rgba(39,160,212,.3); }
+.ls-map-tool { display: inline-flex; gap: 4px; align-items: center; justify-content: center; min-width: 31px; height: 35px; padding: 0 8px; border: 1px solid rgba(119,200,223,.22); border-radius: 9px; color: #d3f0f6; background: rgba(5,18,27,.82); font-size: 10.5px; backdrop-filter: blur(8px); }
+.ls-map-tool:hover { border-color: #72d8ed; color: #fff; background: rgba(27,73,90,.9); }
+.ls-map-tool.active { border-color: #67d9ed; color: #f0fdff; background: rgba(44,143,169,.42); }
+.ls-map-zoom { min-width: 43px; color: #c7e9f1; font: 11px/1 'Cascadia Code', Consolas, monospace; text-align: center; text-shadow: 0 1px 3px #000; }
+.ls-map-watermark { position: absolute; z-index: 5; top: 13px; left: 14px; display: flex; gap: 8px; align-items: baseline; color: rgba(230,250,255,.8); font-size: 11px; font-weight: 750; letter-spacing: .12em; text-shadow: 0 2px 5px rgba(0,0,0,.65); pointer-events: none; }
+.ls-map-watermark span { color: rgba(146,207,223,.58); font: 10px 'Cascadia Code', Consolas, monospace; letter-spacing: 0; }
+
+.ls-mini-map { position: absolute; z-index: 7; top: 45px; left: 12px; width: 152px; height: 106px; padding: 7px; border: 1px solid rgba(135,211,231,.26); border-radius: 10px; background: rgba(4,16,24,.78); box-shadow: 0 8px 22px rgba(0,0,0,.25); backdrop-filter: blur(8px); cursor: pointer; }
+.ls-mini-map:hover { border-color: #70d7ec; }
+.ls-mini-map svg { display: block; width: 100%; height: 100%; }
+.mini-cell { fill: #2497cf; }
+.mini-target { fill: none; stroke: #ffd166; stroke-width: .42; }
+
+.ls-map-legend { position: absolute; z-index: 8; bottom: 12px; left: 12px; display: grid; grid-template-columns: repeat(4, auto); gap: 8px 14px; padding: 11px 13px; border: 1px solid rgba(125,207,228,.25); border-radius: 11px; color: #cae8ef; background: rgba(5,19,28,.87); font-size: 10.5px; backdrop-filter: blur(8px); }
+.ls-map-legend span { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+.legend-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 7px currentColor; }
+.legend-dot.plate { color: #fff5d6; } .legend-dot.door { color: #ff7287; } .legend-dot.portal { color: #50cfff; } .legend-dot.terminal { color: #b79aff; } .legend-dot.goal { color: #ffc55f; } .legend-dot.enemy { color: #ff506c; } .legend-dot.actor { color: #66e4ff; } .legend-dot.route { color: #8ff1c4; }
+
+.ls-map-state { position: absolute; z-index: 10; inset: 0; display: flex; gap: 13px; align-items: center; justify-content: center; padding: 22px; color: #cfeaf2; background: rgba(5,17,25,.9); font-size: 12px; text-align: left; }
+.ls-map-state strong { display: block; color: #f1fcff; font-size: 14px; }
+.ls-map-state p { margin-top: 4px; color: #8fb3c0; font-size: 11px; }
+.ls-map-spinner { width: 24px; height: 24px; flex: none; border: 3px solid rgba(128,192,210,.25); border-top-color: #62d9ef; border-radius: 50%; animation: scene-spin .8s linear infinite; }
+.ls-map-state.error { color: #ff8796; }
+
+.scene-routes { pointer-events: none; }
+.scene-route-halo { fill: none; stroke-width: 20; stroke-linecap: round; stroke-linejoin: round; opacity: .24; pointer-events: none; }
+.scene-route-line { fill: none; stroke-linecap: round; stroke-linejoin: round; opacity: .97; pointer-events: none; filter: drop-shadow(0 2px 4px rgba(0,0,0,.62)); }
+.scene-route-line.dashed { stroke-dasharray: 20 15; }
+.scene-route-line.animated { stroke-dasharray: 25 18; animation: scene-route-flow .72s linear infinite; }
+.scene-route-line.pre { opacity: .78; stroke-dasharray: 12 12; }
+.scene-route-arrow { stroke: #06151d; stroke-width: 2.5; stroke-linejoin: round; pointer-events: none; filter: drop-shadow(0 2px 3px rgba(0,0,0,.6)); }
+.scene-route-label rect { fill: #061922; stroke: #69d6ed; stroke-width: 2.5; }
+.scene-route-label text { fill: #e9fcff; font-size: 23px; font-weight: 800; text-anchor: middle; dominant-baseline: middle; }
+
+.scene-callout { pointer-events: all; cursor: pointer; }
+.scene-callout-frame { fill: rgba(255,255,255,.015); stroke-width: 4; stroke-linejoin: round; pointer-events: none; }
+.scene-callout-halo { fill: none; stroke-width: 16; stroke-linejoin: round; opacity: .18; pointer-events: none; }
+.scene-callout.start .scene-callout-frame, .scene-callout.start .scene-callout-halo { stroke: #79eeaa; }
+.scene-callout.target .scene-callout-frame, .scene-callout.target .scene-callout-halo { stroke: #ffd16f; }
+.scene-callout.target .scene-callout-frame { fill: rgba(255,196,90,.11); stroke-width: 5; animation: scene-target-pulse 1.4s ease-in-out infinite alternate; }
+.scene-callout.via .scene-callout-frame, .scene-callout.via .scene-callout-halo { stroke: #6dddf4; }
+.scene-callout.exit .scene-callout-frame, .scene-callout.exit .scene-callout-halo { stroke: #bd9cff; }
+.scene-callout-tag { pointer-events: none; }
+.scene-callout-tag rect { fill: rgba(4,18,26,.93); stroke: #6dd9ec; stroke-width: 2.4; }
+.scene-callout-tag text { fill: #f1fdff; font-size: 23px; font-weight: 750; text-anchor: middle; dominant-baseline: middle; }
+.scene-callout.start .scene-callout-tag rect { stroke: #79eeaa; }
+.scene-callout.target .scene-callout-tag rect { fill: #3c2b10; stroke: #ffd16f; }
+.scene-callout.target .scene-callout-tag text { fill: #fff0c4; }
+.scene-callout.exit .scene-callout-tag rect { stroke: #bd9cff; }
+
+.scene-hit { cursor: pointer; }
+.scene-hit circle { fill: rgba(0,0,0,.001); stroke: none; pointer-events: all; }
+.scene-object-labels { pointer-events: none; }
+.scene-object-labels rect { fill: rgba(4,18,26,.9); stroke: rgba(132,185,201,.58); stroke-width: 2; }
+.scene-object-labels text { fill: #effcff; font-size: 21px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+.scene-selection-ring { fill: none; stroke: #fff; stroke-width: 5; stroke-dasharray: 14 11; opacity: .92; pointer-events: none; filter: drop-shadow(0 0 8px rgba(255,255,255,.75)); animation: scene-spin 6s linear infinite; transform-box: fill-box; transform-origin: center; }
+
+.scene-actor { --actor-color: #70e8ff; cursor: pointer; pointer-events: all; outline: none; }
+.scene-actor-hit { fill: rgba(0,0,0,.001); stroke: none; pointer-events: all; }
+.actor-squad-icon { pointer-events: none; filter: drop-shadow(0 7px 9px rgba(0,0,0,.52)) drop-shadow(0 0 13px rgba(74,182,255,.8)); }
+.actor-robot-disc { fill: rgba(6,30,44,.93); stroke: var(--actor-color); stroke-width: 5; filter: drop-shadow(0 6px 9px rgba(0,0,0,.5)); }
+.actor-robot-icon { pointer-events: none; filter: drop-shadow(0 2px 3px rgba(0,0,0,.55)); }
+.actor-active-ring { fill: rgba(72,187,255,.12); stroke: #9cf3ff; stroke-width: 5; stroke-dasharray: 15 10; filter: drop-shadow(0 0 10px #49baff); animation: scene-spin 4s linear infinite; transform-box: fill-box; transform-origin: center; pointer-events: none; }
+.scene-actor.selected .actor-robot-disc { stroke: #fff; }
+.scene-badge circle { fill: #071a23; stroke: var(--actor-color); stroke-width: 3.2; }
+.scene-badge text { fill: #fff; font-size: 22px; font-weight: 800; text-anchor: middle; }
+.scene-passenger-badge circle { fill: #ffd166; stroke: #071a23; stroke-width: 3; }
+.scene-passenger-badge text { fill: #17252a; font-size: 21px; font-weight: 800; text-anchor: middle; }
+.scene-box-badge rect { fill: #071a23; stroke: var(--actor-color); stroke-width: 3; }
+.scene-box-badge text { fill: #effcff; font-size: 19px; font-weight: 700; text-anchor: middle; }
+.scene-actor-name { pointer-events: none; }
+.scene-actor-name rect { fill: rgba(4,18,26,.92); stroke: rgba(126,190,207,.58); stroke-width: 2; }
+.scene-actor-name text { fill: #f2fdff; font-size: 22px; font-weight: 650; text-anchor: middle; dominant-baseline: middle; }
+.scene-actor.active .scene-actor-name rect, .scene-actor.selected .scene-actor-name rect { stroke: #9cf3ff; stroke-width: 2.7; }
+
+@keyframes scene-route-flow { to { stroke-dashoffset: -43; } }
+@keyframes scene-target-pulse { from { opacity: .64; } to { opacity: 1; } }
+@keyframes scene-spin { to { transform: rotate(360deg); } }
+@media (max-width: 1450px) { .ls-map-tool.text span { display: none; } .ls-map-tool.text { padding: 0 8px; } }
+@media (max-width: 1260px) { .ls-map-toolbar { flex-wrap: wrap; } .ls-map-legend { grid-template-columns: repeat(2, auto); } }
+@media (prefers-reduced-motion: reduce) { .scene-route-line.animated, .scene-callout.target .scene-callout-frame, .actor-active-ring, .scene-selection-ring, .ls-map-spinner { animation: none !important; } }
 </style>

@@ -23,7 +23,7 @@
 | `webui/src/components/LostSectorPlayer.vue` | 帧状态、动画时间线与播放控制 |
 | `webui/src/features/lost-sector/model.ts` | 关卡 schema、稀疏补丁和导入校验 |
 | `webui/src/features/lost-sector/geometry.ts` | 等距投影、地形聚合与坐标变换 |
-| `webui/public/lost-sector/sectors/` | 48 份直接读取的静态关卡 JSON |
+| `assets/lost-sector/sectors/` | 48 份直接读取的静态关卡 JSON |
 | `dev_tools/lost_sector/import_nikkehub.py` | 公开结构数据转换与本地 JSON 生成 |
 
 ## 数据维护
@@ -45,10 +45,10 @@ python dev_tools/lost_sector/import_nikkehub.py --offline
 页面直接请求：
 
 ```text
-/app/lost-sector/sectors/<关卡 ID>.json
+/static/lost-sector/sectors/<关卡 ID>.json
 ```
 
-`webui/dist/lost-sector/sectors/` 是构建复制产物，不手工修改。地形语义必须保持：`floor` 生成平台与石块外墙，`flight` 是飞行空白区域，`void` 不绘制。
+地图与索引数据位于 `assets/lost-sector/`，由后端现有的 `/static` 静态目录提供，`webui/dist` 中不包含地图数据。地形语义必须保持：`floor` 生成平台与石块外墙，`flight` 是飞行空白区域，`void` 不绘制。
 
 ## 待办
 
