@@ -558,6 +558,7 @@ class EventStory(EventBase):
             else:
                 logger.info('Pending stage found, start pushing loop')
             grid_retry_timer = Timer(5)
+            field_click_timer = Timer(1)
             # 判断有票和组队状态
             while 1:
                 self.device.screenshot()
@@ -667,8 +668,11 @@ class EventStory(EventBase):
                     self.device.click_record_clear()
                     continue
 
-                # 点击区域跳转
-                if self.appear_then_click(FIELD_CHANGE, offset=(120, 30), interval=1):
+                # 区域跳转共用点击间隔，避免 FIELD_CHANGE 冷却时误点 FIELD_BACK。
+                if field_click_timer.reached() and self.appear_then_click_any(
+                    (FIELD_CHANGE, FIELD_BACK), offset=(120, 30)
+                ):
+                    field_click_timer.reset()
                     continue
 
                 # 回到活动主页
