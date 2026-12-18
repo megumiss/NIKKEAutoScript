@@ -94,7 +94,8 @@ const zoom = ref(1)
 const tx = ref(0)
 const ty = ref(0)
 const viewMode = ref<'game' | 'fit'>('game')
-const follow = ref(false)
+const follow = ref(true)
+const smoothCamera = ref(false)
 const labels = ref(false)
 const legendOpen = ref(false)
 const selectedId = ref('')
@@ -167,43 +168,92 @@ function updateViewportSize(): void {
   if (rect && rect.width > 1 && rect.height > 1) viewportSize.value = { width: rect.width, height: rect.height }
 }
 
+/** 按地图真实世界单位计算默认游戏视角缩放（约 52 世界单位高），避免大图默认缩成全图。 */
 function recalcBaseScale(): void {
   if (!scene.value) return
   const { width, height } = viewportSize.value
   const fitScale = Math.min(width / SCENE_W, height / SCENE_H)
-  const frameHeight = scene.value.camera?.frameHeight
-  baseScale.value = viewMode.value === 'game' && frameHeight
-    ? Math.min(width / (frameHeight * 16 / 9), height / frameHeight)
-    : fitScale
+  if (viewMode.value !== 'game') {
+    baseScale.value = fitScale
+    return
+  }
+  const centerPoint = projectGrid(scene.value, props.level.map.width / 2, props.level.map.height / 2)
+  const unitPx = Math.max(1, centerPoint.f)
+  const gameScale = Math.min(width / (74 * unitPx), height / (52 * unitPx))
+  baseScale.value = Math.max(fitScale * 1.15, Math.min(fitScale * 2.8, gameScale))
 }
 
-/** 重置为游戏校准视角或全图视角，并清理缩放和跟随状态。 */
-function resetView(disableFollow = true): void {
+/** 计算当前地图可通行格点在场景层中的包围盒，用于自动聚焦时避免边缘留出大块空白。 */
+const sceneContentBounds = computed(() => {
+  const current = scene.value
+  if (!current) return { minX: 0, maxX: SCENE_W, minY: 0, maxY: SCENE_H }
+  const cells = miniCells.value
+  if (!cells.length) return { minX: 0, maxX: SCENE_W, minY: 0, maxY: SCENE_H }
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+  for (const cell of cells) {
+    const point = projectGrid(current, cell.x, cell.y)
+    if (point.x < minX) minX = point.x
+    if (point.x > maxX) maxX = point.x
+    if (point.y < minY) minY = point.y
+    if (point.y > maxY) maxY = point.y
+  }
+  return { minX, maxX, minY, maxY }
+})
+
+/** 将自动聚焦/跟随时的平移量约束在地图内容留白范围内，减少边缘步骤的大片黑边。 */
+function clampCamera(nextTx: number, nextTy: number, scale: number): { x: number; y: number } {
+  const { width, height } = viewportSize.value
+  const { minX, maxX, minY, maxY } = sceneContentBounds.value
+  const padX = 120, topPad = 150, bottomPad = 120
+  const left = (minX - padX) * scale
+  const right = (maxX + padX) * scale
+  const top = (minY - topPad) * scale
+  const bottom = (maxY + bottomPad) * scale
+  const x = right - left <= width
+    ? (width - (left + right)) / 2
+    : Math.max(width - right, Math.min(-left, nextTx))
+  const y = bottom - top <= height
+    ? (height - (top + bottom)) / 2
+    : Math.max(height - bottom, Math.min(-top, nextTy))
+  return { x, y }
+}
+
+/** 重置为默认游戏视角或全图视角；开启跟随时自动聚焦当前步骤目标。 */
+function resetView(disableFollow = false): void {
   if (!scene.value) return
+  if (disableFollow) follow.value = false
+  smoothCamera.value = false
   recalcBaseScale()
   zoom.value = 1
-  const [centerX, centerY] = viewMode.value === 'game' && scene.value.camera?.frameHeight
+  if (viewMode.value === 'game' && follow.value && focusCurrentAction(false)) return
+  const [centerX, centerY] = viewMode.value === 'game' && scene.value.camera?.origin
     ? scene.value.camera.origin
     : [SCENE_W / 2, SCENE_H / 2]
   tx.value = viewportSize.value.width / 2 - baseScale.value * centerX
   ty.value = viewportSize.value.height / 2 - baseScale.value * centerY
-  if (disableFollow) follow.value = false
 }
 
 function setViewMode(mode: 'game' | 'fit'): void {
   viewMode.value = mode
-  resetView(true)
+  if (mode === 'fit') {
+    resetView(true)
+    return
+  }
+  smoothCamera.value = true
+  recalcBaseScale()
+  zoom.value = 1
+  if (!focusCurrentAction(true)) resetView(false)
 }
 
-/** 以屏幕锚点为缩放中心，范围限制为 45% 到 600%，与本地查看器保持一致。 */
+/** 以屏幕锚点为缩放中心，范围限制为 45% 到 600%；缩放不关闭自动跟随。 */
 function zoomBy(factor: number, anchor?: { x: number; y: number }): void {
+  smoothCamera.value = false
   const point = anchor || { x: viewportSize.value.width / 2, y: viewportSize.value.height / 2 }
   const nextZoom = Math.max(.45, Math.min(6, zoom.value * factor))
   const ratio = nextZoom / zoom.value
   tx.value = point.x - (point.x - tx.value) * ratio
   ty.value = point.y - (point.y - ty.value) * ratio
   zoom.value = nextZoom
-  follow.value = false
 }
 
 function onWheel(event: WheelEvent): void {
@@ -228,6 +278,7 @@ function onPointerMove(event: PointerEvent): void {
     gesture.captured = true
   }
   dragging.value = true
+  smoothCamera.value = false
   follow.value = false
   tx.value = gesture.tx + dx
   ty.value = gesture.ty + dy
@@ -250,18 +301,38 @@ function onViewportClick(): void {
   emit('select', { id: '', kind: '', x: 0, y: 0 })
 }
 
-/** 将指定场景坐标移到视口中心，并在需要时提高缩放以便看清对象。 */
-function focusProjectedPoint(point: ProjectedPoint, minZoom = 1.7): void {
+/** 将指定场景坐标移到视口中心；手动定位时暂停跟随并按需拉近，自动跟随时保留当前舒适缩放。 */
+function focusProjectedPoint(
+  point: ProjectedPoint,
+  minZoom = 1.15,
+  options: { keepFollow?: boolean; smooth?: boolean } = {},
+): void {
   if (!scene.value) return
-  if (minZoom > zoom.value) zoom.value = Math.min(6, minZoom)
+  const { keepFollow = false, smooth = true } = options
+  if (viewMode.value === 'fit' && !keepFollow) {
+    viewMode.value = 'game'
+    recalcBaseScale()
+    zoom.value = 1
+  }
+  smoothCamera.value = smooth
+  if (!keepFollow && minZoom > zoom.value) zoom.value = Math.min(6, minZoom)
   const scale = baseScale.value * zoom.value
-  tx.value = viewportSize.value.width / 2 - point.x * scale
-  ty.value = viewportSize.value.height / 2 - point.y * scale
-  follow.value = false
+  const clamped = clampCamera(
+    viewportSize.value.width / 2 - point.x * scale,
+    viewportSize.value.height / 2 - point.y * scale,
+    scale,
+  )
+  tx.value = clamped.x
+  ty.value = clamped.y
+  if (!keepFollow) follow.value = false
 }
 
 /** 将一组投影点形成的包围盒中心移到视口中央，供跟随步骤和聚焦区域使用。 */
-function focusProjectedBox(points: ProjectedPoint[], minZoom = 1.35): void {
+function focusProjectedBox(
+  points: ProjectedPoint[],
+  minZoom = 1,
+  options: { keepFollow?: boolean; smooth?: boolean } = {},
+): void {
   if (!points.length) return
   const xs = points.map(point => point.x), ys = points.map(point => point.y)
   const center: ProjectedPoint = {
@@ -269,7 +340,7 @@ function focusProjectedBox(points: ProjectedPoint[], minZoom = 1.35): void {
     y: (Math.min(...ys) + Math.max(...ys)) / 2,
     f: points.reduce((sum, point) => sum + point.f, 0) / points.length,
   }
-  focusProjectedPoint(center, minZoom)
+  focusProjectedPoint(center, minZoom, options)
 }
 
 let lastLevelId = ''
@@ -277,7 +348,6 @@ watch(() => props.level.id, async id => {
   if (lastLevelId === id) return
   lastLevelId = id
   selectedId.value = ''
-  follow.value = false
   zoom.value = 1
   await loadScene()
 }, { immediate: true })
@@ -286,8 +356,27 @@ watch(() => props.state, () => nextTick(renderEffects))
 watch(labels, () => nextTick(renderEffects))
 
 watch(() => props.currentStep, () => {
-  if (follow.value) nextTick(focusCurrentAction)
+  if (follow.value && viewMode.value === 'game') nextTick(() => focusCurrentAction(true))
 })
+
+watch(() => props.visualPositions, positions => {
+  if (!follow.value || viewMode.value !== 'game' || !props.animating || !scene.value) return
+  const actorId = props.activeActorId && Object.prototype.hasOwnProperty.call(positions, props.activeActorId)
+    ? props.activeActorId
+    : Object.keys(positions)[0]
+  const grid = actorId ? positions[actorId] : null
+  if (!grid) return
+  const point = projectGrid(scene.value, grid.x, grid.y)
+  const scale = baseScale.value * zoom.value
+  const target = clampCamera(
+    viewportSize.value.width / 2 - point.x * scale,
+    viewportSize.value.height / 2 - point.y * scale,
+    scale,
+  )
+  smoothCamera.value = false
+  tx.value += (target.x - tx.value) * .16
+  ty.value += (target.y - ty.value) * .16
+}, { deep: true })
 
 onMounted(() => {
   lastLevelId = props.level.id
@@ -313,7 +402,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onMapKeydown)
 })
 
-/** 地图区域聚焦时支持加减号缩放、0 复位和 G 切换游戏/全图视角。 */
+/** 地图区域聚焦时支持加减号缩放、0 复位、F 切换自动跟随和 G 切换游戏/全图视角。 */
 function onMapKeydown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
   if (target?.closest('input,textarea,select,[contenteditable]')) return
@@ -321,6 +410,7 @@ function onMapKeydown(event: KeyboardEvent): void {
   if (event.key === '+' || event.key === '=') zoomBy(1.25)
   else if (event.key === '-') zoomBy(.8)
   else if (event.key === '0') resetView()
+  else if (event.key.toLowerCase() === 'f') toggleFollow()
   else if (event.key.toLowerCase() === 'g') setViewMode(viewMode.value === 'game' ? 'fit' : 'game')
 }
 
@@ -414,16 +504,88 @@ const routeViews = computed<RouteView[]>(() => {
   })
 })
 
+/** 将标注框对齐到对象真实场景坐标与范围（兼容多格集群左上角坐标、光幕门朝向及带坐标偏移的静态机关）。 */
 function projectArea(callout: Callout): { points: ProjectedPoint[]; path: string; center: ProjectedPoint; top: number } {
   const current = scene.value!
-  const [wx, wy, wz] = gridToWorld(current, callout.x, callout.y)
-  const halfX = Math.max(1, callout.w), halfZ = Math.max(1, callout.h)
-  const points = [
-    projectWorld([wx - halfX, wy + .08, wz - halfZ], current.camera),
-    projectWorld([wx + halfX, wy + .08, wz - halfZ], current.camera),
-    projectWorld([wx + halfX, wy + .08, wz + halfZ], current.camera),
-    projectWorld([wx - halfX, wy + .08, wz + halfZ], current.camera),
-  ]
+  const rawId = (callout.key || '').split(':').pop() || ''
+  const sceneObj = rawId ? sceneObjects.value.get(rawId) : undefined
+  const map = props.level.map
+  let points: ProjectedPoint[] | null = null
+
+  // 1) 异构体群与岩石群：callout.x/y 是左上角格点，按每个实体的真实世界坐标计算精确包围盒。
+  const raptureCluster = rawId ? map.raptureClusters.find(item => item.id === rawId) : undefined
+  const rockCluster = !raptureCluster && rawId ? map.rockClusters.find(item => item.id === rawId) : undefined
+  if (raptureCluster || rockCluster) {
+    const fallbackCells = raptureCluster ? raptureCluster.blocks : rockCluster!.cells
+    const sceneCells = (raptureCluster ? sceneObj?.blocks : sceneObj?.cells) || []
+    const worlds = fallbackCells.map((cell, index) => {
+      const matched = sceneCells[index]
+      if (matched?.pos && matched.pos.length >= 3) return matched.pos
+      return gridToWorld(current, cell.x, cell.y)
+    })
+    if (worlds.length) {
+      const pad = raptureCluster ? 1.55 : 1.15
+      const minX = Math.min(...worlds.map(pos => pos[0])) - pad
+      const maxX = Math.max(...worlds.map(pos => pos[0])) + pad
+      const minZ = Math.min(...worlds.map(pos => pos[2])) - pad
+      const maxZ = Math.max(...worlds.map(pos => pos[2])) + pad
+      const wy = worlds[0][1] ?? current.ground ?? 0
+      points = [
+        projectWorld([minX, wy + .08, minZ], current.camera),
+        projectWorld([maxX, wy + .08, minZ], current.camera),
+        projectWorld([maxX, wy + .08, maxZ], current.camera),
+        projectWorld([minX, wy + .08, maxZ], current.camera),
+      ]
+    }
+  }
+
+  // 2) 光幕门：按门真实中心坐标与朝向轴绘制矩形框，与 renderEffects 中的门体完全重合。
+  if (!points && rawId) {
+    const door = map.doors.find(item => item.id === rawId)
+    if (door) {
+      const world = sceneObjectWorld(current, sceneObj, door.x, door.y)
+      const axis = sceneObj?.axis || (door.orientation === 'horizontal' ? [1, 0, 0] : [0, 0, -1])
+      const len = Math.hypot(axis[0] || 0, axis[2] || 0) || 1
+      const ax = (axis[0] || 0) / len, az = (axis[2] || 0) / len
+      const px = -az, pz = ax
+      const halfLen = 2.75, halfThick = 1.15, wy = (world[1] ?? 0) + .08
+      const at = (u: number, v: number): ProjectedPoint => projectWorld(
+        [world[0] + ax * u + px * v, wy, world[2] + az * u + pz * v],
+        current.camera,
+      )
+      points = [at(-halfLen, -halfThick), at(halfLen, -halfThick), at(halfLen, halfThick), at(-halfLen, halfThick)]
+    }
+  }
+
+  // 3) 单点静态机关与未移动的可搬运箱：优先对齐 sceneObj.pos，大踏板按真实半径放大框体。
+  if (!points) {
+    const plate = rawId ? map.plates.find(item => item.id === rawId) : undefined
+    const staticItem = plate
+      || (rawId ? map.goals.find(item => item.id === rawId) : undefined)
+      || (rawId ? map.portals.find(item => item.id === rawId) : undefined)
+      || (rawId ? map.terminals.find(item => item.id === rawId) : undefined)
+      || (rawId ? map.capacityPads.find(item => item.id === rawId) : undefined)
+      || (rawId ? map.hardRocks.find(item => item.id === rawId) : undefined)
+    const movableBox = !staticItem && rawId
+      ? (map.carryBoxes.find(item => item.id === rawId)
+        || map.hackBoxes.find(item => item.id === rawId)
+        || map.bombBoxes.find(item => item.id === rawId))
+      : undefined
+    const useScenePos = Boolean(staticItem) || (Boolean(movableBox) && movableBox!.x === callout.x && movableBox!.y === callout.y)
+    const [wx, wy, wz] = useScenePos
+      ? sceneObjectWorld(current, sceneObj, callout.x, callout.y)
+      : gridToWorld(current, callout.x, callout.y)
+    const isLargePlate = Boolean(plate && sceneObj?.large === true)
+    const halfX = isLargePlate ? 3.2 : Math.max(1.35, callout.w)
+    const halfZ = isLargePlate ? 3.2 : Math.max(1.35, callout.h)
+    points = [
+      projectWorld([wx - halfX, wy + .08, wz - halfZ], current.camera),
+      projectWorld([wx + halfX, wy + .08, wz - halfZ], current.camera),
+      projectWorld([wx + halfX, wy + .08, wz + halfZ], current.camera),
+      projectWorld([wx - halfX, wy + .08, wz + halfZ], current.camera),
+    ]
+  }
+
   const center = {
     x: points.reduce((sum, point) => sum + point.x, 0) / points.length,
     y: points.reduce((sum, point) => sum + point.y, 0) / points.length,
@@ -599,7 +761,7 @@ function focusObjectId(id: string, emitSelection = true): boolean {
   const hit = hitTargets.value.find(item => item.id === id)
   if (hit) {
     if (emitSelection) selectObject(hit.id, hit.kind, hit.gridX, hit.gridY)
-    focusProjectedPoint({ x: hit.x, y: hit.y, f: hit.f }, 1.7)
+    focusProjectedPoint({ x: hit.x, y: hit.y, f: hit.f }, 1.15)
     return true
   }
   const definition = resolveDefinition(id)
@@ -607,7 +769,7 @@ function focusObjectId(id: string, emitSelection = true): boolean {
   const projection = projectObjectPoint(id, definition.gridX, definition.gridY)?.point
   if (!projection) return false
   if (emitSelection) selectObject(id, definition.kind, definition.gridX, definition.gridY)
-  focusProjectedPoint(projection, 1.7)
+  focusProjectedPoint(projection, 1.15)
   return true
 }
 
@@ -621,7 +783,7 @@ function focusLocate(locate?: string): void {
 }
 
 function focusCallout(callout: CalloutView): void {
-  focusProjectedPoint(callout.center, 1.45)
+  focusProjectedPoint(callout.center, 1.05)
 }
 
 /** 聚焦指定实际角色并同步通知播放器打开对象检查器。 */
@@ -629,23 +791,40 @@ function focusActor(actorId: string): void {
   const actor = actorViews.value.find(item => item.id === actorId)
   if (!actor) return
   selectObject(actor.id, 'actor', actor.gridX, actor.gridY)
-  focusProjectedPoint({ x: actor.projected.x, y: actor.projected.y - actor.lift, f: actor.projected.f }, 1.7)
+  focusProjectedPoint({ x: actor.projected.x, y: actor.projected.y - actor.lift, f: actor.projected.f }, 1.15)
 }
 
-/** 把当前步骤目标框或路线包围盒移到视口中央，供跟随开关和自动播放使用。 */
-function focusCurrentAction(): void {
-  const target = [...calloutViews.value].reverse().find(item => item.role !== 'start')
-  if (target) {
-    focusProjectedPoint(target.center, 1.35)
-    return
+/** 将当前步骤的活动路线、目标或当前行动单位移到视口中央，供自动跟随与初始定位使用。 */
+function focusCurrentAction(smooth = true): boolean {
+  const solidRoutePoints = routeViews.value.filter(route => !route.dashed).flatMap(route => route.points)
+  const targetPoints = calloutViews.value.map(item => item.center)
+  const focusPoints = [...solidRoutePoints, ...targetPoints]
+  if (focusPoints.length) {
+    focusProjectedBox(focusPoints, 1, { keepFollow: true, smooth })
+    return true
   }
-  const points = routeViews.value.flatMap(route => route.points)
-  if (points.length) focusProjectedBox(points, 1.25)
+  const allRoutePoints = routeViews.value.flatMap(route => route.points)
+  if (allRoutePoints.length) {
+    focusProjectedBox(allRoutePoints, 1, { keepFollow: true, smooth })
+    return true
+  }
+  const activeActor = actorViews.value.find(actor => actor.id === props.activeActorId) || visibleActors.value[0]
+  if (activeActor) {
+    focusProjectedPoint(activeActor.projected, 1, { keepFollow: true, smooth })
+    return true
+  }
+  return false
 }
 
 function toggleFollow(): void {
   follow.value = !follow.value
-  if (follow.value) focusCurrentAction()
+  if (!follow.value) return
+  if (viewMode.value !== 'game') {
+    viewMode.value = 'game'
+    recalcBaseScale()
+    zoom.value = 1
+  }
+  focusCurrentAction(true)
 }
 
 function clearSelection(): void {
@@ -1120,6 +1299,10 @@ function renderEffects(): void {
       <button class="ls-map-tool" type="button" aria-label="缩小" title="缩小" @click="zoomBy(.8)"><AppIcon name="minus" :size="14" /></button>
       <span class="ls-map-zoom">{{ zoomText }}</span>
       <button class="ls-map-tool" type="button" aria-label="放大" title="放大" @click="zoomBy(1.25)"><AppIcon name="plus" :size="14" /></button>
+      <button
+        class="ls-map-tool follow-toggle" :class="{ active: follow }" type="button"
+        title="视角自动跟随当前步骤 (F)" :aria-pressed="follow" @click="toggleFollow"
+      ><i class="follow-dot" aria-hidden="true"></i><span>自动跟随</span></button>
       <button class="ls-map-tool text" type="button" title="复位视角 (0)" @click="resetView()"><AppIcon name="refresh" :size="13" /><span>复位</span></button>
       <button class="ls-map-tool text" :class="{ active: labels }" type="button" title="显示对象编号" @click="labels = !labels"><AppIcon name="book" :size="13" /><span>标签</span></button>
       <button class="ls-map-tool text" :class="{ active: legendOpen }" type="button" title="打开图例" @click="legendOpen = !legendOpen"><AppIcon name="layers" :size="13" /><span>图例</span></button>
@@ -1151,7 +1334,7 @@ function renderEffects(): void {
       <AppIcon name="alert-triangle" :size="22" /><div><strong>地图场景读取失败</strong><p>{{ sceneError }}</p></div>
     </div>
 
-    <div v-else class="ls-scene-world" :style="worldStyle">
+    <div v-else class="ls-scene-world" :class="{ smooth: smoothCamera && !dragging && !animating }" :style="worldStyle">
       <img class="scene-haze" :src="mapSrc" alt="" draggable="false" />
       <img class="scene-terrain" :src="mapSrc" alt="" draggable="false" />
       <img class="scene-props" :src="propsSrc" alt="" draggable="false" />
@@ -1259,6 +1442,7 @@ function renderEffects(): void {
 .ls-map-viewport { position: relative; width: 100%; height: 100%; min-height: 440px; overflow: hidden; outline: 0; cursor: grab; touch-action: none; user-select: none; background: radial-gradient(circle at 50% 45%, #15313d 0, #0c1d26 43%, #071016 100%); }
 .ls-map-viewport.dragging { cursor: grabbing; }
 .ls-scene-world { position: absolute; top: 0; left: 0; transform-origin: 0 0; will-change: transform; }
+.ls-scene-world.smooth { transition: transform .3s cubic-bezier(.22, 1, .36, 1); }
 .scene-haze { position: absolute; top: -120px; left: -160px; width: 2320px; height: 1595px; opacity: .28; filter: blur(25px) brightness(1.35); pointer-events: none; }
 .scene-terrain { position: absolute; top: 0; left: 0; width: 2000px; height: 1375px; pointer-events: none; filter: drop-shadow(0 20px 44px rgba(0,0,0,.45)); }
 .scene-props { position: absolute; top: 0; left: 0; width: 2000px; height: 1375px; pointer-events: none; filter: drop-shadow(0 8px 10px rgba(0,0,0,.25)); }
@@ -1274,6 +1458,9 @@ function renderEffects(): void {
 .ls-map-tool { display: inline-flex; gap: 4px; align-items: center; justify-content: center; min-width: 31px; height: 35px; padding: 0 8px; border: 1px solid rgba(119,200,223,.22); border-radius: 9px; color: #d3f0f6; background: rgba(5,18,27,.82); font-size: 10.5px; backdrop-filter: blur(8px); }
 .ls-map-tool:hover { border-color: #72d8ed; color: #fff; background: rgba(27,73,90,.9); }
 .ls-map-tool.active { border-color: #67d9ed; color: #f0fdff; background: rgba(44,143,169,.42); }
+.ls-map-tool.follow-toggle { gap: 6px; padding: 0 10px; font-size: 11px; font-weight: 600; }
+.ls-map-tool.follow-toggle .follow-dot { width: 7px; height: 7px; border-radius: 50%; background: rgba(159,192,203,.5); transition: background .18s, box-shadow .18s; }
+.ls-map-tool.follow-toggle.active .follow-dot { background: #5cf2be; box-shadow: 0 0 8px rgba(92,242,190,.9); }
 .ls-map-zoom { min-width: 43px; color: #c7e9f1; font: 11px/1 'Cascadia Code', Consolas, monospace; text-align: center; text-shadow: 0 1px 3px #000; }
 .ls-map-watermark { position: absolute; z-index: 5; top: 13px; left: 14px; display: flex; gap: 8px; align-items: baseline; color: rgba(230,250,255,.8); font-size: 11px; font-weight: 750; letter-spacing: .12em; text-shadow: 0 2px 5px rgba(0,0,0,.65); pointer-events: none; }
 .ls-map-watermark span { color: rgba(146,207,223,.58); font: 10px 'Cascadia Code', Consolas, monospace; letter-spacing: 0; }
@@ -1349,7 +1536,6 @@ function renderEffects(): void {
 @keyframes scene-route-flow { to { stroke-dashoffset: -43; } }
 @keyframes scene-target-pulse { from { opacity: .64; } to { opacity: 1; } }
 @keyframes scene-spin { to { transform: rotate(360deg); } }
-@media (max-width: 1450px) { .ls-map-tool.text > span:not(.app-icon) { display: none; } .ls-map-tool.text { padding: 0 8px; } }
-@media (max-width: 1260px) { .ls-map-toolbar { flex-wrap: wrap; } .ls-map-legend { grid-template-columns: repeat(2, auto); } }
+@media (max-width: 1260px) { .ls-map-tool.text > span:not(.app-icon) { display: none; } .ls-map-tool.text { padding: 0 8px; } .ls-map-toolbar { flex-wrap: wrap; } .ls-map-legend { grid-template-columns: repeat(2, auto); } }
 @media (prefers-reduced-motion: reduce) { .scene-route-line.animated, .scene-callout.target .scene-callout-frame, .actor-active-ring, .scene-selection-ring, .ls-map-spinner { animation: none !important; } }
 </style>
