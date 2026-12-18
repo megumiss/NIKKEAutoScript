@@ -16,9 +16,10 @@ export interface SceneObject {
   buttonX?: number
   buttonY?: number
   pos?: number[]
+  rot?: number
   axis?: number[]
-  blocks?: Array<{ x?: number; y?: number; pos?: number[] }>
-  cells?: Array<{ x?: number; y?: number; pos?: number[] }>
+  blocks?: Array<{ x?: number; y?: number; pos?: number[]; boss?: boolean }>
+  cells?: Array<{ x?: number; y?: number; pos?: number[]; rot?: number }>
   presentCells?: Array<{ x?: number; y?: number }>
   absentCells?: Array<{ x?: number; y?: number }>
   kind?: string
@@ -26,7 +27,7 @@ export interface SceneObject {
   initialColor?: string
   large?: boolean
   requiredMembers?: number
-  timed?: { seconds?: number; color?: string }
+  timed?: boolean | { seconds?: number; color?: string }
   rotate?: { bridges: Array<{ area: { x: number; y: number; size: number }; cells: Array<{ x: number; y: number }> }>; direction?: string }
   dice?: { area: { x: number; y: number; w: number; h: number }; dice: Array<{ x?: number; y?: number; pos?: number[]; faces: Record<string, string> }>; tiles: Array<{ x?: number; y?: number; color?: string; order?: number }> }
   mechanism?: Record<string, unknown>

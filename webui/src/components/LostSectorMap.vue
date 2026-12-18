@@ -47,7 +47,7 @@ const SCENE_W = SCENE_WIDTH
 const SCENE_H = SCENE_HEIGHT
 const COLORS: Record<string, string> = {
   blue: '#48bbff', red: '#ff696e', plain: '#abecff', green: '#6df1ad', yellow: '#ffe577',
-  orange: '#ffac56', indigo: '#939eff', violet: '#d590ff', cyan: '#62e3ff', white: '#fff7df',
+  orange: '#ffac56', indigo: '#939eff', violet: '#d590ff', purple: '#d590ff', cyan: '#62e3ff', white: '#fff7df',
 }
 const TRACK_COLORS = ['#72ebff', '#9df08d', '#ffd36f', '#d5abff']
 const ACTOR_ICONS: Record<string, string> = {
@@ -62,6 +62,20 @@ const PLATE_ICONS: Record<string, string> = {
 const FX_ICON_NAMES = [
   'fx_io_button_down', 'fx_io_button_timed', 'fx_io_button_assistsuqad', 'icn_assist_squad_hexahedron',
   'icn_squadplus', 'icn_assist_hacking', 'icn_questionmark', 'icn_quiz_mark',
+]
+const PLATE_SPRITE_COLORS = ['plain', 'red', 'blue', 'green', 'orange', 'yellow', 'purple', 'cyan'] as const
+const LARGE_PLATE_SPRITE_COLORS = ['plain', 'down', 'red', 'blue', 'green', 'orange', 'yellow', 'purple', 'cyan'] as const
+const DYNAMIC_SPRITE_NAMES = [
+  'portal_open', 'portal_close',
+  'carry_box',
+  'hack_normal_idle', 'hack_normal_open',
+  'hack_timed_idle', 'hack_timed_open',
+  'bomb_idle', 'bomb_on',
+  'rapture_normal', 'rapture_boss',
+  ...['crate_normal_close', 'crate_normal_open', 'crate_final_close', 'crate_final_open', 'rock', 'hard_rock']
+    .flatMap(base => [0, 90, 180, 270].map(deg => `${base}_${deg}`)),
+  ...PLATE_SPRITE_COLORS.flatMap(color => [`btn_${color}_off`, `btn_${color}_on`]),
+  ...LARGE_PLATE_SPRITE_COLORS.flatMap(color => [`lbtn_${color}_off`, `lbtn_${color}_on`]),
 ]
 const KIND_LABELS: Record<string, string> = {
   actor: '角色', plate: '踏板', door: '门', portal: '传送门', terminal: '控制台', bridge: '动态桥',
@@ -102,13 +116,20 @@ const worldStyle = computed(() => ({
 }))
 const zoomText = computed(() => `${Math.round(zoom.value * 100)}%`)
 
-/** 预加载动态光效画布所需的实际游戏图标；加载完成后重绘灯光层。 */
+/** 预加载动态光效画布所需的实际游戏图标与动态 3D 贴图；加载完成后重绘灯光层。 */
 function ensureIcons(): void {
   for (const name of FX_ICON_NAMES) {
     if (iconImages[name]) continue
     const image = new Image()
     image.onload = () => renderEffects()
     image.src = `/static/lost-sector/icons/${name}.png`
+    iconImages[name] = image
+  }
+  for (const name of DYNAMIC_SPRITE_NAMES) {
+    if (iconImages[name]) continue
+    const image = new Image()
+    image.onload = () => renderEffects()
+    image.src = `/static/lost-sector/sprites/${name}.webp`
     iconImages[name] = image
   }
 }
@@ -128,6 +149,7 @@ async function loadScene(): Promise<void> {
     }
     if (props.level.id !== id) return
     scene.value = data
+    loadingScene.value = false
     ensureIcons()
     await nextTick()
     updateViewportSize()
@@ -334,8 +356,8 @@ function projectObjectPoint(id: string, fallbackX = 0, fallbackY = 0): { point: 
   return { point: projectWorld(sceneObjectWorld(current, object, fallbackX, fallbackY), current.camera), object }
 }
 
-function sceneLabelWidth(text: string, fontSize = 22): number {
-  return Math.max(44, Array.from(text).reduce((sum, char) => sum + (char.charCodeAt(0) > 255 ? fontSize : fontSize * .62), 0) + 20)
+function sceneLabelWidth(text: string, fontSize = 15): number {
+  return Math.max(30, Array.from(text).reduce((sum, char) => sum + (char.charCodeAt(0) > 255 ? fontSize : fontSize * .62), 0) + 14)
 }
 
 const actorColor = (actorId?: string): string => props.level.actors.find(actor => actor.id === actorId)?.color || '#70e8ff'
@@ -415,13 +437,15 @@ function projectArea(callout: Callout): { points: ProjectedPoint[]; path: string
 
 const calloutViews = computed<CalloutView[]>(() => {
   if (!scene.value) return []
-  return props.callouts.map(callout => {
-    const projected = projectArea(callout)
-    return {
-      ...callout, path: projected.path, center: projected.center,
-      labelX: projected.center.x, labelY: projected.top - 28, width: sceneLabelWidth(callout.label || callout.key, 22),
-    }
-  })
+  return props.callouts
+    .filter(callout => callout.role !== 'start')
+    .map(callout => {
+      const projected = projectArea(callout)
+      return {
+        ...callout, path: projected.path, center: projected.center,
+        labelX: projected.center.x, labelY: projected.top - 16, width: sceneLabelWidth(callout.label || callout.key, 15),
+      }
+    })
 })
 
 function boxProjection(family: 'bomb' | 'hack' | 'carry', id: string, fallback: GridPoint): ProjectedPoint | null {
@@ -430,7 +454,11 @@ function boxProjection(family: 'bomb' | 'hack' | 'carry', id: string, fallback: 
   const runtimeMap = family === 'bomb' ? props.state.bombBoxPositions : family === 'hack' ? props.state.hackBoxPositions : props.state.carryBoxPositions
   if (Object.prototype.hasOwnProperty.call(runtimeMap || {}, id)) {
     const position = runtimeMap[id]
-    return position ? projectGrid(current, position.x, position.y) : null
+    if (!position) return null
+    if (position.x === fallback.x && position.y === fallback.y) {
+      return projectObjectPoint(id, fallback.x, fallback.y)?.point || projectGrid(current, position.x, position.y)
+    }
+    return projectGrid(current, position.x, position.y)
   }
   return projectObjectPoint(id, fallback.x, fallback.y)?.point || null
 }
@@ -699,6 +727,40 @@ function canvasSticker(ctx: CanvasRenderingContext2D, name: string, x: number, y
   ctx.drawImage(image, x - width / 2, y - height / 2, width, height)
 }
 
+function normalizeSpriteColor(raw?: string): string {
+  if (!raw) return 'plain'
+  if (raw === 'violet') return 'purple'
+  if (raw === 'indigo') return 'cyan'
+  return (PLATE_SPRITE_COLORS as readonly string[]).includes(raw) ? raw : 'plain'
+}
+
+/** 根据踏板尺寸、类型、实时颜色与踩踏状态选择对应的 3D 贴图名。 */
+function plateSpriteName(
+  plate: LevelDefinition['map']['plates'][number],
+  large: boolean,
+  sceneKind: string,
+  active: boolean,
+  broken: boolean,
+): string {
+  const stateKey = active && !broken ? 'on' : 'off'
+  let colorKey = 'plain'
+  if (plate.kind === 'toggleColor') {
+    colorKey = normalizeSpriteColor(props.state.colorStates[plate.id] ?? plate.initialColor)
+  } else if (plate.timed?.color) {
+    colorKey = normalizeSpriteColor(plate.timed.color)
+  } else if (large && sceneKind === 'hold') {
+    colorKey = 'down'
+  }
+  return `${large ? 'lbtn' : 'btn'}_${colorKey}_${stateKey}`
+}
+
+function canvasSprite(ctx: CanvasRenderingContext2D, name: string, point: ProjectedPoint, worldUnits: number): void {
+  const image = iconImages[name]
+  if (!image?.complete || !image.naturalWidth) return
+  const drawSize = worldUnits * point.f
+  ctx.drawImage(image, point.x - drawSize * .5, point.y - drawSize * .62, drawSize, drawSize)
+}
+
 function canvasCell(
   ctx: CanvasRenderingContext2D,
   object: SceneObject,
@@ -717,6 +779,29 @@ function canvasCell(
   ctx.restore()
 }
 
+/** 绘制未破坏的岩石群与硬岩 3D 贴图，破坏后直接不绘制以呈现纯地形底图。 */
+function renderRocks(ctx: CanvasRenderingContext2D, current: SceneDefinition): void {
+  const broken = new Set(props.state.rocksBroken)
+  const snapRot = (raw?: number): number => (((Math.round(Number(raw ?? 0) / 90) * 90) % 360) + 360) % 360
+  for (const cluster of props.level.map.rockClusters) {
+    if (broken.has(cluster.id)) continue
+    const sceneRock = sceneObjects.value.get(cluster.id)
+    const realCells = (sceneRock?.cells || []) as Array<{ pos?: number[]; x?: number; y?: number; rot?: number }>
+    cluster.cells.forEach((cell, index) => {
+      const matched = realCells[index]
+      const world = matched?.pos?.length ? matched.pos : gridToWorld(current, cell.x, cell.y)
+      const projected = projectWorld(world, current.camera)
+      canvasSprite(ctx, `rock_${snapRot(matched?.rot)}`, projected, 5)
+    })
+  }
+  for (const rock of props.level.map.hardRocks) {
+    if (broken.has(rock.id)) continue
+    const resolved = projectObjectPoint(rock.id, rock.x, rock.y)
+    if (!resolved) continue
+    canvasSprite(ctx, `hard_rock_${snapRot(resolved.object?.rot)}`, resolved.point, 8)
+  }
+}
+
 /** 在 2000×1375 光照画布上重绘门、踏板、桥、终端、目标与障碍的真实游戏风格动态效果。 */
 function renderEffects(): void {
   const canvas = lightCanvasRef.value
@@ -726,6 +811,7 @@ function renderEffects(): void {
   if (!ctx) return
   ctx.clearRect(0, 0, SCENE_W, SCENE_H)
   const cam = current.camera
+  renderRocks(ctx, current)
   const project = (pos: number[]): ProjectedPoint => projectWorld(pos, cam)
   const gridPoint = (x: number, y: number): ProjectedPoint => projectGrid(current, x, y)
 
@@ -749,7 +835,7 @@ function renderEffects(): void {
     const world = sceneObjectWorld(current, sceneDoor, door.x, door.y)
     const axis = sceneDoor?.axis || (door.orientation === 'horizontal' ? [1, 0, 0] : [0, 0, -1])
     const projected = project(world)
-    const color = COLORS[door.kind] || COLORS.plain
+    const color = COLORS[door.timedColor || door.kind] || COLORS.plain
     const at = (u: number, v: number): ProjectedPoint => project([
       world[0] + axis[0] * u, world[1] + v, world[2] + axis[2] * u,
     ])
@@ -777,7 +863,7 @@ function renderEffects(): void {
     ctx.restore()
   }
 
-  // 踏板：状态环、人数需求与游戏原版压板图标贴花。
+  // 踏板：按尺寸、真实配色与按下/未按下状态绘制 3D 踏板贴图，并叠加人数需求与压板图标贴花。
   for (const plate of props.level.map.plates) {
     const scenePlate = sceneObjects.value.get(plate.id)
     const world = sceneObjectWorld(current, scenePlate, plate.x, plate.y)
@@ -786,6 +872,12 @@ function renderEffects(): void {
     const sceneKind = String(scenePlate?.kind || plate.kind)
     const active = isPlateActive(props.level, props.state, plate)
     const broken = isPlateBroken(props.state, plate)
+    const sprite = plateSpriteName(plate, large, sceneKind, active, broken)
+    ctx.save()
+    if (broken) ctx.globalAlpha = .58
+    canvasSprite(ctx, sprite, projected, large ? 10 : 5)
+    ctx.restore()
+
     const color = active
       ? '#65ffe2'
       : plate.kind === 'toggleColor'
@@ -793,15 +885,15 @@ function renderEffects(): void {
         : plate.timed?.color ? COLORS[plate.timed.color] || '#baf5ff' : '#fffef4'
     const radius = projected.f * (large ? 2.12 : 1.05)
     const center = { x: projected.x, y: projected.y - .2 * projected.f }
-    canvasGlow(ctx, projected.x, projected.y, radius * 2.3, color, .23)
+    canvasGlow(ctx, projected.x, projected.y, radius * 2.1, color, active ? .32 : .18)
     ctx.save()
     ctx.shadowColor = color
     ctx.shadowBlur = 10
     const hasDecal = sceneKind === 'hold' || sceneKind === 'timed' || sceneKind === 'assist' || Boolean(plate.timed)
-    if (!large) canvasRing(ctx, center, radius, color, hasDecal ? null : `${color}55`, Math.max(1.4, projected.f * .12))
-    else if (active) canvasRing(ctx, center, radius * 1.28, color, `${color}45`, 3)
+    if (!large) canvasRing(ctx, center, radius, color, hasDecal ? null : `${color}38`, Math.max(1.4, projected.f * .11))
+    else if (active) canvasRing(ctx, center, radius * 1.28, color, `${color}38`, 3)
     if (plate.requiredMembers || broken) {
-      canvasLabel(ctx, projected.x, projected.y + radius * .92, broken ? '×' : String(plate.requiredMembers), broken ? '#ff8c99' : color, 24)
+      canvasLabel(ctx, projected.x, projected.y + radius * .92, broken ? '×' : String(plate.requiredMembers), broken ? '#ff8c99' : color, 17)
     }
     ctx.restore()
 
@@ -809,7 +901,7 @@ function renderEffects(): void {
       : plate.timed || sceneKind === 'timed' ? PLATE_ICONS.timed
         : sceneKind === 'hold' ? PLATE_ICONS.hold : ''
     if (icon && !(large && sceneKind === 'hold')) {
-      const y = world[1] + (large ? .53 : .25)
+      const y = world[1] + (large ? (active ? .4 : .53) : (active ? .14 : .25))
       const p = project([world[0], y, world[2]])
       const u = project([world[0] + 1, y, world[2]])
       const v = project([world[0], y, world[2] - 1])
@@ -824,68 +916,82 @@ function renderEffects(): void {
     }
   }
 
-  // 成对电梯按运行时方向区分入口与出口，普通传送门保留蓝色光环。
+  // 成对电梯按开闭状态切换真实 3D 贴图（入口开启、出口关闭），双向传送门保持开启。
   for (const portal of props.level.map.portals) {
     const projected = projectObjectPoint(portal.id, portal.x, portal.y)?.point
     if (!projected) continue
     const info = portalStateInfo(props.level, props.state, portal.id)
-    const center = { x: projected.x, y: projected.y - projected.f * .58 }
-    const radius = projected.f * 1.52
-    if (!info || info.portalType !== 1) {
-      const color = info?.portalType === 2 && info.role === 'exit' ? '#b58cff' : '#29adff'
-      canvasGlow(ctx, center.x, center.y, projected.f * 3.8, color, .5)
-      canvasRing(ctx, center, radius, '#d8fbff', `${color}55`, 2.8, info?.portalType === 2 && info.role === 'exit' ? [10, 8] : undefined)
-      if (labels && info) canvasLabel(
-        ctx, projected.x, projected.y + projected.f * 1.75,
-        info.role === 'both' ? `双向 ↔ ${info.targetId}` : info.role === 'entry' ? `入口 → ${info.targetId}` : `出口 ← ${info.targetId}`, '#c9f5ff', 20,
-      )
-      continue
-    }
-    const isEntry = info.role === 'entry'
-    const color = isEntry ? '#61ffe0' : '#ffbe6b'
-    canvasGlow(ctx, center.x, center.y, projected.f * (isEntry ? 4.3 : 3.3), color, isEntry ? .6 : .32)
-    canvasRing(ctx, center, radius, isEntry ? '#effffb' : color, `${color}${isEntry ? '55' : '38'}`, isEntry ? 3.2 : 2.4, isEntry ? undefined : [10, 8])
-    if (isEntry) canvasRing(ctx, center, radius * 1.22, '#61ffe0aa', null, 2)
-    canvasLabel(
-      ctx, projected.x, projected.y + projected.f * 1.75,
-      isEntry ? `入口 → ${info.targetId}` : `出口 ← ${info.targetId}`,
-      isEntry ? '#b8fff2' : '#ffd8a3', Math.max(16, Math.min(22, projected.f * 1.05)),
-    )
+    const isOpen = !info || info.portalType === 0 || info.role === 'both' || info.role === 'entry'
+    const center = { x: projected.x, y: projected.y - projected.f * .42 }
+    const color = !info || info.portalType !== 1
+      ? (info?.portalType === 2 && info.role === 'exit' ? '#b58cff' : '#29adff')
+      : (isOpen ? '#61ffe0' : '#ffbe6b')
+    canvasSprite(ctx, isOpen ? 'portal_open' : 'portal_close', projected, 8)
+    canvasGlow(ctx, center.x, center.y, projected.f * (isOpen ? 2.1 : 1.7), color, isOpen ? .14 : .08)
   }
 
-  // 目标箱的模型已由道具层渲染，这里只叠加收集状态，避免重复贴图。
+  // 目标箱按收集状态与场景真实朝向切换 3D 关闭/开启贴图。
   for (const goal of props.level.map.goals) {
-    const projected = projectObjectPoint(goal.id, goal.x, goal.y)?.point
-    if (!projected) continue
+    const resolved = projectObjectPoint(goal.id, goal.x, goal.y)
+    if (!resolved) continue
+    const projected = resolved.point
     const collected = props.state.boxesCollected.includes(goal.id)
     const finalBox = goal.kind === 'final'
+    const rawRot = Number(resolved.object?.rot ?? 0)
+    const rot = (((Math.round(rawRot / 90) * 90) % 360) + 360) % 360
+    const spriteName = finalBox
+      ? (collected ? `crate_final_open_${rot}` : `crate_final_close_${rot}`)
+      : (collected ? `crate_normal_open_${rot}` : `crate_normal_close_${rot}`)
+    canvasSprite(ctx, spriteName, projected, 6)
     const center = { x: projected.x, y: projected.y - projected.f * .55 }
     if (!collected) {
       canvasGlow(ctx, center.x, center.y, projected.f * 2.1, finalBox ? '#ffae48' : '#e8fbff', finalBox ? .22 : .09)
-      continue
+    } else {
+      canvasGlow(ctx, center.x, center.y, projected.f * 2.2, '#65ffd2', .18)
     }
-    canvasGlow(ctx, projected.x, projected.y - projected.f * .25, projected.f * 2.8, '#65ffd2', .34)
-    canvasRing(ctx, { x: projected.x, y: projected.y + projected.f * .25 }, projected.f * 1.65, '#8fffe4', '#4dffc533', Math.max(1.6, projected.f * .1))
-    const badge = { x: projected.x + projected.f * .95, y: center.y - projected.f * .9 }
-    const badgeRadius = Math.max(8, projected.f * .42)
-    ctx.save()
-    ctx.fillStyle = '#0b3f36eb'
-    ctx.strokeStyle = '#a7ffec'
-    ctx.lineWidth = 2
-    ctx.beginPath()
-    ctx.arc(badge.x, badge.y, badgeRadius, 0, TAU)
-    ctx.fill()
-    ctx.stroke()
-    ctx.strokeStyle = '#f1fffb'
-    ctx.lineWidth = Math.max(2, badgeRadius * .28)
-    ctx.lineCap = 'round'
-    ctx.lineJoin = 'round'
-    ctx.beginPath()
-    ctx.moveTo(badge.x - badgeRadius * .44, badge.y + badgeRadius * .02)
-    ctx.lineTo(badge.x - badgeRadius * .1, badge.y + badgeRadius * .36)
-    ctx.lineTo(badge.x + badgeRadius * .48, badge.y - badgeRadius * .34)
-    ctx.stroke()
-    ctx.restore()
+  }
+
+  // 可搬运箱、黑客箱（含普通/定时与充能展开态）与炸弹（含激活警告与引爆消失）随步骤动态绘制。
+  for (const box of props.level.map.carryBoxes) {
+    if (boxCarrier(props.state, box.id)) continue
+    const projected = boxProjection('carry', box.id, box)
+    if (!projected) continue
+    canvasSprite(ctx, 'carry_box', projected, 5)
+  }
+
+  for (const box of props.level.map.hackBoxes) {
+    if (boxCarrier(props.state, box.id)) continue
+    const projected = boxProjection('hack', box.id, box)
+    if (!projected) continue
+    const sceneBox = sceneObjects.value.get(box.id)
+    const timed = sceneBox?.timed === true
+    const charged = props.state.hackBoxesCharged.includes(box.id)
+    const spriteName = timed
+      ? (charged ? 'hack_timed_open' : 'hack_timed_idle')
+      : (charged ? 'hack_normal_open' : 'hack_normal_idle')
+    if (charged) {
+      canvasGlow(ctx, projected.x, projected.y - projected.f * .45, projected.f * 2.3, '#5effd8', .32)
+    }
+    canvasSprite(ctx, spriteName, projected, 5)
+  }
+
+  for (const box of props.level.map.bombBoxes) {
+    if (boxCarrier(props.state, box.id)) continue
+    const projected = boxProjection('bomb', box.id, box)
+    if (!projected) continue
+    const armed = props.state.bombBoxesArmed.includes(box.id)
+    if (armed) {
+      canvasRing(
+        ctx,
+        { x: projected.x, y: projected.y - projected.f * .1 },
+        projected.f * 1.15,
+        '#ff6d4d',
+        '#ff523338',
+        Math.max(2, projected.f * .12),
+      )
+      canvasGlow(ctx, projected.x, projected.y - projected.f * .45, projected.f * 2.4, '#ff5e3a', .42)
+    }
+    canvasSprite(ctx, armed ? 'bomb_on' : 'bomb_idle', projected, 5)
   }
 
   for (const pad of props.level.map.capacityPads) {
@@ -904,7 +1010,7 @@ function renderEffects(): void {
     ctx.stroke()
     ctx.restore()
     canvasSticker(ctx, 'icn_squadplus', projected.x, projected.y - projected.f * 1.15, radius * 1.65)
-    canvasLabel(ctx, projected.x, projected.y + radius * .9, String(pad.members), active ? '#a8ffeb' : '#8feaff', 22)
+    canvasLabel(ctx, projected.x, projected.y + radius * .9, String(pad.members), active ? '#a8ffeb' : '#8feaff', 17)
   }
 
   // 动态桥：当前构型实线高亮，另一构型用虚线保留可行走位置提示。
@@ -916,9 +1022,8 @@ function renderEffects(): void {
     for (const cell of activeCells) canvasCell(ctx, cell, color, false)
     for (const cell of alternateCells) canvasCell(ctx, cell, color, true)
     const button = projectGrid(current, bridge.buttonX, bridge.buttonY)
-    canvasGlow(ctx, button.x, button.y, button.f * 2.6, color, present ? .45 : .22)
-    canvasRing(ctx, { x: button.x, y: button.y }, button.f * 1.2, color, present ? `${color}55` : null, Math.max(2, button.f * .12))
-    canvasLabel(ctx, button.x, button.y + button.f * 1.55, bridge.id, present ? color : '#bfe9f5', 22)
+    canvasGlow(ctx, button.x, button.y, button.f * 2.2, color, present ? .35 : .16)
+    canvasRing(ctx, { x: button.x, y: button.y }, button.f * 1.15, color, present ? `${color}44` : null, Math.max(1.8, button.f * .11))
   }
 
   // 终端：旋转桥按累计转数重算桥板，骰子终端还原骰面、编号格与六面体。
@@ -942,7 +1047,7 @@ function renderEffects(): void {
         canvasCell(ctx, { x: tile.x, y: tile.y }, tileColor, false)
         if (tile.order !== undefined) {
           const point = projectGrid(current, tile.x, tile.y)
-          canvasLabel(ctx, point.x, point.y, String(tile.order), '#effcff', 20)
+          canvasLabel(ctx, point.x, point.y, String(tile.order), '#effcff', 16)
         }
       }
       for (const die of dice.dice) {
@@ -969,47 +1074,35 @@ function renderEffects(): void {
       ctx.stroke()
       ctx.restore()
       canvasSticker(ctx, terminal.dice ? 'icn_assist_squad_hexahedron' : 'icn_assist_hacking', center.x, center.y, radius * 1.65)
-      if (turns) canvasLabel(ctx, projected.x, projected.y + radius * .75, `${turns * 90}°`, '#a5f7ff', 21)
+      if (turns) canvasLabel(ctx, projected.x, projected.y + radius * .75, `${turns * 90}°`, '#a5f7ff', 16)
     }
   }
 
-  // 异构体群与击败后的障碍状态。
+  // 异构体群：使用游戏原版 3D SD 莱彻贴图（区分普通/Boss）替代占位图标，击败后仅保留淡绿清除微光。
   for (const cluster of props.level.map.raptureClusters) {
     const points = cellsProjection(cluster.id, cluster.blocks)
     const defeated = props.state.defeatedRaptures.includes(cluster.id)
-    for (const point of points) {
+    const sceneBlocks = sceneObjects.value.get(cluster.id)?.blocks || []
+    points.forEach((point, index) => {
       if (defeated) {
         canvasGlow(ctx, point.x, point.y, point.f * 1.7, '#62ffd0', .15)
-        continue
+        return
       }
-      const s = Math.max(5, Math.min(11, point.f * .45))
-      ctx.save()
-      ctx.shadowColor = '#21080c'
-      ctx.shadowBlur = 5
-      canvasPath(ctx, [
-        { x: point.x - s, y: point.y - s }, { x: point.x, y: point.y - s * .55 },
-        { x: point.x + s, y: point.y - s }, { x: point.x + s * .77, y: point.y + s * .19 },
-        { x: point.x, y: point.y + s }, { x: point.x - s * .77, y: point.y + s * .19 },
-      ], '#be3544', '#ffada7', 1.6)
-      canvasPath(ctx, [
-        { x: point.x - s * .47, y: point.y - s * .22 },
-        { x: point.x + s * .47, y: point.y - s * .22 },
-        { x: point.x, y: point.y + s * .32 },
-      ], '#ffe1ca', null)
-      ctx.restore()
-    }
+      const isBoss = sceneBlocks[index]?.boss === true
+      const ringColor = isBoss ? '#ff5547' : '#e84855'
+      canvasGlow(ctx, point.x, point.y, point.f * (isBoss ? 2.1 : 1.7), ringColor, isBoss ? .32 : .22)
+      canvasRing(
+        ctx,
+        { x: point.x, y: point.y + point.f * .04 },
+        point.f * (isBoss ? 1.02 : .84),
+        `${ringColor}d8`,
+        isBoss ? '#61141966' : '#3a10164a',
+        Math.max(1.5, point.f * (isBoss ? .11 : .08)),
+      )
+      canvasSprite(ctx, isBoss ? 'rapture_boss' : 'rapture_normal', point, 4)
+    })
   }
 
-  for (const cluster of props.level.map.rockClusters) {
-    if (!props.state.rocksBroken.includes(cluster.id)) continue
-    const points = cellsProjection(cluster.id, cluster.cells)
-    for (const point of points) canvasGlow(ctx, point.x, point.y, point.f * 1.8, '#62ffd0', .16)
-  }
-  for (const rock of props.level.map.hardRocks) {
-    if (!props.state.rocksBroken.includes(rock.id)) continue
-    const point = projectObjectPoint(rock.id, rock.x, rock.y)?.point
-    if (point) canvasGlow(ctx, point.x, point.y, point.f * 2, '#62ffd0', .2)
-  }
 }
 </script>
 
@@ -1073,8 +1166,8 @@ function renderEffects(): void {
               :d="route.path" :stroke="route.color" :stroke-width="route.hasTimes ? 9 : 7.5"
             />
             <path v-if="route.arrow" class="scene-route-arrow" :d="route.arrow" :fill="route.color" />
-            <g v-if="route.label" class="scene-route-label" :transform="`translate(${route.end.x + 24},${route.end.y - 22})`">
-              <rect x="-16" y="-17" width="32" height="34" rx="11" /><text y="1">{{ route.label }}</text>
+            <g v-if="route.label" class="scene-route-label" :transform="`translate(${route.end.x + 18},${route.end.y - 16})`">
+              <rect x="-12" y="-12" width="24" height="24" rx="8" /><text y="1">{{ route.label }}</text>
             </g>
           </template>
         </g>
@@ -1087,7 +1180,7 @@ function renderEffects(): void {
             <path class="scene-callout-halo" :d="callout.path" />
             <path class="scene-callout-frame" :d="callout.path" />
             <g class="scene-callout-tag" :transform="`translate(${callout.labelX},${callout.labelY})`">
-              <rect :x="-callout.width / 2" y="-16" :width="callout.width" height="32" rx="13" />
+              <rect :x="-callout.width / 2" y="-11" :width="callout.width" height="22" rx="8" />
               <text y="1">{{ callout.label }}</text>
             </g>
           </g>
@@ -1102,7 +1195,7 @@ function renderEffects(): void {
 
         <g v-if="labels" class="scene-object-labels" aria-hidden="true">
           <g v-for="hit in hitTargets" :key="hit.id" :transform="`translate(${hit.x},${hit.y - hit.f * 1.05})`">
-            <rect :x="-sceneLabelWidth(hit.id, 21) / 2" y="-15" :width="sceneLabelWidth(hit.id, 21)" height="30" rx="12" />
+            <rect :x="-sceneLabelWidth(hit.id, 14) / 2" y="-10.5" :width="sceneLabelWidth(hit.id, 14)" height="21" rx="8" />
             <text y="1">{{ hit.id }}</text>
           </g>
         </g>
@@ -1148,8 +1241,8 @@ function renderEffects(): void {
                 <text y="4">{{ actor.boxes[0] }}</text>
               </g>
             </g>
-            <g v-if="labels || actor.active || actor.selected" class="scene-actor-name" :transform="`translate(${actor.projected.x},${actor.projected.y + actor.projected.f * 1.05})`">
-              <rect :x="-sceneLabelWidth(actor.name, 22) / 2" y="-16" :width="sceneLabelWidth(actor.name, 22)" height="32" rx="13" />
+            <g v-if="labels || actor.active || actor.selected" class="scene-actor-name" :transform="`translate(${actor.projected.x},${actor.projected.y + actor.projected.f * 1.02})`">
+              <rect :x="-sceneLabelWidth(actor.name, 15) / 2" y="-11" :width="sceneLabelWidth(actor.name, 15)" height="22" rx="8" />
               <text y="1">{{ actor.name }}</text>
             </g>
             <title>{{ actor.name }} · {{ actor.role === 'squad' ? `${actor.members} 人` : actor.kind }}</title>
@@ -1209,20 +1302,20 @@ function renderEffects(): void {
 .scene-route-line.animated { stroke-dasharray: 25 18; animation: scene-route-flow .72s linear infinite; }
 .scene-route-line.pre { opacity: .78; stroke-dasharray: 12 12; }
 .scene-route-arrow { stroke: #06151d; stroke-width: 2.5; stroke-linejoin: round; pointer-events: none; filter: drop-shadow(0 2px 3px rgba(0,0,0,.6)); }
-.scene-route-label rect { fill: #061922; stroke: #69d6ed; stroke-width: 2.5; }
-.scene-route-label text { fill: #e9fcff; font-size: 23px; font-weight: 800; text-anchor: middle; dominant-baseline: middle; }
+.scene-route-label rect { fill: #061922; stroke: #69d6ed; stroke-width: 2; }
+.scene-route-label text { fill: #e9fcff; font-size: 15px; font-weight: 800; text-anchor: middle; dominant-baseline: middle; }
 
 .scene-callout { pointer-events: all; cursor: pointer; }
-.scene-callout-frame { fill: rgba(255,255,255,.015); stroke-width: 4; stroke-linejoin: round; pointer-events: none; }
-.scene-callout-halo { fill: none; stroke-width: 16; stroke-linejoin: round; opacity: .18; pointer-events: none; }
+.scene-callout-frame { fill: rgba(255,255,255,.015); stroke-width: 3.5; stroke-linejoin: round; pointer-events: none; }
+.scene-callout-halo { fill: none; stroke-width: 14; stroke-linejoin: round; opacity: .16; pointer-events: none; }
 .scene-callout.start .scene-callout-frame, .scene-callout.start .scene-callout-halo { stroke: #79eeaa; }
 .scene-callout.target .scene-callout-frame, .scene-callout.target .scene-callout-halo { stroke: #ffd16f; }
-.scene-callout.target .scene-callout-frame { fill: rgba(255,196,90,.11); stroke-width: 5; animation: scene-target-pulse 1.4s ease-in-out infinite alternate; }
+.scene-callout.target .scene-callout-frame { fill: rgba(255,196,90,.11); stroke-width: 4.5; animation: scene-target-pulse 1.4s ease-in-out infinite alternate; }
 .scene-callout.via .scene-callout-frame, .scene-callout.via .scene-callout-halo { stroke: #6dddf4; }
 .scene-callout.exit .scene-callout-frame, .scene-callout.exit .scene-callout-halo { stroke: #bd9cff; }
 .scene-callout-tag { pointer-events: none; }
-.scene-callout-tag rect { fill: rgba(4,18,26,.93); stroke: #6dd9ec; stroke-width: 2.4; }
-.scene-callout-tag text { fill: #f1fdff; font-size: 23px; font-weight: 750; text-anchor: middle; dominant-baseline: middle; }
+.scene-callout-tag rect { fill: rgba(4,18,26,.92); stroke: #6dd9ec; stroke-width: 1.8; }
+.scene-callout-tag text { fill: #f1fdff; font-size: 15px; font-weight: 750; text-anchor: middle; dominant-baseline: middle; }
 .scene-callout.start .scene-callout-tag rect { stroke: #79eeaa; }
 .scene-callout.target .scene-callout-tag rect { fill: #3c2b10; stroke: #ffd16f; }
 .scene-callout.target .scene-callout-tag text { fill: #fff0c4; }
@@ -1231,8 +1324,8 @@ function renderEffects(): void {
 .scene-hit { cursor: pointer; }
 .scene-hit circle { fill: rgba(0,0,0,.001); stroke: none; pointer-events: all; }
 .scene-object-labels { pointer-events: none; }
-.scene-object-labels rect { fill: rgba(4,18,26,.9); stroke: rgba(132,185,201,.58); stroke-width: 2; }
-.scene-object-labels text { fill: #effcff; font-size: 21px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+.scene-object-labels rect { fill: rgba(4,18,26,.9); stroke: rgba(132,185,201,.58); stroke-width: 1.6; }
+.scene-object-labels text { fill: #effcff; font-size: 14px; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
 .scene-selection-ring { fill: none; stroke: #fff; stroke-width: 5; stroke-dasharray: 14 11; opacity: .92; pointer-events: none; filter: drop-shadow(0 0 8px rgba(255,255,255,.75)); animation: scene-spin 6s linear infinite; transform-box: fill-box; transform-origin: center; }
 
 .scene-actor { --actor-color: #70e8ff; cursor: pointer; pointer-events: all; outline: none; }
@@ -1249,14 +1342,14 @@ function renderEffects(): void {
 .scene-box-badge rect { fill: #071a23; stroke: var(--actor-color); stroke-width: 3; }
 .scene-box-badge text { fill: #effcff; font-size: 19px; font-weight: 700; text-anchor: middle; }
 .scene-actor-name { pointer-events: none; }
-.scene-actor-name rect { fill: rgba(4,18,26,.92); stroke: rgba(126,190,207,.58); stroke-width: 2; }
-.scene-actor-name text { fill: #f2fdff; font-size: 22px; font-weight: 650; text-anchor: middle; dominant-baseline: middle; }
-.scene-actor.active .scene-actor-name rect, .scene-actor.selected .scene-actor-name rect { stroke: #9cf3ff; stroke-width: 2.7; }
+.scene-actor-name rect { fill: rgba(4,18,26,.9); stroke: rgba(126,190,207,.58); stroke-width: 1.6; }
+.scene-actor-name text { fill: #f2fdff; font-size: 15px; font-weight: 650; text-anchor: middle; dominant-baseline: middle; }
+.scene-actor.active .scene-actor-name rect, .scene-actor.selected .scene-actor-name rect { stroke: #9cf3ff; stroke-width: 2.2; }
 
 @keyframes scene-route-flow { to { stroke-dashoffset: -43; } }
 @keyframes scene-target-pulse { from { opacity: .64; } to { opacity: 1; } }
 @keyframes scene-spin { to { transform: rotate(360deg); } }
-@media (max-width: 1450px) { .ls-map-tool.text span { display: none; } .ls-map-tool.text { padding: 0 8px; } }
+@media (max-width: 1450px) { .ls-map-tool.text > span:not(.app-icon) { display: none; } .ls-map-tool.text { padding: 0 8px; } }
 @media (max-width: 1260px) { .ls-map-toolbar { flex-wrap: wrap; } .ls-map-legend { grid-template-columns: repeat(2, auto); } }
 @media (prefers-reduced-motion: reduce) { .scene-route-line.animated, .scene-callout.target .scene-callout-frame, .actor-active-ring, .scene-selection-ring, .ls-map-spinner { animation: none !important; } }
 </style>

@@ -2,7 +2,7 @@
 
 ## 当前基线
 
-入口位于侧边栏「其他 → 游戏助手」，路由为 `/tools/lost-sector/:sector?`。
+入口位于侧边栏「其他 → 游戏助手 → 迷失地区」，路由为 `/helpers/lost-sector/:sector?`（兼容旧路径 `/tools/lost-sector/:sector?` 重定向）。
 
 当前已实现：
 

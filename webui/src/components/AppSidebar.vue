@@ -12,7 +12,7 @@ import { useSystemStore } from '../stores/system'
 import { useUiStore } from '../stores/ui'
 
 const router = useRouter()
-const { isDashboard, isManage, isSettings, isDeploy, isLogs, isTools, isLostSector, isLinks, isAbout, selectedName } = useRouteInfo()
+const { isDashboard, isManage, isSettings, isDeploy, isLogs, isHelpers, isTools, isLinks, isAbout, selectedName } = useRouteInfo()
 const instancesStore = useInstancesStore()
 const { instances } = storeToRefs(instancesStore)
 const { displayStatus, displayStatusClass, initials, avatarUrl } = instancesStore
@@ -53,8 +53,8 @@ function onBrandMouseDown(event: MouseEvent) { onWindowDragAreaMouseDown(event, 
     </div>
     <div class="side-section">
       <div class="side-label">{{ t('其他') }}</div>
-      <button class="side-item" :class="{ active: isLostSector }" @click="router.push('/tools/lost-sector')"><span class="sicon" style="color:#22c55e"><AppIcon name="gamepad" :size="18" /></span><span class="side-text">{{ t('游戏助手') }}</span></button>
-      <button class="side-item" :class="{ active: isTools && !isLostSector }" @click="router.push('/tools')"><span class="sicon" style="color:#d44df0"><AppIcon name="designtools" :size="18" /></span><span class="side-text">{{ t('常用工具') }}</span></button>
+      <button class="side-item" :class="{ active: isHelpers }" @click="router.push('/helpers')"><span class="sicon" style="color:#22c55e"><AppIcon name="gamepad" :size="18" /></span><span class="side-text">{{ t('游戏助手') }}</span></button>
+      <button class="side-item" :class="{ active: isTools }" @click="router.push('/tools')"><span class="sicon" style="color:#d44df0"><AppIcon name="designtools" :size="18" /></span><span class="side-text">{{ t('常用工具') }}</span></button>
       <button class="side-item" :class="{ active: isLinks }" @click="router.push('/links')"><span class="sicon" style="color:#6a4cf5"><AppIcon name="globe" :size="18" /></span><span class="side-text">{{ t('常用链接') }}</span></button>
     </div>
     <div class="side-spacer"></div>

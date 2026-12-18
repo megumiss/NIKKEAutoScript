@@ -12,12 +12,14 @@ export function useRouteInfo() {
   const isSettings = computed(() => route.path === '/settings')
   const isDeploy = computed(() => route.path === '/deploy')
   const isLogs = computed(() => route.path === '/logs')
+  const isHelpers = computed(() => route.path.startsWith('/helpers'))
+  const helperTab = computed(() => String(route.params.tab || 'lost-sector'))
+  const helperSub = computed(() => String(route.params.sub || ''))
   const isTools = computed(() => route.path.startsWith('/tools'))
-  const isLostSector = computed(() => route.path.startsWith('/tools/lost-sector'))
-  const lostSectorId = computed(() => String(route.params.sector || ''))
+  const lostSectorId = computed(() => (isHelpers.value && helperTab.value === 'lost-sector' ? helperSub.value : ''))
   const toolsTab = computed(() => String(route.params.tab || 'hosts'))
   const isLinks = computed(() => route.path === '/links')
   const isAbout = computed(() => route.path === '/about')
   const isWorkspace = computed(() => Boolean(selectedName.value))
-  return { selectedName, selectedPage, selectedTask, isDashboard, isManage, isSettings, isDeploy, isLogs, isTools, isLostSector, lostSectorId, toolsTab, isLinks, isAbout, isWorkspace }
+  return { selectedName, selectedPage, selectedTask, isDashboard, isManage, isSettings, isDeploy, isLogs, isHelpers, helperTab, helperSub, isTools, lostSectorId, toolsTab, isLinks, isAbout, isWorkspace }
 }

@@ -77,7 +77,7 @@ async function refreshImported(): Promise<void> {
 }
 
 function openLevel(id: string): void {
-  router.push(`/tools/lost-sector/${encodeURIComponent(id)}`)
+  router.push(`/helpers/lost-sector/${encodeURIComponent(id)}`)
 }
 
 function requestImport(id = ''): void {
@@ -145,20 +145,20 @@ onMounted(async () => {
 </script>
 
 <template>
-  <section class="view tools-view lost-sector-view">
+  <div class="lost-sector-view">
     <input ref="fileInput" class="ls-hidden-file" type="file" accept=".json,application/json" @change="onImport" />
 
     <div v-if="loadingLevel" class="card ls-state-card">
       <span class="ls-loading-ring"></span><div><strong>正在读取关卡数据…</strong><p>加载地图、对象与逐帧攻略状态</p></div>
     </div>
 
-    <LostSectorPlayer v-else-if="level" :level="level" :levels="allLevels" @exit="router.push('/tools/lost-sector')" @switch="openLevel" />
+    <LostSectorPlayer v-else-if="level" :level="level" :levels="allLevels" @exit="router.push('/helpers/lost-sector')" @switch="openLevel" />
 
     <div v-else-if="loadError && !isCatalog" class="card ls-state-card error">
       <span class="ls-error-icon"><AppIcon name="alert-triangle" :size="22" /></span>
       <div><h3>{{ sectorLabel(lostSectorId) }}</h3><p>{{ loadError }}</p></div>
       <div class="ls-state-actions">
-        <button class="btn sm" type="button" @click="router.push('/tools/lost-sector')">返回关卡列表</button>
+        <button class="btn sm" type="button" @click="router.push('/helpers/lost-sector')">返回关卡列表</button>
         <button class="btn sm accent" type="button" :disabled="importBusy" @click="requestImport(lostSectorId)"><AppIcon name="import" :size="13" />导入此关卡</button>
       </div>
     </div>
@@ -244,11 +244,11 @@ onMounted(async () => {
         </div>
       </template>
     </div>
-  </section>
+  </div>
 </template>
 
 <style scoped>
-.lost-sector-view { padding-bottom: 28px; }
+.lost-sector-view { padding-bottom: 4px; }
 .ls-hidden-file { display: none; }
 .ls-catalog-shell { display: flex; flex-direction: column; gap: 14px; max-width: 1720px; margin: 0 auto; }
 .ls-hero { position: relative; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 28px; overflow: hidden; padding: 26px 28px; border: 1px solid rgba(102,198,225,.24); border-radius: 18px; color: #eafcff; background: radial-gradient(650px 240px at 15% 0, rgba(50,173,208,.25), transparent 64%), radial-gradient(420px 260px at 90% 100%, rgba(92,121,240,.2), transparent 66%), linear-gradient(125deg, #0b2735 0%, #071923 54%, #0b2734 100%); box-shadow: 0 14px 34px rgba(0,0,0,.15); }
