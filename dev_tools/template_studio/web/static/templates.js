@@ -51,10 +51,11 @@ function updateButtons() {
   const compatible = shot && (mode === 'template' || shot.width === 720 && shot.height === 1280);
   const validName = !(mode === 'template' && outputName().includes('.')) && /^[A-Z][A-Z0-9_]*(?:\.(?:AREA|COLOR|BUTTON))?$/.test(outputName()) && !(mode === 'button' && outputName().startsWith('TEMPLATE_'));
   cropEditor.setDisabled(busy || Boolean(pendingAction));
+  $('sourceList').inert = busy;
   $('btnSaveAsset').disabled = busy || !library || !draft || !validName || !selectionDirty || selection?.editing || Boolean(selected && !selected.editable);
   $('btnDeleteAsset').disabled = busy || !selected;
   $('btnRefreshAssets').disabled = busy || !library || Boolean(pendingAction);
-  for (const id of ['btnNewAsset','btnReload','featureSelect','featureSearch','sourceSelect','btnUpload','assetSearch','assetType']) $(id).disabled = busy;
+  for (const id of ['btnNewAsset','btnReload','featureSelect','featureSearch','btnUpload','assetSearch','assetType']) $(id).disabled = busy;
   $('outputMode').disabled = busy || Boolean(selected);
   $('outputName').disabled = busy || Boolean(selected);
   $('btnCommitAsset').disabled = busy || !pendingAction;
@@ -76,16 +77,42 @@ function renderAssets() {
   $('assetCount').textContent = `${items.length} 项`;
   $('assetList').innerHTML = items.map(a => `<button class="resource-item" data-name="${esc(a.name)}" aria-pressed="${selected?.name === a.name}"><img src="${esc(imageUrl(a))}" alt="" loading="lazy"><span><strong>${esc(a.name)}</strong><small>${a.mode === 'template' ? 'Template' : 'Button'} · ${a.width} × ${a.height}${a.override ? ' · 属性覆盖' : ''}${!a.editable ? ' · GIF' : ''}</small></span></button>`).join('') || '<p class="empty">此功能没有符合筛选条件的模板。可以新增模板。</p>';
 }
-function renderShots() {
-  $('sourceSelect').innerHTML = screenshots.map((s, i) => `<option value="${i}">${esc(s.name)} · ${s.width} × ${s.height}</option>`).join('') || '<option value="">尚未导入</option>';
-  $('sourceSelect').value = shotIndex >= 0 ? String(shotIndex) : '';
-  const shot = screenshots[shotIndex];
-  $('sourceInfo').textContent = shot ? `${shot.width} × ${shot.height} · ${shot.name}` : '';
-  $('sourceInfo').title = shot?.file || '';
+/** 隐藏工作台为避免同名覆盖而添加的文件名前缀，不改变实际文件名。 */
+function shotLabel(shot) { return shot.name.replace(/^[a-f0-9]{12}_/, ''); }
+
+/** 同步所选截图与画布；只在图片路径变化时重载原图。 */
+function renderSource() {
+  const shot = screenshots[shotIndex], list = $('sourceList');
+  list.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed', 'false');
+  list.children[shotIndex]?.setAttribute('aria-pressed', 'true');
+  const info = shot ? `${shotLabel(shot)} · ${shot.width} × ${shot.height}` : '支持拖入或粘贴 PNG / JPG';
+  $('sourceInfo').textContent = info;
+  $('sourceInfo').title = shot ? info : '';
   if (loadedSource !== (shot?.file || '')) {
     loadedSource = shot?.file || ''; cropEditor.load(loadedSource);
   }
-  updateButtons();
+}
+
+/** 仅在截图列表变化时重建缩略图，普通切换保留列表的滚动与焦点。 */
+function renderShots() {
+  const list = $('sourceList');
+  $('sourceBrowser').hidden = !screenshots.length;
+  $('sourceCount').textContent = screenshots.length;
+  list.innerHTML = screenshots.map((shot, i) => {
+    const name = shotLabel(shot), info = `${i + 1}. ${name} · ${shot.width} × ${shot.height}`;
+    return `<button type="button" class="source-card" data-index="${i}" aria-pressed="false" aria-label="${esc(info)}" title="${esc(info)}">
+      <span class="source-thumb" aria-hidden="true"><img src="/api/templates/thumbnail?name=${encodeURIComponent(shot.name)}" alt="" draggable="false" loading="lazy" decoding="async"><span hidden>预览不可用</span></span>
+      <span class="source-card-name">${esc(name)}</span></button>`;
+  }).join('');
+  list.scrollTop = list.scrollLeft = 0;
+  renderSource();
+}
+
+/** 只有确认放弃未保存选区后才切换原图；点选当前图不影响裁剪。 */
+function selectShot(index) {
+  if (busy || index === shotIndex || !screenshots[index] || !allowDiscard()) return;
+  clearDraft(); shotIndex = index;
+  renderSource();
 }
 function refreshSelection() {
   const mode = $('outputMode').value, image = selection?.image;
@@ -142,18 +169,21 @@ async function loadFeature(feature, keepDraft = false) {
 }
 async function importFiles(files) {
   if (busy || !files.length || !allowDiscard()) return;
-  busy = true; updateButtons(); let imported = 0;
+  busy = true; updateButtons(); const imported = [];
   try {
     for (const file of files) {
       const response = await fetch(`/api/templates/upload?name=${encodeURIComponent(file.name)}`, {method:'POST',body:file});
       const data = await response.json();
       if (!response.ok) throw new Error(data.error);
-      screenshots.unshift(data); imported++;
+      imported.unshift(data);
     }
-    notify(`已导入 ${imported} 张截图，直接在原图上拖动框选`);
+    notify(`已导入 ${imported.length} 张截图，已选中最新一张`);
   } finally {
-    if (imported) { clearDraft(); shotIndex = 0; }
-    busy = false; $('uploadFiles').value = ''; renderShots(); renderEditor(); renderComparison();
+    if (imported.length) {
+      clearDraft(); screenshots = imported.concat(screenshots); shotIndex = 0;
+      renderShots();
+    }
+    busy = false; updateButtons();
   }
 }
 function confirmAction(deleting) {
@@ -220,17 +250,36 @@ $('assetSearch').addEventListener('input', renderAssets); $('assetType').addEven
 $('assetList').addEventListener('click', e => { const item = e.target.closest('[data-name]'); if (item) chooseAsset(item.dataset.name); });
 $('outputName').addEventListener('input', () => { metadataDirty = true; selectionDirty = Boolean(selection?.box); renderEditor(); });
 $('outputMode').addEventListener('change', () => { metadataDirty = true; selectionDirty = Boolean(selection?.box); refreshSelection(); });
-$('sourceSelect').addEventListener('change', () => { if (!allowDiscard()) { $('sourceSelect').value = String(shotIndex); return; } clearDraft(); shotIndex = Number($('sourceSelect').value); renderShots(); renderEditor(); renderComparison(); });
+$('sourceList').addEventListener('click', e => {
+  const item = e.target.closest('[data-index]');
+  if (item) selectShot(Number(item.dataset.index));
+});
+$('sourceList').addEventListener('error', e => {
+  if (e.target.tagName !== 'IMG') return;
+  e.target.hidden = true;
+  e.target.nextElementSibling.hidden = false;
+}, true);
 $('showFull').addEventListener('change', renderComparison);
-$('uploadFiles').addEventListener('change', e => importFiles([...e.target.files]).catch(error => notify(error.message, true)));
-for (const event of ['dragenter','dragover']) $('dropZone').addEventListener(event, e => { e.preventDefault(); $('dropZone').classList.add('dragging'); });
-$('dropZone').addEventListener('dragleave', () => $('dropZone').classList.remove('dragging'));
-$('dropZone').addEventListener('drop', e => { e.preventDefault(); $('dropZone').classList.remove('dragging'); importFiles([...e.dataTransfer.files]).catch(error => notify(error.message, true)); });
+$('uploadFiles').addEventListener('change', e => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  importFiles(files).catch(error => notify(error.message, true));
+});
+const dropZone = $('dropZone');
+for (const event of ['dragenter','dragover']) dropZone.addEventListener(event, e => {
+  if (!e.dataTransfer.types.includes('Files')) return;
+  e.preventDefault(); if (!busy) dropZone.classList.add('dragging');
+});
+dropZone.addEventListener('dragleave', e => { if (!dropZone.contains(e.relatedTarget)) dropZone.classList.remove('dragging'); });
+dropZone.addEventListener('drop', e => {
+  e.preventDefault(); dropZone.classList.remove('dragging');
+  importFiles([...e.dataTransfer.files]).catch(error => notify(error.message, true));
+});
 window.addEventListener('paste', e => { if (document.querySelector('dialog[open]') || e.target.closest('input,textarea,select')) return; const files = [...(e.clipboardData?.files || [])]; if (files.length) { e.preventDefault(); importFiles(files).catch(error => notify(error.message, true)); } });
 window.addEventListener('beforeunload', e => { if (selectionDirty || busy) { e.preventDefault(); e.returnValue = ''; } });
 api('/api/templates/features').then(async data => {
   features = data.features; screenshots = data.screenshots; shotIndex = screenshots.length ? 0 : -1;
   renderFeatures(); renderShots();
   if (features.length) await loadFeature(features[0].id);
-  notify('导入截图后直接框选，右侧实时对比；选择功能和模板名称后保存');
+  $('status').textContent = '导入截图或点击缩略图切换，在原图上框选后可实时对比';
 }).catch(error => notify(error.message, true)).finally(() => { busy = false; updateButtons(); });

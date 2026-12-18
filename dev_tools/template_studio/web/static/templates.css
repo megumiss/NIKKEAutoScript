@@ -1,5 +1,5 @@
 .template-page { min-height:700px; }
-.template-workspace { --portrait-width:clamp(300px,min(calc((100dvh - 200px) * .5625 + 32px),calc(100vw - 708px)),820px); display:grid; grid-template-columns:minmax(320px,1fr) var(--portrait-width) minmax(320px,1fr); gap:14px; flex:1; min-height:0; width:100%; max-width:2200px; align-self:center; padding:16px 20px 0; }
+.template-workspace { --source-rail-width:96px; --portrait-width:clamp(300px,min(calc((100dvh - 220px) * .5625 + var(--source-rail-width) + 40px),calc(100vw - 708px)),820px); display:grid; grid-template-columns:minmax(320px,1fr) var(--portrait-width) minmax(320px,1fr); gap:14px; flex:1; min-height:0; width:100%; max-width:2200px; align-self:center; padding:16px 20px 0; }
 .resource-panel,.source-panel,.edit-panel { display:flex; flex-direction:column; }
 .resource-filters { padding:0 14px 10px; border-bottom:1px solid var(--border); } .resource-filters .filter-row { margin-top:10px; } #featurePath { margin-top:7px; }
 .resource-filters label { margin:6px 0 4px; } .resource-filters input,.resource-filters select { padding:6px 8px; }
@@ -9,11 +9,24 @@
 .resource-item img { width:42px; height:42px; object-fit:contain; background:var(--soft); border-radius:4px; }
 .resource-item span { min-width:0; } .resource-item strong { display:block; font:12px/1.6 Consolas,monospace; overflow-wrap:anywhere; } .resource-item small { color:var(--muted); font-size:11px; }
 .resource-footer { flex:none; padding:12px 14px; border-top:1px solid var(--border); }
-#dropZone { margin:10px 12px 4px; padding:10px; flex:none; border:1px dashed var(--border); border-radius:8px; background:var(--soft); } #dropZone.dragging { border-color:var(--accent); background:var(--accent-soft); }
-#dropZone > .hint { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } #dropZone label { margin:5px 0 4px; } #dropZone select { padding:6px 8px; }
-.inline-crop-toolbar { display:flex; align-items:center; gap:8px; padding:10px 16px; flex-wrap:wrap; }
+.source-heading { min-width:0; }
+#sourceInfo { margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#btnUpload { flex:none; }
+.source-panel.dragging,.source-panel.dragging #cropViewport { border-color:var(--accent); }
+.inline-crop-toolbar { display:flex; align-items:center; gap:8px; padding:0 14px 10px; flex-wrap:wrap; }
 .inline-crop-toolbar .toggle { margin:0 0 0 auto; } .inline-crop-toolbar .count { min-width:36px; text-align:right; }
-.source-panel #cropViewport { margin:0 14px; min-height:300px; }
+.source-work-area { display:flex; flex:1; gap:8px; min-height:0; padding:0 14px; }
+.source-browser { display:flex; flex-direction:column; flex:none; width:var(--source-rail-width); min-height:0; overflow:hidden; background:var(--soft); border:1px solid var(--border); border-radius:7px; }
+.source-list-heading { display:flex; align-items:baseline; justify-content:space-between; gap:4px; padding:6px 8px; border-bottom:1px solid var(--border); }
+.source-list-heading h3 { font-size:12px; white-space:nowrap; }
+.source-list { display:flex; flex:1; flex-direction:column; gap:6px; min-height:0; overflow:auto; padding:5px; }
+.source-card { display:grid; grid-template-columns:minmax(0,1fr); gap:4px; flex:none; width:100%; padding:3px; border-color:transparent; }
+button.source-card[aria-pressed=true] { border-color:var(--accent); background:var(--accent-soft); color:var(--accent); }
+.source-card:focus-visible { outline-offset:1px; }
+.source-thumb { display:grid; place-items:center; aspect-ratio:9/16; overflow:hidden; border-radius:4px; background:#e9edf2; color:var(--muted); font-size:11px; }
+.source-thumb img { width:100%; height:100%; min-height:0; object-fit:contain; }
+.source-card-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; }
+.source-panel #cropViewport { min-width:0; min-height:300px; }
 .source-panel #cropImageMessage { pointer-events:none; padding:20px; }
 .inline-crop-settings { padding:14px 0 0; border-top:1px solid var(--border); margin-top:16px; }
 .inline-crop-settings .section-title { flex-wrap:wrap; }
@@ -37,6 +50,10 @@
 @media(max-width:700px) {
   .template-workspace { grid-template-columns:minmax(0,1fr); padding:12px; }
   .resource-panel { height:560px; } .source-panel { height:auto; }
+  .source-work-area { flex:none; flex-direction:column; }
+  .source-browser { width:auto; }
+  .source-list { flex-direction:row; }
+  .source-card { width:70px; }
   .source-panel #cropViewport { flex:none; min-height:0; aspect-ratio:9/16; }
   .edit-panel { grid-column:1; } .compare-image { height:200px; }
   .inline-coordinates { grid-template-columns:repeat(2,minmax(0,1fr)); }
@@ -46,5 +63,4 @@
   .resource-filters { padding-bottom:8px; } .resource-filters label { margin:3px 0 2px; }
   .resource-filters input,.resource-filters select { padding:4px 7px; }
   .resource-filters .filter-row { margin-top:6px; } #featurePath { margin-top:4px; }
-  #dropZone { margin-top:6px; padding:8px; } #dropZone > .hint { display:none; }
 }

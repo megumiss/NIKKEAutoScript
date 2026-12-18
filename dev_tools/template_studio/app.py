@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount, Route, request_response
 from starlette.staticfiles import StaticFiles
@@ -152,6 +153,12 @@ async def api_template_upload(request):
         if len(data) > 32 * 1024 * 1024:
             raise ValueError('截图不能超过 32 MB')
     return JSONResponse(workspace.upload(bytes(data), request.query_params.get('name', 'screenshot')))
+
+
+async def api_template_thumbnail(request):
+    """提供截图列表预览；每张导入图的文件名唯一，可在浏览器短时缓存。"""
+    jpeg = await run_in_threadpool(workspace.screenshot_thumbnail, request.query_params.get('name'))
+    return Response(jpeg, media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=3600'})
 
 
 async def api_template_image(request):
@@ -575,6 +582,7 @@ def create_app():
         Route('/api/templates/features', api_template_features),
         Route('/api/templates/assets', api_template_assets),
         Route('/api/templates/upload', api_template_upload, methods=['POST']),
+        Route('/api/templates/thumbnail', api_template_thumbnail),
         Route('/api/templates/image', api_template_image),
         Route('/api/templates/preview', api_template_preview, methods=['POST']),
         Route('/api/templates/save', api_template_save, methods=['POST']),

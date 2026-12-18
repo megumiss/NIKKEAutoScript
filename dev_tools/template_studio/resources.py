@@ -159,6 +159,25 @@ def uploads():
     return [shot_info(p) for p in sorted(folder.glob('*.png'), key=lambda p: p.stat().st_mtime, reverse=True)]
 
 
+def screenshot_thumbnail(name):
+    """生成导入截图的 JPEG 缩略图，不修改原图或裁剪坐标。
+
+    只接受上传目录内的 PNG 文件名，预览保持宽高比并限制最长边为 256 px。
+    """
+    if not name or name != Path(name).name or Path(name).suffix.lower() != '.png':
+        raise ValueError('无效截图文件名')
+    path = within(WORK_ROOT / 'uploads', name)
+    if not path.is_file():
+        raise ValueError('截图不存在，请重新导入')
+    buffer = io.BytesIO()
+    with Image.open(path, formats=('PNG',)) as image:
+        if image.width * image.height > 40_000_000:
+            raise ValueError('图片不能超过 4000 万像素')
+        image.thumbnail((256, 256), Image.Resampling.LANCZOS)
+        image.convert('RGB').save(buffer, format='JPEG', quality=85)
+    return buffer.getvalue()
+
+
 def crop(body):
     source = Path(str(body.get('source', ''))).resolve()
     upload_root = (WORK_ROOT / 'uploads').resolve()
