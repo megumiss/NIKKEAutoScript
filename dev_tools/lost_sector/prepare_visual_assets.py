@@ -22,7 +22,7 @@ from typing import Any
 from PIL import Image
 
 DEFAULT_SOURCE = Path(__file__).resolve().parents[3] / 'lost-sector-map'
-DEFAULT_OUTPUT = Path(__file__).resolve().parents[2] / 'assets' / 'lost-sector'
+DEFAULT_OUTPUT = Path(__file__).resolve().parents[2] / 'data' / 'resources' / 'lost-sector'
 SCENE_GROUPS = (
     'plates', 'doors', 'portals', 'terminals', 'rockClusters', 'hardRocks', 'bridges',
     'raptureClusters', 'carryBoxes', 'hackBoxes', 'bombBoxes', 'capacityPads', 'goals', 'actors',

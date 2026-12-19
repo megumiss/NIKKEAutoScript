@@ -406,6 +406,7 @@ export function plateWeight(level: LevelDefinition, state: RuntimeState, plate: 
   let weight = 0
   for (const actor of level.actors) {
     if (actorCarrier(state, actor.id)) continue
+    if (actor.kind === 'flyCarry' || actor.kind === 'transport' || actor.kind === 'bridgeFlyer') continue
     const position = state.actors[actor.id] || actor
     if (overlaps(position.x, position.y, 2, 2)) {
       weight += actor.role === 'squad' ? actorMembers(state, actor) : actor.weight

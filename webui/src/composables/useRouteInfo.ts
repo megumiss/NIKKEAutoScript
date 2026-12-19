@@ -10,6 +10,7 @@ export function useRouteInfo() {
   const isDashboard = computed(() => route.path === '/')
   const isManage = computed(() => route.path === '/manage')
   const isSettings = computed(() => route.path === '/settings')
+  const isResources = computed(() => route.path === '/resources')
   const isDeploy = computed(() => route.path === '/deploy')
   const isLogs = computed(() => route.path === '/logs')
   const isHelpers = computed(() => route.path.startsWith('/helpers'))
@@ -21,5 +22,5 @@ export function useRouteInfo() {
   const isLinks = computed(() => route.path === '/links')
   const isAbout = computed(() => route.path === '/about')
   const isWorkspace = computed(() => Boolean(selectedName.value))
-  return { selectedName, selectedPage, selectedTask, isDashboard, isManage, isSettings, isDeploy, isLogs, isHelpers, helperTab, helperSub, isTools, lostSectorId, toolsTab, isLinks, isAbout, isWorkspace }
+  return { selectedName, selectedPage, selectedTask, isDashboard, isManage, isSettings, isResources, isDeploy, isLogs, isHelpers, helperTab, helperSub, isTools, lostSectorId, toolsTab, isLinks, isAbout, isWorkspace }
 }

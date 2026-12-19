@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { getLostSectorAssetVersion, lostSectorAssetUrl } from '../features/lost-sector/catalog'
 import {
   actorCarrier, actorMembers, boxCarrier, boxPosition, carriedBoxIds, effectiveActorPosition,
   isBridgePresent, isDoorOpen, isPlateActive, isPlateBroken, plateWeight, portalStateInfo, rotatedCells,
@@ -108,8 +109,8 @@ let dragDistance = 0
 let suppressClick = false
 
 const sceneId = computed(() => props.level.id)
-const mapSrc = computed(() => `/static/lost-sector/maps/${sceneId.value}.webp`)
-const propsSrc = computed(() => `/static/lost-sector/props/${sceneId.value}.webp`)
+const mapSrc = computed(() => lostSectorAssetUrl(`maps/${encodeURIComponent(sceneId.value)}.webp`))
+const propsSrc = computed(() => lostSectorAssetUrl(`props/${encodeURIComponent(sceneId.value)}.webp`))
 const totalScale = computed(() => baseScale.value * zoom.value)
 const worldStyle = computed(() => ({
   width: `${SCENE_W}px`, height: `${SCENE_H}px`,
@@ -123,14 +124,14 @@ function ensureIcons(): void {
     if (iconImages[name]) continue
     const image = new Image()
     image.onload = () => renderEffects()
-    image.src = `/static/lost-sector/icons/${name}.png`
+    image.src = lostSectorAssetUrl(`icons/${name}.png`)
     iconImages[name] = image
   }
   for (const name of DYNAMIC_SPRITE_NAMES) {
     if (iconImages[name]) continue
     const image = new Image()
     image.onload = () => renderEffects()
-    image.src = `/static/lost-sector/sprites/${name}.webp`
+    image.src = lostSectorAssetUrl(`sprites/${name}.webp`)
     iconImages[name] = image
   }
 }
@@ -138,15 +139,16 @@ function ensureIcons(): void {
 /** 按关卡 ID 读取场景相机和对象真实坐标，缓存后供切换步骤和重新进入复用。 */
 async function loadScene(): Promise<void> {
   const id = props.level.id
+  const cacheKey = `${id}@${getLostSectorAssetVersion()}`
   loadingScene.value = true
   sceneError.value = ''
   try {
-    let data = sceneCache.get(id)
+    let data = sceneCache.get(cacheKey)
     if (!data) {
-      const response = await fetch(`/static/lost-sector/scenes/${encodeURIComponent(id)}.json`, { cache: 'no-cache' })
+      const response = await fetch(lostSectorAssetUrl(`scenes/${encodeURIComponent(id)}.json`), { cache: 'no-cache' })
       if (!response.ok) throw new Error(`场景数据读取失败 (${response.status})`)
       data = await response.json() as SceneDefinition
-      sceneCache.set(id, data)
+      sceneCache.set(cacheKey, data)
     }
     if (props.level.id !== id) return
     scene.value = data
@@ -469,7 +471,7 @@ const actorViews = computed<ActorView[]>(() => {
     return {
       id: actor.id, name: actor.name, kind: actor.kind, role: actor.role, color: actor.color || '#70e8ff',
       gridX: grid.x, gridY: grid.y, projected, lift: projected.f * (isSquad ? 1.7 : 1.45),
-      icon: `/static/lost-sector/icons/${iconName}.png`,
+      icon: lostSectorAssetUrl(`icons/${iconName}.png`),
       iconSize: Math.max(26, Math.min(96, projected.f * (isSquad ? 2.7 : 2.35))),
       circleRadius: Math.max(14, Math.min(44, projected.f * 1.4)),
       riding, carrierId, members,

@@ -13,6 +13,7 @@ const router = createRouter({
     { path: '/i/:name/:page(overview|task|tool|schedule)/:task?', component: App },
     { path: '/manage', component: App },
     { path: '/settings', component: App },
+    { path: '/resources', component: App },
     { path: '/deploy', component: App },
     { path: '/logs', component: App },
     { path: '/helpers/:tab?/:sub?', component: App },

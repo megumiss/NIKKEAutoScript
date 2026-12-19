@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import LostSectorMap from './LostSectorMap.vue'
 import { t } from '../i18n'
+import { lostSectorAssetUrl } from '../features/lost-sector/catalog'
 import {
   actorCarrier, actorMembers, boxCarrier, boxPosition, carriedBoxIds, effectiveActorPosition, isBridgePresent,
   isDoorOpen, isPlateActive, isPlateBroken, materializeStates, plateWeight, portalStateInfo, terminalTurns,
@@ -64,7 +65,7 @@ function switchLevel(target: CatalogLevel | null): void {
 
 /** 返回角色栏和检查器共用的源游戏图标路径。 */
 function iconFor(kind: string): string {
-  return `/static/lost-sector/icons/${actorIcons[kind] || actorIcons.basic}`
+  return lostSectorAssetUrl(`icons/${actorIcons[kind] || actorIcons.basic}`)
 }
 
 /** 将对象颜色名转为中文说明，未知颜色保留原值。 */

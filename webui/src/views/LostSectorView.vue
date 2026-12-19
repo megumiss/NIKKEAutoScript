@@ -3,8 +3,12 @@ import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import LostSectorPlayer from '../components/LostSectorPlayer.vue'
+import { api } from '../api/client'
+import { checkResourceUpdate } from '../features/resourceCheck'
 import { useRouteInfo } from '../composables/useRouteInfo'
-import { loadCatalog, loadLevel, sectorLabel } from '../features/lost-sector/catalog'
+import {
+  loadCatalog, loadLevel, lostSectorAssetUrl, sectorLabel, setLostSectorAssetVersion,
+} from '../features/lost-sector/catalog'
 import { listImportedLevels, saveImportedLevel } from '../features/lost-sector/levelStore'
 import {
   catalogFromLevel, parseLevel, type CatalogDefinition, type CatalogLevel, type LevelDefinition,
@@ -21,6 +25,7 @@ const imported = ref<LevelDefinition[]>([])
 const level = shallowRef<LevelDefinition>()
 const loadingCatalog = ref(false)
 const loadingLevel = ref(false)
+const resourceMissing = ref(false)
 const catalogError = ref('')
 const loadError = ref('')
 const importBusy = ref(false)
@@ -54,17 +59,39 @@ const catalogCounts = computed(() => catalog.value?.counts || {
   routes: allLevels.value.reduce((sum, entry) => sum + entry.routes, 0),
   objects: allLevels.value.reduce((sum, entry) => sum + entry.objects, 0),
 })
-/** 读取静态目录并合并浏览器内导入的 v2 关卡，失败时保留可重试错误状态。 */
+/** 检查扩展资源安装状态并读取静态目录，未下载时呈现资源页引导而不报红错。 */
 async function refreshCatalog(): Promise<void> {
   loadingCatalog.value = true
   catalogError.value = ''
+  resourceMissing.value = false
   try {
-    catalog.value = await loadCatalog()
+    try {
+      const status: any = await api.get('/api/resource?check=0')
+      const mod = status?.local?.modules?.['lost-sector']
+      if (mod?.version || status?.local?.version) {
+        setLostSectorAssetVersion(mod?.version || status?.local?.version)
+      }
+      if (mod && !mod.installed) {
+        catalog.value = undefined
+        resourceMissing.value = true
+        return
+      }
+      if (mod?.installed) void checkResourceUpdate('lost-sector')
+    } catch {
+      // 资源状态接口不可用时继续尝试直接拉取目录，兼容静态预览环境。
+    }
+    const loaded = await loadCatalog()
+    catalog.value = loaded
+    if (!loaded) resourceMissing.value = true
   } catch (exception: any) {
     catalogError.value = exception?.message || '目录读取失败'
   } finally {
     loadingCatalog.value = false
   }
+}
+
+function goResources(): void {
+  router.push('/resources?component=lost-sector')
 }
 
 /** 读取 IndexedDB 中的用户导入关卡；不可用时静默忽略，保持静态目录可用。 */
@@ -116,7 +143,7 @@ function previewColumns(entry: CatalogLevel): number {
 
 /** 返回游戏渲染地图缩略图路径；浏览器导入的自定义关卡没有该资源，回退为字符缩略图。 */
 function previewImage(entry: CatalogLevel): string {
-  return `/static/lost-sector/previews/${encodeURIComponent(entry.id)}.webp`
+  return lostSectorAssetUrl(`previews/${encodeURIComponent(entry.id)}.webp`)
 }
 
 function setKind(kind: KindFilter): void { kindFilter.value = kind }
@@ -194,6 +221,14 @@ onMounted(async () => {
         <span class="ls-error-icon"><AppIcon name="alert-triangle" :size="22" /></span>
         <div><h3>目录数据读取失败</h3><p>{{ catalogError }}</p></div>
         <div class="ls-state-actions"><button class="btn sm accent" type="button" @click="refreshCatalog">重新读取</button></div>
+      </div>
+      <div v-else-if="resourceMissing && !allLevels.length" class="card ls-state-card">
+        <span class="ls-error-icon"><AppIcon name="download" :size="22" /></span>
+        <div><h3>迷失地区资源尚未下载</h3><p>迷失地区 48 关攻略数据、场景元数据与游戏地图底图托管在扩展资源仓库中，请前往「资源」页手动下载。</p></div>
+        <div class="ls-state-actions">
+          <button class="btn sm accent" type="button" @click="goResources"><AppIcon name="download" :size="13" color="currentColor" />前往资源管理</button>
+          <button class="btn sm" type="button" :disabled="importBusy" @click="requestImport()"><AppIcon name="import" :size="13" />导入关卡 JSON</button>
+        </div>
       </div>
 
       <template v-else>

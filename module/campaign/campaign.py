@@ -90,14 +90,27 @@ class Campaign(ModuleBase):
         return CampaignObserver()
 
     def ensure_resources(self):
-        """运行前确认章节地图资源存在；只使用本地副本，缺失时提示通过界面按钮手动同步。"""
+        """运行前校验推图模块资源已安装，并仅检查远端是否有更新而不自动下载。
+
+        缺失 maps/ 或推图模型时终止启动并引导前往「资源」页下载；已安装时尝试查询远端版本，
+        发现新版本仅记录提示并继续使用本地副本运行，网络不可达时忽略远端检查错误。
+        """
         logger.hr('检查地图资源', level=2)
         local = resource_manager.local()
-        if local['exists']:
-            logger.info(f"使用本地地图资源：版本 {local.get('version')}")
-            return
-        logger.error('本地没有地图资源，请在推图设置中点击“同步资源”后再启动任务。')
-        raise RequestHumanTakeover
+        campaign_mod = local.get('modules', {}).get('campaign', {})
+        if not campaign_mod.get('installed'):
+            logger.error('本地尚未下载剧情自动推图资源，请前往侧边栏「资源」页下载后再启动任务。')
+            raise RequestHumanTakeover
+        version = campaign_mod.get('version') or local.get('version')
+        logger.info(f'使用本地推图资源：版本 {version}')
+        try:
+            status = resource_manager.status(check=True)
+            if status.get('condition') == 'outdated':
+                remote_ver = status.get('remote', {}).get('version') or (status.get('remote', {}).get('sha') or '')[:8]
+                suffix = f'（远端 {remote_ver}）' if remote_ver else ''
+                logger.warning(f'检测到扩展资源有新版本可用{suffix}，请前往侧边栏「资源」页手动更新；本次继续使用本地资源运行。')
+        except (OSError, ValueError) as exc:
+            logger.warning(f'检查扩展资源更新失败，继续使用本地资源运行：{exc}')
 
     def reopen_minimap_if_closed(self, image=None, check=None, pause=None, input_sent=None):
         """小地图被关闭（左上角只剩水滴形箭头）时点击箭头重新打开，恢复后返回 True。

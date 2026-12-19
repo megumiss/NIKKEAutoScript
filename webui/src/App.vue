@@ -23,6 +23,7 @@ import LinksView from './views/LinksView.vue'
 import LogsView from './views/LogsView.vue'
 import ManageView from './views/ManageView.vue'
 import OverviewView from './views/OverviewView.vue'
+import ResourcesView from './views/ResourcesView.vue'
 import ScreenPreviewHost from './components/ScreenPreviewHost.vue'
 import ScheduleView from './views/ScheduleView.vue'
 import SettingsView from './views/SettingsView.vue'
@@ -42,7 +43,7 @@ import { entryRequired } from './api/security'
 
 const route = useRoute()
 const router = useRouter()
-const { selectedName, selectedPage, isDashboard, isManage, isSettings, isDeploy, isLogs, isHelpers, isTools, isLinks, isWorkspace } = useRouteInfo()
+const { selectedName, selectedPage, isDashboard, isManage, isSettings, isResources, isDeploy, isLogs, isHelpers, isTools, isLinks, isWorkspace } = useRouteInfo()
 
 const toast = useToastStore()
 const { toasts } = storeToRefs(toast)
@@ -151,6 +152,7 @@ onBeforeUnmount(() => {
       <TaskView v-else-if="isWorkspace" />
       <ManageView v-else-if="isManage" />
       <SettingsView v-else-if="isSettings" />
+      <ResourcesView v-else-if="isResources" />
       <DeployView v-else-if="isDeploy" />
       <LogsView v-else-if="isLogs" />
       <LinksView v-else-if="isLinks" />

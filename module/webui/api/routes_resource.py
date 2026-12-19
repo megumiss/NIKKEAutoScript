@@ -1,6 +1,7 @@
-"""资源仓库的状态查询与后台同步。"""
+"""资源仓库的状态查询、全局仓库配置、按模块同步与卸载接口。"""
 
 import asyncio
+import json
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -13,25 +14,36 @@ from module.webui.setting import State
 
 
 def _repository(request: Request):
-    """读取请求实例的自动推图仓库地址；旧的全局端点只使用任务默认地址。
-
-    实例名必须先验证，防止读取任意配置路径；缺少新字段的旧实例由配置更新器补齐，
-    不从部署配置恢复仓库地址，也不修改部署配置。
-    """
+    """解析本次请求使用的资源仓库地址；优先使用全局配置，缺失时回退到实例或默认配置。"""
     name = request.path_params.get('name')
-    if not name:
-        return GeneratedConfig.CampaignSettings_ResourceRepository
-    validate_instance(name)
-    config = State.config_updater.read_file(name)
-    return deep_get(config, 'AutoMainStory.CampaignSettings.ResourceRepository',
-                    default=GeneratedConfig.CampaignSettings_ResourceRepository)
+    fallback = GeneratedConfig.CampaignSettings_ResourceRepository
+    if name:
+        validate_instance(name)
+        config = State.config_updater.read_file(name)
+        fallback = deep_get(
+            config,
+            'AutoMainStory.CampaignSettings.ResourceRepository',
+            default=fallback,
+        )
+    return resource_manager.configured_repository(fallback=fallback)
+
+
+async def _read_json_body(request: Request) -> dict:
+    """读取可选 JSON 请求体；空请求体返回空字典，格式非法时抛 ValueError。"""
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f'请求体 JSON 无效：{exc}') from None
+    if not isinstance(data, dict):
+        raise ValueError('请求体必须是 JSON 对象。')
+    return data
 
 
 async def status(request: Request):
-    """查询地图资源的本地版本、远端版本与同步状态。
-
-    访问远端要走网络，放到线程里执行；查询结果禁用缓存，否则同步进度会停在第一次的响应上。
-    """
+    """查询扩展资源的本地安装状态、远端版本与后台同步进度。"""
     # check=0 只读本地与缓存的远端信息，供同步过程中的轮询使用，避免每次都访问远端。
     check = request.query_params.get('check', '1') != '0'
     try:
@@ -45,13 +57,60 @@ async def status(request: Request):
 async def sync(request: Request):
     """触发一次后台资源同步，立即返回而不等待完成。
 
-    同步在独立线程里跑，进度要由 status 轮询获取；已有同步在跑时返回 409 而不是再起一个，
-    避免两个线程同时写 `data/resources/`。
+    可选 JSON 参数：
+    - modules: 指定模块键列表（Git 模式下按需同步；Mirror酱模式忽略并走全量/增量统一同步）
+    - mode: 'add'（默认，在已装模块基础上追加）或 'set'（精确同步给定集合）
+    - repository: 本次同时保存并使用的全局资源仓库地址
     """
     try:
         repository = _repository(request)
+        body = await _read_json_body(request)
     except InstanceNotFound as exc:
         return JSONResponse({'error': str(exc)}, status_code=404)
-    if not resource_manager.start_sync(repository):
+    except ValueError as exc:
+        return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=400)
+
+    if body.get('repository'):
+        try:
+            repository = resource_manager.set_repository(body['repository'])
+        except ValueError as exc:
+            return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=400)
+
+    modules = body.get('modules')
+    mode = body.get('mode', 'add')
+    try:
+        started = resource_manager.start_sync(repository=repository, modules=modules, mode=mode)
+    except ValueError as exc:
+        return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=400)
+
+    if not started:
         return JSONResponse({'status': 'error', 'message': '资源同步正在进行。'}, status_code=409)
     return JSONResponse({'status': 'success'})
+
+
+async def uninstall(request: Request):
+    """卸载指定资源模块并返回更新后的本地状态，同步进行中时返回 409。"""
+    try:
+        body = await _read_json_body(request)
+    except ValueError as exc:
+        return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=400)
+    modules = body.get('modules')
+    try:
+        result = await asyncio.to_thread(resource_manager.uninstall_modules, modules)
+    except ValueError as exc:
+        code = 409 if '正在进行' in str(exc) else 400
+        return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=code)
+    except OSError as exc:
+        return JSONResponse({'status': 'error', 'message': f'卸载资源失败：{exc}'}, status_code=500)
+    return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
+
+async def update_config(request: Request):
+    """保存全局资源仓库地址并立即返回重新检查后的资源状态。"""
+    try:
+        body = await _read_json_body(request)
+        repository = resource_manager.set_repository(body.get('repository'))
+    except ValueError as exc:
+        return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=400)
+    result = await asyncio.to_thread(resource_manager.status, True, repository)
+    return JSONResponse(result, headers={'Cache-Control': 'no-store'})

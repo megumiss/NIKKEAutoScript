@@ -11,8 +11,8 @@ from module.webui.security_entry import entry_info, regenerate_entry
 from . import routes_migration
 from . import (routes_bla, routes_calendar, routes_campaign, routes_config, routes_console, routes_cookie_sync,
                routes_deploy, routes_device,
-               routes_instances, routes_logs, routes_maintenance, routes_notify, routes_preview, routes_proxy,
-               routes_resource,
+               routes_instances, routes_logs, routes_lost_sector, routes_maintenance, routes_notify, routes_preview,
+               routes_proxy, routes_resource,
                routes_schedule, routes_search, routes_serial, routes_stats, routes_system, routes_tasks, routes_tools, ws)
 
 
@@ -34,6 +34,9 @@ def mount_api(app):
         Route('/api/campaign/notice', routes_campaign.notice, methods=['GET']),
         Route('/api/resource', routes_resource.status, methods=['GET']),
         Route('/api/resource/sync', routes_resource.sync, methods=['POST']),
+        Route('/api/resource/uninstall', routes_resource.uninstall, methods=['POST']),
+        Route('/api/resource/config', routes_resource.update_config, methods=['PATCH']),
+        Route('/api/lost-sector/assets/{path:path}', routes_lost_sector.asset, methods=['GET']),
         Route('/api/instances', routes_instances.instances, methods=['GET']),
         Route('/api/instances', routes_instances.create, methods=['POST']),
         Route('/api/avatars', routes_instances.avatar_list, methods=['GET']),

@@ -16,6 +16,7 @@ const PAGES: SearchPage[] = [
   { key: 'deploy', label: '部署', group: '系统', path: '/deploy' },
   { key: 'logs', label: '日志', group: '系统', path: '/logs' },
   { key: 'settings', label: '更新', group: '系统', path: '/settings' },
+  { key: 'resources', label: '资源管理', group: '系统', path: '/resources' },
   { key: 'about', label: '关于', group: '系统', path: '/about' },
   { key: 'helpers', label: '游戏助手', group: '其他', path: '/helpers' },
   { key: 'helpers-lost-sector', label: '迷失地区', group: '游戏助手', path: '/helpers/lost-sector' },

@@ -68,7 +68,7 @@ KIND_LABELS = {
 
 DICTIONARY_DIR = Path(__file__).resolve().parent / 'dictionaries'
 DEFAULT_SOURCE = Path(__file__).resolve().parents[2].parent / 'scan-reports' / 'lost-sector-solver.zip'
-DEFAULT_OUTPUT = Path(__file__).resolve().parents[2] / 'assets' / 'lost-sector'
+DEFAULT_OUTPUT = Path(__file__).resolve().parents[2] / 'data' / 'resources' / 'lost-sector'
 DEFAULT_MAPS = Path(__file__).resolve().parents[3] / 'lost-sector-map' / 'data' / 'maps.js'
 
 
