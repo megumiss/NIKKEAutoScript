@@ -12,7 +12,6 @@ MAPS_ROOT = Path(__file__).resolve().parents[3] / 'data' / 'chapter_maps'
 # 运行资源来自独立仓库；data/resources 是本地同步副本，不随主项目提交。
 # maps/ 为章节地图，models/campaign/ 为推图模型及元数据，lost-sector/ 为迷失地区攻略与地图资源。
 RESOURCE_ROOT = MAPS_ROOT.parent / 'resources'
-RESOURCE_CONFIG_FILE = MAPS_ROOT.parent / 'resource_config.json'
 DEFAULT_MAPS_ROOT = RESOURCE_ROOT / 'maps'
 DEFAULT_MODELS_ROOT = RESOURCE_ROOT / 'models' / 'campaign'
 DEFAULT_LOST_SECTOR_ROOT = RESOURCE_ROOT / 'lost-sector'

@@ -59,7 +59,11 @@ def poor_yaml_write(data, file, template_file=DEPLOY_TEMPLATE):
             value = "true"
         elif value is False:
             value = "false"
-        text = re.sub(f'{key}:.*?\n', f'{key}: {value}\n', text)
+        text = re.sub(
+            rf'(?m)^([ \t]*){re.escape(key)}:[^\r\n]*',
+            lambda match: f'{match.group(1)}{key}: {value}',
+            text,
+        )
 
     with open(file, 'w', encoding='utf-8', newline='') as f:
         f.write(text)

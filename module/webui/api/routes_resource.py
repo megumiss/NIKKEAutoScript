@@ -6,26 +6,16 @@ import json
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from module.config.config_generated import GeneratedConfig
-from module.config.deep import deep_get
 from module.webui.api.deps import InstanceNotFound, validate_instance
 from module.webui.resource import resource_manager
-from module.webui.setting import State
 
 
 def _repository(request: Request):
-    """解析本次请求使用的资源仓库地址；优先使用全局配置，缺失时回退到实例或默认配置。"""
+    """读取部署配置中的资源仓库地址；兼容带实例名路径时校验实例存在。"""
     name = request.path_params.get('name')
-    fallback = GeneratedConfig.CampaignSettings_ResourceRepository
     if name:
         validate_instance(name)
-        config = State.config_updater.read_file(name)
-        fallback = deep_get(
-            config,
-            'AutoMainStory.CampaignSettings.ResourceRepository',
-            default=fallback,
-        )
-    return resource_manager.configured_repository(fallback=fallback)
+    return resource_manager.configured_repository()
 
 
 async def _read_json_body(request: Request) -> dict:
@@ -106,11 +96,13 @@ async def uninstall(request: Request):
 
 
 async def update_config(request: Request):
-    """保存全局资源仓库地址并立即返回重新检查后的资源状态。"""
+    """保存资源仓库地址到部署配置并立即返回当前资源状态。"""
     try:
         body = await _read_json_body(request)
         repository = resource_manager.set_repository(body.get('repository'))
     except ValueError as exc:
         return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=400)
-    result = await asyncio.to_thread(resource_manager.status, True, repository)
+    except OSError as exc:
+        return JSONResponse({'status': 'error', 'message': f'保存部署配置失败：{exc}'}, status_code=500)
+    result = await asyncio.to_thread(resource_manager.status, False, repository)
     return JSONResponse(result, headers={'Cache-Control': 'no-store'})

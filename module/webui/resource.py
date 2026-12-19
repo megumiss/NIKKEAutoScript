@@ -21,8 +21,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from deploy.mirrorchyan import RESOURCE_RID, MirrorError, download, latest, read_cdk
-from module.campaign.map.paths import RESOURCE_CONFIG_FILE, RESOURCE_ROOT
-from module.config.config_generated import GeneratedConfig
+from module.campaign.map.paths import RESOURCE_ROOT
 from module.logger import logger
 from module.webui.setting import State
 
@@ -38,6 +37,7 @@ DEFAULT_REPOSITORY_OPTIONS = (
     'https://git.megumiss.top/megumiss/NIKKEAutoScriptResource',
     'https://gitee.com/megumiss/NIKKEAutoScriptResource',
 )
+DEFAULT_REPOSITORY = DEFAULT_REPOSITORY_OPTIONS[0]
 
 RESOURCE_MODULES = (
     {
@@ -123,28 +123,27 @@ class ResourceManager:
         """是否按部署页的统一更新源使用 Mirror酱同步资源。"""
         return getattr(State.deploy_config, 'UpdateSource', 'git') == 'mirrorchyan'
 
-    def configured_repository(self, fallback=None):
-        """读取全局资源仓库地址，未配置时回退到调用方传入值或默认仓库地址。"""
-        if RESOURCE_CONFIG_FILE.is_file():
-            try:
-                saved = json.loads(RESOURCE_CONFIG_FILE.read_text(encoding='utf-8'))
-                value = str(saved.get('repository') or '').strip()
-                if value:
-                    return value
-            except (OSError, ValueError):
-                pass
-        if fallback is not None and str(fallback).strip():
-            return str(fallback).strip()
-        return str(GeneratedConfig.CampaignSettings_ResourceRepository).strip()
+    def configured_repository(self, repository=None):
+        """读取部署配置中的资源仓库地址；调用方显式指定时使用传入值。"""
+        if repository is not None and str(repository).strip():
+            return str(repository).strip()
+        value = str(getattr(State.deploy_config, 'ResourceRepository', '') or '').strip()
+        return value or DEFAULT_REPOSITORY
 
     def set_repository(self, repository):
-        """持久化全局资源仓库地址并清空远端版本缓存，卸载全部资源时不会丢失。"""
+        """保存资源仓库地址到部署配置（config/deploy.yaml）并清空远端版本缓存。"""
         value = str(repository or '').strip()
         if not value or not re.match(r'^(https?://|git@)', value):
             raise ValueError('资源仓库地址必须以 http://、https:// 或 git@ 开头。')
-        RESOURCE_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        payload = {'repository': value}
-        RESOURCE_CONFIG_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        config = State.deploy_config
+        before = getattr(config, 'ResourceRepository', DEFAULT_REPOSITORY)
+        try:
+            config.ResourceRepository = value
+        except OSError:
+            object.__setattr__(config, 'ResourceRepository', before)
+            if 'ResourceRepository' in config.config:
+                config.config['ResourceRepository'] = before
+            raise
         with self.lock:
             self.remote = None
         return value
