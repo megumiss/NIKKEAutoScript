@@ -189,23 +189,27 @@ onMounted(async () => {
 
     <LostSectorPlayer v-else-if="level" :level="level" :levels="allLevels" @exit="router.push('/helpers/lost-sector')" @switch="openLevel" />
 
-    <div v-else-if="loadError && !isCatalog" class="card ls-state-card error">
-      <span class="ls-error-icon"><AppIcon name="alert-triangle" :size="22" /></span>
-      <div><h3>{{ sectorLabel(lostSectorId) }}</h3><p>{{ loadError }}</p></div>
+    <div v-else-if="loadError && !isCatalog" class="card ls-state-card" :class="{ error: !resourceMissing }">
+      <span class="ls-error-icon"><AppIcon :name="resourceMissing ? 'download' : 'alert-triangle'" :size="22" /></span>
+      <div>
+        <h3>{{ sectorLabel(lostSectorId) }}</h3>
+        <p>{{ resourceMissing ? '迷失地区扩展资源尚未下载，请前往「资源」页下载后再查看，或手动导入 schema v2 关卡包。' : loadError }}</p>
+      </div>
       <div class="ls-state-actions">
+        <button v-if="resourceMissing" class="btn sm accent" type="button" @click="goResources"><AppIcon name="download" :size="13" color="currentColor" />前往资源管理</button>
         <button class="btn sm" type="button" @click="router.push('/helpers/lost-sector')">返回关卡列表</button>
-        <button class="btn sm accent" type="button" :disabled="importBusy" @click="requestImport(lostSectorId)"><AppIcon name="import" :size="13" />导入此关卡</button>
+        <button class="btn sm" :class="{ accent: !resourceMissing }" type="button" :disabled="importBusy" @click="requestImport(lostSectorId)"><AppIcon name="import" :size="13" />导入此关卡</button>
       </div>
     </div>
 
     <div v-else class="ls-catalog-shell">
-      <header class="ls-hero">
+      <header class="ls-hero" :class="{ compact: !allLevels.length }">
         <div class="ls-hero-copy">
           <span class="ls-eyebrow">NIKKE · LOST SECTOR ATLAS</span>
           <h2>迷失地区攻略图鉴</h2>
           <p class="ls-hero-note">注意事项：求解步骤可能不准确，仅供参考，请以游戏内实际情况为准。</p>
         </div>
-        <div class="ls-hero-stats">
+        <div v-if="allLevels.length" class="ls-hero-stats">
           <div><strong>{{ catalogCounts.levels }}</strong><span>关卡</span></div>
           <div><strong>{{ catalogCounts.steps }}</strong><span>攻略步骤</span></div>
           <div><strong>{{ catalogCounts.frames }}</strong><span>状态帧</span></div>
@@ -215,7 +219,7 @@ onMounted(async () => {
         </div>
       </header>
 
-      <section class="ls-catalog-toolbar">
+      <section v-if="allLevels.length" class="ls-catalog-toolbar">
         <div class="ls-kind-tabs" role="tablist" aria-label="关卡类型">
           <button
             v-for="tab in kindTabs" :key="tab.key" type="button" role="tab" :aria-selected="kindFilter === tab.key"
@@ -304,6 +308,7 @@ onMounted(async () => {
 .ls-hidden-file { display: none; }
 .ls-catalog-shell { display: flex; flex-direction: column; gap: 14px; max-width: 1720px; margin: 0 auto; }
 .ls-hero { position: relative; display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 28px; overflow: hidden; padding: 26px 28px; border: 1px solid rgba(102,198,225,.24); border-radius: 18px; color: #eafcff; background: radial-gradient(650px 240px at 15% 0, rgba(50,173,208,.25), transparent 64%), radial-gradient(420px 260px at 90% 100%, rgba(92,121,240,.2), transparent 66%), linear-gradient(125deg, #0b2735 0%, #071923 54%, #0b2734 100%); box-shadow: 0 14px 34px rgba(0,0,0,.15); }
+.ls-hero.compact { grid-template-columns: minmax(0, 1fr); }
 .ls-hero::before { position: absolute; inset: 0; background-image: linear-gradient(rgba(122,207,230,.055) 1px, transparent 1px), linear-gradient(90deg, rgba(122,207,230,.055) 1px, transparent 1px); background-size: 36px 36px; content: ''; pointer-events: none; }
 .ls-hero::after { position: absolute; top: -140px; right: 16%; width: 360px; height: 360px; border: 1px solid rgba(118,214,237,.12); border-radius: 50%; box-shadow: 0 0 0 46px rgba(118,214,237,.035), 0 0 0 92px rgba(118,214,237,.02); content: ''; pointer-events: none; }
 .ls-hero-copy, .ls-hero-stats { position: relative; z-index: 1; }

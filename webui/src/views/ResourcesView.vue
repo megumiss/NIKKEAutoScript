@@ -95,6 +95,8 @@ const uninstallingKey = ref('')
 const confirmUninstallKey = ref('')
 const actionError = ref('')
 let pollTimer: number | undefined
+let requestSeq = 0
+let unmounted = false
 
 const highlightKey = computed(() => String(route.query.component || ''))
 const isMirror = computed(() => resource.value?.update_source === 'mirrorchyan')
@@ -181,44 +183,55 @@ const errorMessage = computed(() => actionError.value || resource.value?.error |
 
 async function load(check = true): Promise<void> {
   window.clearTimeout(pollTimer)
+  const seq = ++requestSeq
   if (check) checking.value = true
   try {
     const endpoint = check ? '/api/resource' : '/api/resource?check=0'
     const result: ResourceStatus = await api.get(endpoint)
+    if (unmounted || seq !== requestSeq) return
     resource.value = result
     if (!savingRepo.value) repoInput.value = result.repository || ''
     actionError.value = ''
     if (result.syncing) {
       pollTimer = window.setTimeout(() => void load(false), 1500)
-    } else if (!check) {
+    } else if (!check && result.local.installed_modules.length > 0) {
       pollTimer = window.setTimeout(() => void load(true), 300)
     }
   } catch (reason: any) {
+    if (unmounted || seq !== requestSeq) return
     actionError.value = reason?.message || String(reason)
   } finally {
-    if (check) checking.value = false
+    if (check && seq === requestSeq) checking.value = false
   }
 }
 
 async function saveRepository(value: string): Promise<void> {
   const trimmed = String(value || '').trim()
   if (!trimmed || trimmed === resource.value?.repository) return
+  window.clearTimeout(pollTimer)
+  const seq = ++requestSeq
+  checking.value = false
   savingRepo.value = true
   actionError.value = ''
   try {
     const result: ResourceStatus = await api.patch('/api/resource/config', { repository: trimmed })
+    if (unmounted || seq !== requestSeq) return
     resource.value = result
     repoInput.value = result.repository || trimmed
     toast.notify(t('资源仓库地址已保存'))
   } catch (reason: any) {
+    if (unmounted || seq !== requestSeq) return
     actionError.value = reason?.message || String(reason)
     if (resource.value?.repository) repoInput.value = resource.value.repository
   } finally {
-    savingRepo.value = false
+    if (seq === requestSeq) savingRepo.value = false
   }
 }
 
 async function triggerSync(payload: { modules?: string[]; mode?: 'add' | 'set' } = {}): Promise<void> {
+  window.clearTimeout(pollTimer)
+  requestSeq += 1
+  checking.value = false
   confirmUninstallKey.value = ''
   actionError.value = ''
   try {
@@ -249,23 +262,28 @@ async function confirmUninstall(key: string): Promise<void> {
     confirmUninstallKey.value = key
     return
   }
+  window.clearTimeout(pollTimer)
+  const seq = ++requestSeq
+  checking.value = false
   uninstallingKey.value = key
   confirmUninstallKey.value = ''
   actionError.value = ''
   try {
     const result: ResourceStatus = await api.post('/api/resource/uninstall', { modules: [key] })
+    if (unmounted || seq !== requestSeq) return
     resource.value = result
     toast.notify(t('模块资源已卸载'))
   } catch (reason: any) {
+    if (unmounted || seq !== requestSeq) return
     actionError.value = reason?.message || String(reason)
   } finally {
-    uninstallingKey.value = ''
+    if (seq === requestSeq) uninstallingKey.value = ''
   }
 }
 
 watch(() => route.fullPath, () => { confirmUninstallKey.value = '' })
-onMounted(() => { void load(true) })
-onBeforeUnmount(() => window.clearTimeout(pollTimer))
+onMounted(() => { void load(false) })
+onBeforeUnmount(() => { unmounted = true; window.clearTimeout(pollTimer) })
 </script>
 
 <template>
@@ -336,7 +354,7 @@ onBeforeUnmount(() => window.clearTimeout(pollTimer))
       </div>
     </article>
 
-    <div class="module-grid">
+    <div v-if="resource" class="module-grid">
       <article
         v-for="mod in moduleList"
         :key="mod.key"
