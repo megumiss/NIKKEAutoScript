@@ -31,6 +31,7 @@ const loadError = ref('')
 const importBusy = ref(false)
 const fileInput = ref<HTMLInputElement>()
 const kindFilter = ref<KindFilter>('all')
+const sortOrder = ref<'asc' | 'desc'>('asc')
 const kindTabs: Array<{ key: KindFilter; label: string }> = [
   { key: 'all', label: '全部' }, { key: 'normal', label: '普通' }, { key: 'ex', label: 'EX 关卡' },
 ]
@@ -50,7 +51,10 @@ const kindCounts = computed(() => ({
   normal: allLevels.value.filter(entry => entry.kind === 'normal').length,
   ex: allLevels.value.filter(entry => entry.kind === 'ex').length,
 }))
-const filteredLevels = computed(() => allLevels.value.filter(entry => kindFilter.value === 'all' || entry.kind === kindFilter.value))
+const filteredLevels = computed(() => {
+  const list = allLevels.value.filter(entry => kindFilter.value === 'all' || entry.kind === kindFilter.value)
+  return sortOrder.value === 'desc' ? [...list].reverse() : list
+})
 const catalogCounts = computed(() => catalog.value?.counts || {
   levels: allLevels.value.length,
   steps: allLevels.value.reduce((sum, entry) => sum + entry.steps, 0),
@@ -148,6 +152,10 @@ function previewImage(entry: CatalogLevel): string {
 
 function setKind(kind: KindFilter): void { kindFilter.value = kind }
 
+function toggleSort(): void {
+  sortOrder.value = sortOrder.value === 'asc' ? 'desc' : 'asc'
+}
+
 watch(lostSectorId, async id => {
   const generation = ++loadGeneration
   loadError.value = ''
@@ -214,6 +222,15 @@ onMounted(async () => {
             :class="{ active: kindFilter === tab.key }" @click="setKind(tab.key)"
           >{{ tab.label }}<span>{{ kindCounts[tab.key] }}</span></button>
         </div>
+        <button
+          class="ls-sort-btn"
+          type="button"
+          :title="sortOrder === 'asc' ? '当前升序，点击切换为降序' : '当前降序，点击切换为升序'"
+          @click="toggleSort"
+        >
+          <AppIcon name="sort-v" :size="14" />
+          <span>{{ sortOrder === 'asc' ? '升序' : '降序' }}</span>
+        </button>
       </section>
 
       <div v-if="loadingCatalog" class="card ls-state-card"><span class="ls-loading-ring"></span><div><strong>正在整理关卡目录…</strong><p>读取 48 关的规模、特色与地图缩略预览</p></div></div>
@@ -305,6 +322,8 @@ onMounted(async () => {
 .ls-kind-tabs button span { color: var(--text-3); font: 10px 'Cascadia Code', Consolas, monospace; }
 .ls-kind-tabs button.active { color: var(--text); background: var(--card); box-shadow: 0 1px 4px rgba(0,0,0,.12); }
 .ls-kind-tabs button.active span { color: var(--accent); }
+.ls-sort-btn { margin-left: auto; display: inline-flex; gap: 6px; align-items: center; height: 34px; padding: 0 12px; border: 1px solid var(--border); border-radius: 10px; color: var(--text-2); background: var(--card-2); font-size: 12px; font-weight: 650; white-space: nowrap; cursor: pointer; transition: border-color .16s, color .16s, background .16s; }
+.ls-sort-btn:hover { border-color: var(--accent); color: var(--text); background: var(--card); }
 .ls-result-line { display: flex; gap: 12px; align-items: center; padding: 0 3px; color: var(--text-3); font-size: 11px; }
 .ls-result-line b { color: var(--text-2); }
 
