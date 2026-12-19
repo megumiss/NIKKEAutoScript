@@ -12,6 +12,7 @@ type ModuleLocal = {
   installed: boolean
   version: string | null
   paths: string[]
+  full_paths?: string[]
   size_bytes: number
   approx_size_mb: number
   meta: { chapters?: number; levels?: number; models?: number; bundle_version?: string }
@@ -109,7 +110,7 @@ const moduleList = computed(() => {
     return {
       ...spec,
       local: localMod || {
-        key, installed: false, version: null, paths: [], size_bytes: 0, approx_size_mb: 0, meta: {},
+        key, installed: false, version: null, paths: [], full_paths: [], size_bytes: 0, approx_size_mb: 0, meta: {},
       },
       active: Boolean(status?.syncing && (!status.active_modules.length || status.active_modules.includes(key))),
     }
@@ -126,6 +127,16 @@ function formatSize(bytes: number): string {
   return mb >= 10 ? `${mb.toFixed(0)} MB` : `${mb.toFixed(1)} MB`
 }
 
+function moduleFullPaths(mod: ModuleLocal): string[] {
+  if (mod.full_paths?.length) return mod.full_paths
+  const root = String(resource.value?.local?.path || '').replace(/[\\/]+$/, '')
+  const sep = root.includes('\\') ? '\\' : '/'
+  return mod.paths.map(rel => {
+    const clean = rel.replace(/^[/\\]+/, '').replace(/\//g, sep)
+    return root ? `${root}${sep}${clean}` : rel
+  })
+}
+
 function moduleDetail(mod: ModuleLocal): string {
   const parts: string[] = []
   if (mod.meta?.chapters) parts.push(`${mod.meta.chapters} ${t('章地图')}`)
@@ -139,22 +150,6 @@ function moduleDetail(mod: ModuleLocal): string {
   }
   return parts.join(' · ')
 }
-
-const overallStateText = computed(() => {
-  const value = resource.value
-  if (!value) return t('正在检查资源…')
-  if (value.syncing) return value.log.length ? value.log[value.log.length - 1] : t('正在同步资源…')
-  if (value.state === 'failed') return t('同步失败')
-  if (value.condition === 'missing') return t('尚未下载资源')
-  if (value.condition === 'outdated') return t('有新版本可用')
-  if (value.condition === 'latest') return t('已是最新')
-  return value.remote?.error ? t('无法检查更新') : t('版本未知')
-})
-
-const overallStateClass = computed(() => [
-  resource.value?.condition,
-  { syncing: isSyncing.value, failed: resource.value?.state === 'failed' },
-])
 
 const modeHint = computed(() => {
   const value = resource.value
@@ -275,23 +270,29 @@ onBeforeUnmount(() => window.clearTimeout(pollTimer))
 
 <template>
   <section class="view resources-view">
-    <article class="card resource-hero-card">
+    <article class="card update-card">
       <div class="task-hero">
         <div class="task-icon"><AppIcon name="download" :size="22" /></div>
-        <div class="resource-summary">
-          <h2>{{ t('扩展资源管理') }}<span class="resource-pill" :class="overallStateClass">{{ overallStateText }}</span></h2>
+        <div class="update-summary">
+          <h2>{{ t('扩展资源管理') }}</h2>
           <div class="sub">
-            {{ t('更新源') }}：{{ isMirror ? t('Mirror酱') : t('Git源') }}
+            {{ t('当前版本') }} <code class="ver-pill">{{ resource?.local.version || '—' }}</code>
+            <template v-if="resource?.local.sha"> <code class="ver-pill">{{ resource.local.sha.slice(0, 8) }}</code></template>
+            · {{ isMirror ? t('Mirror酱') : t('Git源') }}
             <button class="inline-link" type="button" @click="router.push('/deploy')">{{ t('前往部署页切换') }}</button>
-            <template v-if="resource?.local.version"> · {{ t('版本') }} <code class="ver-pill">{{ resource.local.version }}</code></template>
-            <template v-if="resource?.local.sha"> · <code class="ver-pill">{{ resource.local.sha.slice(0, 8) }}</code></template>
+            <span v-if="isSyncing" class="update-hint"> · {{ resource?.log?.length ? resource.log[resource.log.length - 1] : t('正在同步资源…') }}</span>
+            <span v-else-if="resource?.state === 'failed'" class="update-error"> · {{ t('同步失败') }}</span>
+            <span v-else-if="resource?.condition === 'outdated'" class="update-hint"> · {{ t('有新版本可用') }}</span>
+            <span v-else-if="resource?.condition === 'latest'" class="sub"> · {{ t('已是最新') }}</span>
+            <span v-else-if="resource?.condition === 'missing'" class="update-hint"> · {{ t('尚未下载资源') }}</span>
             <template v-if="resource?.local.total_size_bytes"> · {{ t('已占用') }} {{ formatSize(resource.local.total_size_bytes) }}</template>
             <template v-if="resource?.local.synced_at"> · {{ t('同步于') }} {{ resource.local.synced_at }}</template>
           </div>
-          <p v-if="modeHint" class="mode-hint">{{ modeHint }}</p>
+          <p v-if="modeHint" class="update-cdk-hint">{{ modeHint }}</p>
+          <p v-if="errorMessage" class="update-cdk-hint update-error" role="status">{{ errorMessage }}</p>
         </div>
-        <div class="resource-actions">
-          <button class="btn" type="button" :disabled="checking || isSyncing" @click="load(true)">
+        <div class="update-actions">
+          <button class="btn primary" type="button" :disabled="checking || isSyncing" @click="load(true)">
             <span v-if="checking" class="btn-spin"></span>
             <AppIcon v-else name="refresh" :size="15" color="currentColor" />
             {{ checking ? t('检查中…') : t('检查更新') }}
@@ -310,27 +311,24 @@ onBeforeUnmount(() => window.clearTimeout(pollTimer))
         </div>
       </div>
 
-      <div v-if="!isMirror && resource" class="repo-row">
-        <div class="repo-label">
-          <label class="fname" for="global-resource-repo">{{ t('资源仓库地址') }}</label>
-          <div class="fhelp">{{ t('所有扩展资源共用的远端仓库地址，支持切换官方镜像源。') }}</div>
+      <div v-if="!isMirror && resource" class="group-body resource-config-body">
+        <div class="field field-wide">
+          <div class="field-label">
+            <label class="fname" for="global-resource-repo">{{ t('资源仓库地址') }}</label>
+            <div class="fhelp">{{ t('所有扩展资源共用的远端仓库地址，支持切换官方镜像源。') }}</div>
+          </div>
+          <div class="field-control">
+            <AppComboSelect
+              input-id="global-resource-repo"
+              :label="t('资源仓库地址')"
+              :model-value="repoInput"
+              :options="resource.repository_options"
+              :disabled="isSyncing || savingRepo"
+              @update:model-value="(val: string) => repoInput = val"
+              @change="(val: string) => saveRepository(val)"
+            />
+          </div>
         </div>
-        <div class="repo-control">
-          <AppComboSelect
-            input-id="global-resource-repo"
-            :label="t('资源仓库地址')"
-            :model-value="repoInput"
-            :options="resource.repository_options"
-            :disabled="isSyncing || savingRepo"
-            @update:model-value="(val: string) => repoInput = val"
-            @change="(val: string) => saveRepository(val)"
-          />
-        </div>
-      </div>
-
-      <div v-if="errorMessage" class="resource-alert error" role="status">
-        <AppIcon name="alert-triangle" :size="15" />
-        <span>{{ errorMessage }}</span>
       </div>
 
       <div v-if="isSyncing && resource?.log?.length" class="sync-log" role="status">
@@ -361,10 +359,11 @@ onBeforeUnmount(() => window.clearTimeout(pollTimer))
 
         <p class="module-desc">{{ t(mod.description) }}</p>
 
+        <div class="module-paths">
+          <code v-for="fullPath in moduleFullPaths(mod.local)" :key="fullPath" class="path-tag" :title="fullPath">{{ fullPath }}</code>
+        </div>
+
         <div class="module-foot">
-          <div class="module-paths">
-            <code v-for="path in mod.local.paths" :key="path" class="path-tag">{{ path }}</code>
-          </div>
           <div class="module-actions">
             <button
               v-if="mod.local.installed && mod.openPath"
@@ -420,25 +419,17 @@ onBeforeUnmount(() => window.clearTimeout(pollTimer))
 <style scoped>
 .resources-view { display: flex; flex-direction: column; gap: 16px; }
 .resources-view > * { flex-shrink: 0; }
-.resource-hero-card { overflow: hidden; }
-.resource-hero-card .task-hero { margin-bottom: 0; }
-.resource-summary { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.resource-summary h2 { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.resource-actions { display: flex; flex-wrap: wrap; gap: 10px; }
-.mode-hint { margin: 8px 0 0; font-size: 12.5px; color: var(--text-2); line-height: 1.5; }
+.update-card { overflow: hidden; }
+.update-card .task-hero { margin-bottom: 0; }
+.update-summary { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.update-cdk-hint { margin-top: 8px; color: var(--text-2); font-size: 12.5px; line-height: 1.6; }
 .inline-link { margin-left: 8px; padding: 0; border: 0; background: none; color: var(--accent); font: inherit; font-size: 12.5px; cursor: pointer; text-decoration: underline; }
-.resource-pill { padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; color: var(--accent); background: var(--accent-soft); }
-.resource-pill.latest { color: var(--green, #16a34a); background: rgba(34, 197, 94, .14); }
-.resource-pill.missing, .resource-pill.outdated, .resource-pill.failed { color: var(--red); background: var(--red-soft); }
-.repo-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 22px; border-top: 1px solid var(--border); flex-wrap: wrap; }
-.repo-label { flex: 1; min-width: 220px; }
-.repo-control { flex: 1.4; min-width: 280px; }
-.resource-alert { display: flex; align-items: center; gap: 8px; padding: 10px 22px 14px; font-size: 12.5px; }
-.resource-alert.error { color: var(--red); }
+.resource-config-body { border-top: 1px solid var(--border); }
 .sync-log { margin: 0 22px 16px; padding: 10px 14px; border-radius: 10px; background: var(--surface-2, rgba(127, 127, 127, .08)); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--text-2); display: flex; flex-direction: column; gap: 4px; }
 .sync-log-line { overflow-wrap: anywhere; }
-.module-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
-.module-card { padding: 20px 22px; display: flex; flex-direction: column; gap: 12px; border: 1px solid var(--border); transition: border-color .18s ease, box-shadow .18s ease; }
+.module-grid { display: flex; flex-wrap: wrap; gap: 16px; align-items: stretch; }
+.module-card { width: min(100%, 420px); padding: 20px 22px; display: flex; flex-direction: column; gap: 12px; border: 1px solid var(--border); transition: border-color .18s ease, box-shadow .18s ease; }
 .module-card.highlighted { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .module-head { display: flex; align-items: flex-start; gap: 14px; }
 .module-icon { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; background: var(--surface-2, rgba(127, 127, 127, .1)); flex-shrink: 0; }
@@ -447,12 +438,15 @@ onBeforeUnmount(() => window.clearTimeout(pollTimer))
 .module-title-row h3 { margin: 0; font-size: 16px; font-weight: 700; }
 .module-meta { margin-top: 4px; font-size: 12.5px; color: var(--text-2); }
 .module-desc { margin: 0; font-size: 13px; line-height: 1.6; color: var(--text-2); flex: 1; }
-.module-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--border); }
-.module-paths { display: flex; gap: 6px; flex-wrap: wrap; }
-.path-tag { padding: 2px 7px; border-radius: 6px; font-size: 11.5px; background: var(--surface-2, rgba(127, 127, 127, .1)); color: var(--text-2); }
+.module-paths { display: flex; flex-direction: column; gap: 5px; }
+.path-tag { display: block; padding: 4px 8px; border-radius: 6px; font-size: 11.5px; line-height: 1.45; background: var(--surface-2, rgba(127, 127, 127, .08)); color: var(--text-2); word-break: break-all; }
+.module-foot { display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--border); }
 .module-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.resource-pill { padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; color: var(--accent); background: var(--accent-soft); }
+.resource-pill.latest { color: var(--green, #16a34a); background: rgba(34, 197, 94, .14); }
+.resource-pill.missing, .resource-pill.outdated, .resource-pill.failed { color: var(--red); background: var(--red-soft); }
 .unified-note { font-size: 12px; color: var(--text-2); }
 @media (max-width: 700px) {
-  .resource-actions { width: 100%; justify-content: flex-end; }
+  .update-actions { width: 100%; justify-content: flex-end; }
 }
 </style>

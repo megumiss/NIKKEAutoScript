@@ -271,6 +271,7 @@ class ResourceManager:
                 'installed': installed,
                 'version': version if installed else None,
                 'paths': list(item['paths']),
+                'full_paths': [str((RESOURCE_ROOT / rel).resolve()) for rel in item['paths']],
                 'size_bytes': size_bytes,
                 'approx_size_mb': item['approx_size_mb'],
                 'meta': meta,
