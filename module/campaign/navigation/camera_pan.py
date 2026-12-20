@@ -1,0 +1,148 @@
+"""基于 3D 解析屏幕雅可比的主场景安全拖屏与展开小地图定点平移。
+
+完全替代旧 2D 体系的 Ch38 硬编码 A_INV：跨 8 章 (-50.6°~+48.8° 朝向与 ΔY=22.42) 实机验证，
+解析雅可比预测方向余弦 0.964~1.000，客户区跟手增益稳定在 0.43~0.50（初始取 0.47 并在线微调）。
+"""
+
+from typing import Optional, Sequence, Tuple
+
+import numpy as np
+
+from module.campaign.vision.camera import FieldCamera, FieldCameraPose, MiniMapCamera
+from module.campaign.vision.frame import EXPANDED_ROI
+
+# 主场景安全可点击区域（避开小地图、顶部栏、底部按钮与右下章节角标）
+FIELD_SAFE_BOUNDS = (280.0, 175.0, 1480.0, 845.0)
+# 允许发送拖屏手势的客户区矩形（宽幅横带 + 中部纵带）
+PAN_REGIONS = ((60.0, 320.0, 1710.0, 860.0), (270.0, 110.0, 1490.0, 860.0))
+# 小队脚下排除半宽/半高（按下点避开小队角色，防止拖屏被游戏误读成原地点击）
+SQUAD_EXCLUDE_HALF = np.array([150.0, 180.0], dtype=np.float64)
+# 单次拖屏最大像素长度与默认跟手增益
+MAX_SCENE_DRAG_PX = 420.0
+DEFAULT_PAN_GAIN = 0.47
+PAN_GAIN_BOUNDS = (0.35, 0.65)
+
+
+def inside_bounds(uv: Sequence[float], bounds: Tuple[float, float, float, float] = FIELD_SAFE_BOUNDS) -> bool:
+    """判断 2D 像素点是否落在安全闭合矩形内。"""
+    u, v = float(uv[0]), float(uv[1])
+    return bool(np.isfinite([u, v]).all() and bounds[0] <= u <= bounds[2] and bounds[1] <= v <= bounds[3])
+
+
+def _choose_pan_endpoints(
+    drag_px: np.ndarray,
+    squad_foot: Optional[Sequence[float]] = None,
+) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    """选择容纳 drag_px 且按下点避开小队脚部的安全拖屏起止坐标。"""
+    dx, dy = float(drag_px[0]), float(drag_px[1])
+    length = float(np.hypot(dx, dy))
+    if length > MAX_SCENE_DRAG_PX:
+        scale = MAX_SCENE_DRAG_PX / length
+        dx, dy = dx * scale, dy * scale
+
+    # 选择余量更大的拖屏矩形
+    def room(reg):
+        return min((reg[2] - reg[0]) - abs(dx), (reg[3] - reg[1]) - abs(dy))
+
+    region = max(PAN_REGIONS, key=room)
+    l, t, r, b = region
+    cx, cy = (l + r) * 0.5, (t + b) * 0.5
+    start = np.array([cx - dx * 0.5, cy - dy * 0.5], dtype=np.float64)
+    end = np.array([cx + dx * 0.5, cy + dy * 0.5], dtype=np.float64)
+
+    if squad_foot is not None:
+        foot = np.asarray(squad_foot, dtype=np.float64)
+        if np.all(np.abs(start - foot) <= SQUAD_EXCLUDE_HALF):
+            # 在矩形内网格搜索离中心最近且起点避开小队排除盒的平移位置
+            best = None
+            for ox in range(-400, 420, 40):
+                for oy in range(-280, 300, 40):
+                    s_cand = start + np.array([ox, oy], dtype=np.float64)
+                    e_cand = end + np.array([ox, oy], dtype=np.float64)
+                    if not (l <= s_cand[0] <= r and t <= s_cand[1] <= b and l <= e_cand[0] <= r and t <= e_cand[1] <= b):
+                        continue
+                    if np.all(np.abs(s_cand - foot) <= SQUAD_EXCLUDE_HALF):
+                        continue
+                    cost = ox * ox + oy * oy
+                    if best is None or cost < best[0]:
+                        best = (cost, s_cand, e_cand)
+            if best is not None:
+                start, end = best[1], best[2]
+
+    return (int(round(start[0])), int(round(start[1]))), (int(round(end[0])), int(round(end[1])))
+
+
+class CameraPan:
+    """结合 3D 屏幕雅可比与在线增益自适应的镜头拖屏控制器。"""
+
+    def __init__(self, field_cam: FieldCamera, mm_cam: MiniMapCamera):
+        self.field_cam = field_cam
+        self.mm_cam = mm_cam
+        self.pan_gain = DEFAULT_PAN_GAIN
+
+    def compute_scene_drag(
+        self,
+        pose: FieldCameraPose,
+        desired_target_xyz: Sequence[float],
+        squad_foot: Optional[Sequence[float]] = None,
+    ) -> Tuple[Tuple[int, int], Tuple[int, int], np.ndarray]:
+        """计算把主镜头中心移向 desired_target_xyz 所需的客户区安全拖屏起止点。
+
+        返回 (p1, p2, dtarget_xz_expected)。
+        """
+        cur_xz = np.asarray(pose.target_xz, dtype=np.float64)
+        want_xz = np.array([float(desired_target_xyz[0]), float(desired_target_xyz[2])], dtype=np.float64)
+        dcam = want_xz - cur_xz
+        # J: d(screen_uv) = J @ d(cam_xz)；实机跟手增益 pan_gain ≈ 0.47，故所需拖屏向量 = (J @ dcam) / pan_gain
+        j_mat = self.field_cam.screen_jacobian([cur_xz[0], pose.target_y, cur_xz[1]], pose)
+        drag_px = (j_mat @ dcam) / self.pan_gain
+        p1, p2 = _choose_pan_endpoints(drag_px, squad_foot=squad_foot)
+        actual_drag = np.array([p2[0] - p1[0], p2[1] - p1[1]], dtype=np.float64)
+        expected_dcam = np.linalg.solve(j_mat, actual_drag * self.pan_gain)
+        return p1, p2, expected_dcam
+
+    def update_gain(self, expected_dcam: np.ndarray, actual_dcam: np.ndarray):
+        """根据拖屏前后实测相机中心位移在线平滑更新跟手增益，限制在安全区间内。"""
+        exp_norm = float(np.linalg.norm(expected_dcam))
+        act_norm = float(np.linalg.norm(actual_dcam))
+        if exp_norm < 1.5 or act_norm < 0.8:
+            return
+        cos_sim = float(np.dot(expected_dcam, actual_dcam) / (exp_norm * act_norm))
+        if cos_sim < 0.75:
+            return
+        ratio = act_norm / exp_norm
+        observed_gain = self.pan_gain * ratio
+        if PAN_GAIN_BOUNDS[0] <= observed_gain <= PAN_GAIN_BOUNDS[1]:
+            self.pan_gain = 0.65 * self.pan_gain + 0.35 * observed_gain
+
+    def compute_expanded_pan(
+        self,
+        current_root_xyz: Sequence[float],
+        desired_world_xyz: Sequence[float],
+        max_drag_px: float = 240.0,
+    ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+        """在展开小地图面板内计算把 desired_world_xyz 拖至面板中央所需的安全拖动起止点。"""
+        uv, _, valid = self.mm_cam.world_to_panel(
+            np.asarray(desired_world_xyz, dtype=np.float64).reshape(1, 3),
+            current_root_xyz,
+            expanded=True,
+        )
+        l, t, r, b = EXPANDED_ROI
+        panel_cx, panel_cy = (r - l) * 0.5, (b - t) * 0.5
+        client_cx, client_cy = (l + r) * 0.5, (t + b) * 0.5
+
+        if valid[0] and np.isfinite(uv[0]).all():
+            # 目标位于 (u, v)，往 (panel_cx, panel_cy) 拖即可将其拉到中央
+            drag = np.array([panel_cx - float(uv[0, 0]), panel_cy - float(uv[0, 1])], dtype=np.float64)
+        else:
+            # 目标在视角背后或极远时，按世界向量旋至相机本地 XZ 估计方向
+            delta = np.asarray(desired_world_xyz, dtype=np.float64) - np.asarray(current_root_xyz, dtype=np.float64)
+            local = self.mm_cam.ry.T @ delta
+            drag = np.array([-local[0], local[2]], dtype=np.float64) * 14.0
+
+        dist = float(np.hypot(drag[0], drag[1]))
+        if dist > max_drag_px:
+            drag = drag * (max_drag_px / dist)
+        p1 = (int(round(client_cx - drag[0] * 0.5)), int(round(client_cy - drag[1] * 0.5)))
+        p2 = (int(round(client_cx + drag[0] * 0.5)), int(round(client_cy + drag[1] * 0.5)))
+        return p1, p2

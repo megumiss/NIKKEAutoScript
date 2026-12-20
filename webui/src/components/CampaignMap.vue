@@ -37,31 +37,16 @@ const routeLines = computed(() => (['destination', 'execution'] as const).flatMa
 const emit = defineEmits<{ error: [] }>()
 const marker = computed(() => props.size[0] * .012)
 const statusLabels: Record<RememberedEnemy['status'], string> = { pending: '待处理', engaged: '已交战', unreachable: '暂时走不到' }
-/** 新快照按后端确认字段展示，不再把历史位置与当前检测猜测关联；旧快照仍兼容原展示。 */
+/** 按后端 3D 真值状态展示已确认敌人；小地图面板无 memory 时直接展示当前帧检测。 */
 const enemyMarkers = computed(() => {
-  if (props.confirmationAware || props.remembered.some(enemy => enemy.confirmed !== undefined)) {
-    return props.remembered.filter(enemy => enemy.confirmed).map(enemy => ({
+  if (props.remembered.length) {
+    return props.remembered.filter(enemy => enemy.confirmed !== false).map(enemy => ({
       ...enemy, visible: enemy.visible ?? false, confidence: null as number | null,
     }))
   }
-  const markers = props.remembered.map(enemy => ({ ...enemy, visible: false, confidence: null as number | null }))
-  const matched = new Set<number>()
-  props.enemies.forEach((enemy, index) => {
-    let nearest = -1
-    let distance = marker.value * 1.6
-    markers.forEach((memory, candidate) => {
-      if (candidate >= props.remembered.length || matched.has(candidate) || (memory.kind ?? 'normal') !== enemy.kind) return
-      const span = Math.hypot(memory.position[0] - enemy.position[0], memory.position[1] - enemy.position[1])
-      if (span <= distance) { nearest = candidate; distance = span }
-    })
-    if (nearest >= 0) {
-      matched.add(nearest)
-      markers[nearest] = { ...markers[nearest], position: enemy.position, visible: true, confidence: enemy.confidence }
-    } else {
-      markers.push({ ...enemy, id: `visible-${index}`, status: 'pending', visible: true })
-    }
-  })
-  return markers
+  return props.enemies.map((enemy, index) => ({
+    ...enemy, id: `visible-${index}`, status: 'pending' as const, visible: true,
+  }))
 })
 /** 历史位置仅用线索圆点展示，不与已确认敌人共享三角形标记。 */
 const enemyHints = computed(() => props.remembered.filter(enemy => enemy.confirmed === false))
@@ -84,7 +69,7 @@ function transferAngle(transfer: ElevatorTransfer) {
     <g v-for="route in routeLines" :key="route.kind" class="planned-route" :class="route.kind">
       <polyline class="route-outline" :points="route.points" vector-effect="non-scaling-stroke" />
       <polyline :points="route.points" vector-effect="non-scaling-stroke" />
-      <title>{{ t(route.kind === 'execution' ? '本段路线' : '目的地路线') }} · {{ route.distance.toFixed(1) }} {{ t('地图像素') }}</title>
+      <title>{{ t(route.kind === 'execution' ? '本段路线' : '目的地路线') }} · {{ route.distance.toFixed(1) }} {{ t('世界单位') }}</title>
     </g>
     <g v-for="transfer in annotations?.transfers ?? []" :key="transfer.id" class="elevator-transfer">
       <line :x1="transfer.entry[0]" :y1="transfer.entry[1]" :x2="transfer.exit[0]" :y2="transfer.exit[1]" vector-effect="non-scaling-stroke" />

@@ -14,8 +14,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from module.campaign.navigation.controls import ENTER_BATTLE_TPL
-from module.campaign.vision.minimap import map_visible, minimap_control_visible
+from module.campaign.vision.frame import map_visible, minimap_control_visible
 from module.simulation_room.assets import END_FIGHTING
 from module.ui.assets import SKIP
 
@@ -28,6 +27,9 @@ def _load(name):
     if image is None:
         raise FileNotFoundError(ASSETS / name)
     return image
+
+
+ENTER_BATTLE_TPL = _load('enter_battle_tpl.png')
 
 
 AUTO_TPL = _load('battle_auto.png')

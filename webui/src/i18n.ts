@@ -32,6 +32,8 @@ export const staticLabels: Record<string, Record<string, string>> = {
   "本段路线": { 'en-US': "Current leg", 'ja-JP': "現在区間の経路" },
   "目的地路线": { 'en-US': "Route to destination", 'ja-JP': "目的地への経路" },
   "地图像素": { 'en-US': "map px", 'ja-JP': "マップ px" },
+  "世界单位": { 'en-US': "world units", 'ja-JP': "ワールド単位" },
+  "定点侦察": { 'en-US': "Targeted Scout", 'ja-JP': "定点偵察" },
   "沿路推进": { 'en-US': "Advance along route", 'ja-JP': "経路に沿って移動" },
   "未探索区域": { 'en-US': "Unexplored area", 'ja-JP': "未探索エリア" },
   "复核光幕": { 'en-US': "Check barrier", 'ja-JP': "バリアを再確認" },

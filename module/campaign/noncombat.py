@@ -9,7 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from module.campaign.map.paths import CHAPTER_NAMES_FILE
+from module.campaign.world.catalog import CHAPTER_NAMES_FILE
 from module.campaign.vision import battle
 from module.campaign.vision.chapter import chapter_identity
 from module.logger import logger

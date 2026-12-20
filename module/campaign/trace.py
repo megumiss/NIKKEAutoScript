@@ -11,8 +11,7 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from module.campaign.vision.observation import CampaignObserver
-from module.campaign.vision.matching import ROI
+from module.campaign.vision.frame import crop_panel, minimap_state
 from module.logger import logger
 
 FRAME_INTERVAL = 1.0
@@ -170,10 +169,8 @@ class CampaignTrace:
             row = dict(sequence=self.sequence, time=datetime.now().isoformat(timespec='milliseconds'),
                        elapsed=round(now - self.started, 3), event=event, **trace_value(details))
             if field is not None and (force or now - self.last_sample >= FRAME_INTERVAL):
-                mode, panel = CampaignObserver.minimap_mode_and_panel(field)
-                if mode == 'compact':
-                    x1, y1, x2, y2 = np.rint(np.asarray(ROI) * (1776 / 1920)).astype(int)
-                    panel = field[y1:y2, x1:x2]
+                mode = minimap_state(field)
+                panel = crop_panel(field, expanded=(mode == 'expanded')) if mode in ('compact', 'expanded') else None
                 encoded = []
                 ok, image = cv2.imencode('.jpg', field, [cv2.IMWRITE_JPEG_QUALITY, 92])
                 if not ok:

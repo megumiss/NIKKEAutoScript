@@ -1,7 +1,7 @@
 """资源仓库（章节地图、模型与迷失地区等运行数据）的本地同步与按模块管理。
 
 本地副本固定在 data/resources，布局与远端仓库一致：version.json 记录整体版本与各类数据的版本，
-maps/ 与 models/campaign/ 存放自动推图数据，lost-sector/ 存放迷失地区攻略与地图资源。
+campaign/ 与 models/campaign/ 存放自动推图数据，lost-sector/ 存放迷失地区攻略与地图资源。
 更新源为 Mirror酱时按完整包或增量包统一同步全部资源；更新源为 Git 时支持按功能模块稀疏检出
 （sparse-checkout + partial clone 按需拉取）与单独卸载；无 Git 时退化为下载 GitHub 分支完整压缩包。
 同步在后台线程执行，界面轮询状态。
@@ -21,7 +21,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from deploy.mirrorchyan import RESOURCE_RID, MirrorError, download, latest, read_cdk
-from module.campaign.map.paths import RESOURCE_ROOT
+from module.campaign.world.catalog import RESOURCE_ROOT
 from module.logger import logger
 from module.webui.setting import State
 
@@ -42,10 +42,10 @@ DEFAULT_REPOSITORY = DEFAULT_REPOSITORY_OPTIONS[0]
 RESOURCE_MODULES = (
     {
         'key': 'campaign',
-        'paths': ('maps', 'models/campaign'),
-        'version_keys': ('maps', 'models'),
-        'check_paths': ('maps', 'models/campaign/bundle.json'),
-        'approx_size_mb': 70,
+        'paths': ('campaign', 'models/campaign'),
+        'version_keys': ('campaign', 'models'),
+        'check_paths': ('campaign/manifest.json', 'models/campaign/bundle.json'),
+        'approx_size_mb': 35,
     },
     {
         'key': 'lost-sector',

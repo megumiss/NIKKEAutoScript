@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 LABELS = ['scene_squad_arrow', 'scene_collectible_indicator', 'minimap_enemy_normal',
           'minimap_enemy_ex', 'minimap_squad_ring', 'scene_ground_mechanism_off',
           'scene_ground_mechanism_on', 'scene_elevator_start', 'scene_elevator_end']
-DEFAULT_ROOTS = ['data/chapter_maps/local', 'log/campaign', 'log/campaign_prototype', 'log/chapter_maps']
+DEFAULT_ROOTS = ['log/campaign', 'log/campaign_prototype']
 EXCLUDE = re.compile(r'annotat|alignment|mosaic|reconstruct|coverage|preview|overlay|mask|_plan|_match', re.I)
 
 

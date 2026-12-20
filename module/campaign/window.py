@@ -14,8 +14,7 @@ import numpy as np
 import win32gui
 
 from module.campaign.vision.chapter import CLIENT_SIZE
-from module.campaign.vision.minimap import map_visible
-from module.campaign.vision.observation import EXPANDED_ROI
+from module.campaign.vision.frame import EXPANDED_ROI, map_visible
 from module.logger import logger
 
 

@@ -1,0 +1,43 @@
+# 自动推图 3D 架构说明
+
+自动推图模块（`module/campaign/`）以游戏解包得到的 3D 导航网格（`bg_navi`）、相机参数（`CameraPoint` / `MiniMapCamera`）与按难度拆分的关卡实体数据为唯一真值源，覆盖 **Normal** 与 **Hard** 两个难度（不涉及 Story 导航与滚轮缩放）。
+
+## 1. 数据包（`data/resources/campaign/`）
+
+| 文件 | 内容 |
+| --- | --- |
+| `manifest.json` | 数据包版本、`minimap_camera`、`minimap_hud`、`marker_offsets_y`、全 51 章索引与 52 份 SHA-256 校验和 |
+| `navi.npz` | 62,747 个 `float32` `bg_navi` 三角面（按章偏移索引，Normal/Hard 共用） |
+| `chapters/ch00.json` – `ch50.json` | 每章 `CameraPoint`（`yaw_deg` / `pitch_deg` / `fov_deg` / `default_dist`）及 `normal`/`hard` 的 `squad_spawners`、`stages`、`doors`、`triggers`、`portals`、`portal_sets`、`items` |
+
+资源管理与校验命令：
+
+```powershell
+python -m dev_tools.campaign.verify_package
+python -m dev_tools.campaign.probe --verify-all
+```
+
+导出脚本：`dev_tools/campaign/export_package.py`（从解包数据重新生成完整数据包）。
+
+## 2. 模块分层
+
+- **`module/campaign/world/`（3D 世界层）**
+  - `schema.py` / `catalog.py`：数据包 Schema、校验、加载与章节名称表（`chapter_names.json`）。
+  - `navmesh.py`：`NavMesh` 3D 空间哈希焊接三角网（按 3D 坐标焊接以隔离立体立交层）、向量化 Möller–Trumbore 射线求交、精确 3D `Door` 线段边切割、`PortalPair` 传送边图构建、3D A* 与 LOS 路径拉直、以及 `find_blocking_doors()` 阻挡光幕反查。
+  - `canvas.py`：`ChapterCanvas` 按 `-yaw_deg` 旋转并带高差着色的内存 PNG 正交投影渲染，为 WebUI `/api/{name}/campaign/map/{chapter}` 按需出图（LRU 缓存，无需静态 `map.png`）。
+- **`module/campaign/vision/`（3D 视觉层）**
+  - `frame.py`：1776×999 逻辑坐标下的小地图区域常量、状态判定、蓝色道路提取（`B - R > 89.25`）与 HUD 遮罩。
+  - `detector.py`：三组 ONNX YOLO 检测器封装（`minimap` / `scene` / `scene_items`）。
+  - `camera.py`：解析透视相机 `MiniMapCamera`（`fov=60°`, `pitch=55°`, `compact/expanded` 缩放）与 `FieldCamera`（`fov=40°`, `pitch=45°`, 固定相机距、三档鲁棒位姿拟合、解析 3D 屏幕雅可比拖拽映射）。
+  - `localizer.py`：`MinimapLocalizer` 已知朝向单角度粗搜索 + 局部高程种子 + 均匀步长 Nelder-Mead 精配准 + 战争迷雾双准入 + Warm-Start 增量跟踪。
+  - `observer.py`：`CampaignObserver` 将 YOLO 检测直接经 `MiniMapCamera` / `FieldCamera` 射线反投回 3D 真值实体 ID；`expanded` 模式下严格跳过 `scene.onnx` 以避免小地图蓝格误检光幕。
+- **`module/campaign/planning/`（状态与规划层）**
+  - `state.py`：`WorldState` 以真值 ID 维护 `stage` / `door` / `trigger` / `item` 状态并接收每帧 `FrameObservation`。
+  - `planner.py`：`GoalPlanner` 综合主线推进（`story`）与全清（`clear_all`），通过 `NavMesh` 与 `Door -> bind_trigger_ids` 绑定关系自动生成打怪、踩机关、拾遗物、过传送门或探图动作。
+  - `scout.py`：基于 `parents_id` 拓扑前置与未探明前沿的 3D 探图选点。
+- **`module/campaign/navigation/`（执行与恢复层）**
+  - `camera_pan.py`：`CameraPan` 基于 `FieldCamera` 解析雅可比的大地图平移与在线 `pan_gain` EMA 微调（不执行滚轮缩放）。
+  - `navigator.py`：`Navigator` 沿 3D `NavPath` 分段行进、传送门穿越、卡阻检测与大地图直点。
+  - `interact.py` / `recovery.py`：入战确认、机关触发、遗物拾取、切章后小地图插值稳定等待（`wait_minimap_settled`）与紧凑/展开定位恢复。
+- **`module/campaign/campaign.py` & `session.py`**
+  - `Campaign` 任务入口与 `CampaignSession` 会话状态机、WebUI 实时快照构建（世界坐标投影至 `ChapterCanvas` 像素）。

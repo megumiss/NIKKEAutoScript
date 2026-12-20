@@ -1,0 +1,498 @@
+"""基于游戏原生 bg_navi 3D 三角网的 NavMesh 射线求交、动态光幕断边与 3D A* 寻路。
+
+立体交叉道路（高架桥、上下层平台）的三维顶点 y 值不同，顶点焊接按三维空间哈希进行，
+天然保持上下层独立连通、绝不误连通。传送门作为带动作标记的跨区图边接入 A*。
+"""
+
+from collections import defaultdict
+from dataclasses import dataclass
+import heapq
+import math
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+from module.campaign.world.schema import DoorObj, PortalPair
+
+# 三维顶点空间焊接精度（世界单位）：吸收导出时的微小浮点抖动，同时不合并不同高程层。
+VERTEX_WELD_TOL = 0.05
+# 门宽度两侧外扩余量（世界单位），防止窄路门边缘留出斜向缝隙。
+DOOR_CUT_MARGIN = 0.8
+# 判定门线段与三角边属于同一高程层的最大垂直差（世界单位）。
+DOOR_VERTICAL_TOL = 2.5
+# 传送门跳边的等效步行代价，鼓励直走同层道路、需要跨区时再走传送门。
+PORTAL_EDGE_COST = 8.0
+
+
+@dataclass(frozen=True)
+class NavSegment:
+    """一段连续步行路点，或一次传送门跳转。"""
+
+    kind: str                       # 'walk' | 'portal'
+    points: Tuple[Tuple[float, float, float], ...]
+    portal_id: Optional[str] = None
+    enter_pos: Optional[Tuple[float, float, float]] = None
+    exit_pos: Optional[Tuple[float, float, float]] = None
+
+
+@dataclass(frozen=True)
+class NavPath:
+    """完整的 3D 寻路结果（已按同层通道做拉直简化）。"""
+
+    points: Tuple[Tuple[float, float, float], ...]
+    segments: Tuple[NavSegment, ...]
+    distance: float
+    uses_portal: bool
+
+
+def _segments_intersect_2d(a1: np.ndarray, a2: np.ndarray, b1: np.ndarray, b2: np.ndarray) -> bool:
+    """判断 2D 平面上两闭合线段 a1-a2 与 b1-b2 是否相交（含端点接触）。"""
+    def cross(o, p, q):
+        return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+
+    if (max(a1[0], a2[0]) < min(b1[0], b2[0]) - 1e-6 or
+            max(b1[0], b2[0]) < min(a1[0], a2[0]) - 1e-6 or
+            max(a1[1], a2[1]) < min(b1[1], b2[1]) - 1e-6 or
+            max(b1[1], b2[1]) < min(a1[1], a2[1]) - 1e-6):
+        return False
+    d1 = cross(a1, a2, b1)
+    d2 = cross(a1, a2, b2)
+    d3 = cross(b1, b2, a1)
+    d4 = cross(b1, b2, a2)
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)):
+        return True
+    eps = 1e-6
+    return abs(d1) <= eps or abs(d2) <= eps or abs(d3) <= eps or abs(d4) <= eps
+
+
+def _point_to_segment_dist_2d(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    ab = b - a
+    denom = float(ab[0] * ab[0] + ab[1] * ab[1])
+    if denom < 1e-9:
+        return float(np.hypot(p[0] - a[0], p[1] - a[1]))
+    t = max(0.0, min(1.0, float(((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / denom)))
+    proj = a + t * ab
+    return float(np.hypot(p[0] - proj[0], p[1] - proj[1]))
+
+
+class NavMesh:
+    """单章 bg_navi 3D 三角网几何查询与图寻路引擎。"""
+
+    def __init__(self, triangles: np.ndarray):
+        self.tris = np.ascontiguousarray(triangles, dtype=np.float64)   # (N, 3, 3)
+        self.num_tris = int(len(self.tris))
+        self.v0 = self.tris[:, 0, :]
+        self.v1 = self.tris[:, 1, :]
+        self.v2 = self.tris[:, 2, :]
+        self.e1 = self.v1 - self.v0
+        self.e2 = self.v2 - self.v0
+        self.centers = self.tris.mean(axis=1)                           # (N, 3)
+        self.median_y = float(np.median(self.tris[:, :, 1])) if self.num_tris else 0.0
+
+        # 预计算 2D 重心坐标分母，加速 point_on_mesh 与 locate_triangle
+        self._x0, self._z0 = self.v0[:, 0], self.v0[:, 2]
+        self._x1, self._z1 = self.v1[:, 0], self.v1[:, 2]
+        self._x2, self._z2 = self.v2[:, 0], self.v2[:, 2]
+        self._denom = (self._z1 - self._z2) * (self._x0 - self._x2) + (self._x2 - self._x1) * (self._z0 - self._z2)
+        self._valid_2d = np.abs(self._denom) > 1e-6
+        self._safe_denom = np.where(self._valid_2d, self._denom, 1.0)
+
+        # 构建共享边三角邻接表: adj[ti] = [(neighbor_ti, cost, p_left, p_right, edge_mid), ...]
+        self.adj: List[List[Tuple[int, float, np.ndarray, np.ndarray, np.ndarray]]] = [[] for _ in range(self.num_tris)]
+        self._build_adjacency()
+
+    def _build_adjacency(self):
+        """按三维空间哈希焊接顶点并建立共享边邻接表。"""
+        inv_tol = 1.0 / VERTEX_WELD_TOL
+        vertex_map: Dict[Tuple[int, int, int], int] = {}
+        tri_vids = np.empty((self.num_tris, 3), dtype=np.int32)
+        verts_list: List[np.ndarray] = []
+
+        for ti in range(self.num_tris):
+            for k in range(3):
+                pt = self.tris[ti, k]
+                key = (int(round(pt[0] * inv_tol)), int(round(pt[1] * inv_tol)), int(round(pt[2] * inv_tol)))
+                vid = vertex_map.get(key)
+                if vid is None:
+                    vid = len(verts_list)
+                    vertex_map[key] = vid
+                    verts_list.append(pt)
+                tri_vids[ti, k] = vid
+
+        edge_to_tris: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for ti in range(self.num_tris):
+            a, b, c = int(tri_vids[ti, 0]), int(tri_vids[ti, 1]), int(tri_vids[ti, 2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                if u == v:
+                    continue
+                ekey = (u, v) if u < v else (v, u)
+                edge_to_tris[ekey].append(ti)
+
+        for (u, v), owners in edge_to_tris.items():
+            if len(owners) < 2:
+                continue
+            pu = verts_list[u]
+            pv = verts_list[v]
+            mid = (pu + pv) * 0.5
+            for i in range(len(owners)):
+                ti = owners[i]
+                ci = self.centers[ti]
+                for j in range(i + 1, len(owners)):
+                    tj = owners[j]
+                    cj = self.centers[tj]
+                    cost = float(np.linalg.norm(ci - cj))
+                    self.adj[ti].append((tj, cost, pu, pv, mid))
+                    self.adj[tj].append((ti, cost, pu, pv, mid))
+
+    # ------------------------------------------------------------------
+    # 空间几何查询
+    # ------------------------------------------------------------------
+
+    def raycast(self, origin: np.ndarray, direction: np.ndarray, y_offset: float = 0.0):
+        """向量化 Möller–Trumbore 射线求交，返回 (hit_xyz, tri_idx, on_mesh)。
+
+        y_offset 用于将导航网格整体向上偏移到小地图标记图层高度后再求交，
+        命中后自动减回 y_offset 还原地面坐标。未命中时退回与 y=median_y 平面的交点。
+        """
+        cam = np.asarray(origin, dtype=np.float64)
+        ray = np.asarray(direction, dtype=np.float64)
+        norm = float(np.linalg.norm(ray))
+        if norm < 1e-12 or self.num_tris == 0:
+            return None, -1, False
+        ray = ray / norm
+
+        v0 = self.v0 if y_offset == 0.0 else (self.v0 + np.array([0.0, y_offset, 0.0]))
+        pvec = np.cross(ray[None, :], self.e2)
+        det = np.einsum('ij,ij->i', self.e1, pvec)
+        valid = np.abs(det) > 1e-8
+        inv_det = np.where(valid, 1.0 / np.where(valid, det, 1.0), 0.0)
+        tvec = cam[None, :] - v0
+        u = np.einsum('ij,ij->i', tvec, pvec) * inv_det
+        qvec = np.cross(tvec, self.e1)
+        v = np.einsum('ij,j->i', qvec, ray) * inv_det
+        t = np.einsum('ij,ij->i', self.e2, qvec) * inv_det
+
+        hit = valid & (u >= -1e-4) & (v >= -1e-4) & (u + v <= 1.0 + 1e-4) & (t > 0.1)
+        if np.any(hit):
+            idx = int(np.argmin(np.where(hit, t, np.inf)))
+            pt = cam + t[idx] * ray
+            pt[1] -= y_offset
+            return pt, idx, True
+
+        if abs(ray[1]) > 1e-6:
+            t_plane = (self.median_y + y_offset - cam[1]) / ray[1]
+            if t_plane > 0.1:
+                pt = cam + t_plane * ray
+                pt[1] -= y_offset
+                return pt, -1, False
+        return None, -1, False
+
+    def point_on_mesh(self, xz: Sequence[float], ref_y: Optional[float] = None, tol_xz: float = 0.8) -> Tuple[bool, float]:
+        """判断 XZ 坐标是否位于可行走三角面内，返回 (on_mesh, ground_y)。"""
+        if self.num_tris == 0:
+            return False, self.median_y
+        x, z = float(xz[0]), float(xz[1])
+        a = np.where(self._valid_2d, ((self._z1 - self._z2) * (x - self._x2) + (self._x2 - self._x1) * (z - self._z2)) / self._safe_denom, -1.0)
+        b = np.where(self._valid_2d, ((self._z2 - self._z0) * (x - self._x2) + (self._x0 - self._x2) * (z - self._z2)) / self._safe_denom, -1.0)
+        c = 1.0 - a - b
+        inside = self._valid_2d & (a >= -1e-3) & (b >= -1e-3) & (c >= -1e-3)
+        if np.any(inside):
+            idxs = np.flatnonzero(inside)
+            ys = a[idxs] * self.v0[idxs, 1] + b[idxs] * self.v1[idxs, 1] + c[idxs] * self.v2[idxs, 1]
+            if ref_y is not None:
+                pick = int(np.argmin(np.abs(ys - float(ref_y))))
+                return True, float(ys[pick])
+            return True, float(np.median(ys))
+
+        d_xz = np.hypot(self.centers[:, 0] - x, self.centers[:, 2] - z)
+        if ref_y is not None:
+            near = np.flatnonzero(d_xz <= max(tol_xz, 2.5))
+            if len(near):
+                pick = near[int(np.argmin(d_xz[near] + np.abs(self.centers[near, 1] - float(ref_y)) * 0.5))]
+                return bool(d_xz[pick] <= tol_xz), float(self.centers[pick, 1])
+        nearest = int(np.argmin(d_xz))
+        return bool(d_xz[nearest] <= tol_xz), float(self.centers[nearest, 1])
+
+    def locate_triangle(self, xyz: Sequence[float], max_dist: float = 6.0) -> int:
+        """定位 3D 点所属（或最近）的三角面索引；超出 max_dist 返回 -1。"""
+        if self.num_tris == 0:
+            return -1
+        x, y, z = float(xyz[0]), float(xyz[1]), float(xyz[2])
+        a = np.where(self._valid_2d, ((self._z1 - self._z2) * (x - self._x2) + (self._x2 - self._x1) * (z - self._z2)) / self._safe_denom, -1.0)
+        b = np.where(self._valid_2d, ((self._z2 - self._z0) * (x - self._x2) + (self._x0 - self._x2) * (z - self._z2)) / self._safe_denom, -1.0)
+        c = 1.0 - a - b
+        inside = self._valid_2d & (a >= -1e-3) & (b >= -1e-3) & (c >= -1e-3)
+        if np.any(inside):
+            idxs = np.flatnonzero(inside)
+            ys = a[idxs] * self.v0[idxs, 1] + b[idxs] * self.v1[idxs, 1] + c[idxs] * self.v2[idxs, 1]
+            best = int(np.argmin(np.abs(ys - y)))
+            if abs(float(ys[best]) - y) <= 3.5:
+                return int(idxs[best])
+
+        # 未落入精确面内时吸附到最近三维三角中心（处理路边点或微小偏移）
+        d3 = np.linalg.norm(self.centers - np.array([x, y, z]), axis=1)
+        best_i = int(np.argmin(d3))
+        return best_i if float(d3[best_i]) <= max_dist else -1
+
+    # ------------------------------------------------------------------
+    # 动态光幕断边与 3D A* 寻路
+    # ------------------------------------------------------------------
+
+    def blocked_edges_for_doors(self, closed_doors: Iterable[DoorObj], margin: float = DOOR_CUT_MARGIN) -> Set[Tuple[int, int]]:
+        """计算关闭状态光幕门在 3D NavMesh 上切断的三角邻接边集合。"""
+        blocked: Set[Tuple[int, int]] = set()
+        door_segs = []
+        for door in closed_doors:
+            p1, p2 = door.segment_3d(extra_margin=margin)
+            door_segs.append((p1[[0, 2]], p2[[0, 2]], float(door.pos[1])))
+        if not door_segs:
+            return blocked
+
+        for ti in range(self.num_tris):
+            ci = self.centers[ti]
+            ci_2d = ci[[0, 2]]
+            for tj, _, _, _, mid in self.adj[ti]:
+                if tj <= ti:
+                    continue
+                cj = self.centers[tj]
+                cj_2d = cj[[0, 2]]
+                mid_y = float(mid[1])
+                for b1, b2, door_y in door_segs:
+                    if abs(mid_y - door_y) > DOOR_VERTICAL_TOL:
+                        continue
+                    if (_segments_intersect_2d(ci_2d, cj_2d, b1, b2)
+                            or _point_to_segment_dist_2d(mid[[0, 2]], b1, b2) <= 0.6):
+                        blocked.add((ti, tj))
+                        blocked.add((tj, ti))
+                        break
+        return blocked
+
+    def _portal_graph_edges(self, portal_pairs: Iterable[PortalPair]) -> Dict[int, List[Tuple[int, PortalPair, bool]]]:
+        """将成对传送门映射到三角面索引之间的跨区跳转边。"""
+        edges: Dict[int, List[Tuple[int, PortalPair, bool]]] = defaultdict(list)
+        for pair in portal_pairs:
+            t_enter = self.locate_triangle(pair.enter_pos, max_dist=5.0)
+            t_exit = self.locate_triangle(pair.exit_pos, max_dist=5.0)
+            if t_enter < 0 or t_exit < 0 or t_enter == t_exit:
+                continue
+            edges[t_enter].append((t_exit, pair, False))
+            if not pair.directed:
+                edges[t_exit].append((t_enter, pair, True))
+        return edges
+
+    def _segment_walkable_3d(self, p_start: np.ndarray, p_end: np.ndarray,
+                             blocked_door_segs: Sequence[Tuple[np.ndarray, np.ndarray, float]],
+                             avoid_arr: np.ndarray, avoid_radius: float) -> bool:
+        """检查 3D 直线段是否全程贴合导航网格且未穿过关门线段或避让区（用于路径拉直）。"""
+        dist = float(np.linalg.norm(p_end - p_start))
+        if dist < 1e-4:
+            return True
+        if abs(p_end[1] - p_start[1]) > 2.0 and dist < 2.0:
+            return False
+        a2, b2 = p_start[[0, 2]], p_end[[0, 2]]
+        mid_y = 0.5 * (p_start[1] + p_end[1])
+        for d1, d2, dy in blocked_door_segs:
+            if abs(mid_y - dy) <= DOOR_VERTICAL_TOL and _segments_intersect_2d(a2, b2, d1, d2):
+                return False
+        steps = max(2, int(math.ceil(dist / 0.8)))
+        for k in range(1, steps):
+            alpha = k / steps
+            pt = p_start * (1.0 - alpha) + p_end * alpha
+            on_m, gy = self.point_on_mesh([pt[0], pt[2]], ref_y=pt[1], tol_xz=0.55)
+            if not on_m or abs(gy - pt[1]) > 1.2:
+                return False
+            if len(avoid_arr) and avoid_radius > 0.0:
+                if float(np.min(np.linalg.norm(avoid_arr - pt[None, :], axis=1))) < avoid_radius:
+                    return False
+        return True
+
+    def _simplify_walk_points(self, raw_pts: List[np.ndarray],
+                              blocked_door_segs: Sequence[Tuple[np.ndarray, np.ndarray, float]],
+                              avoid_arr: np.ndarray, avoid_radius: float) -> List[Tuple[float, float, float]]:
+        """对同层三角中心序列做贪心视线拉直（String Pulling），得到平滑简洁路点。"""
+        if len(raw_pts) <= 2:
+            return [tuple(float(v) for v in p) for p in raw_pts]
+        out = [raw_pts[0]]
+        anchor = 0
+        n = len(raw_pts)
+        while anchor < n - 1:
+            farthest = anchor + 1
+            for cand in range(n - 1, anchor + 1, -1):
+                if self._segment_walkable_3d(raw_pts[anchor], raw_pts[cand], blocked_door_segs, avoid_arr, avoid_radius):
+                    farthest = cand
+                    break
+            out.append(raw_pts[farthest])
+            anchor = farthest
+        return [tuple(float(v) for v in p) for p in out]
+
+    def find_path(
+        self,
+        start_xyz: Sequence[float],
+        goal_xyz: Sequence[float],
+        closed_doors: Iterable[DoorObj] = (),
+        portal_pairs: Iterable[PortalPair] = (),
+        avoid_points: Sequence[Sequence[float]] = (),
+        avoid_radius: float = 0.0,
+    ) -> Optional[NavPath]:
+        """在 3D NavMesh 上搜索从 start_xyz 到 goal_xyz 的最短可行路径；不可达返回 None。"""
+        start = np.asarray(start_xyz, dtype=np.float64)
+        goal = np.asarray(goal_xyz, dtype=np.float64)
+        t_start = self.locate_triangle(start)
+        t_goal = self.locate_triangle(goal)
+        if t_start < 0 or t_goal < 0:
+            return None
+
+        closed_list = list(closed_doors)
+        blocked_edges = self.blocked_edges_for_doors(closed_list)
+        portal_edges = self._portal_graph_edges(portal_pairs)
+        avoid_arr = np.asarray(avoid_points, dtype=np.float64).reshape(-1, 3) if len(avoid_points) else np.zeros((0, 3))
+
+        # 预处理避让惩罚（如 EX 关周围加高通行代价而非彻底抹除，必要时允许绕行）
+        tri_penalty = np.zeros(self.num_tris, dtype=np.float64)
+        if len(avoid_arr) and avoid_radius > 0.0:
+            for ap in avoid_arr:
+                d = np.linalg.norm(self.centers - ap[None, :], axis=1)
+                tri_penalty = np.where(d < avoid_radius, tri_penalty + 80.0, tri_penalty)
+
+        # 有传送门时启发函数退化为 0 以保证 A* 最优性，仅 ~1200 个节点耗时仍 <1 ms
+        use_h = not bool(portal_edges)
+        goal_c = self.centers[t_goal]
+
+        g_score: Dict[int, float] = {t_start: 0.0}
+        # parent[ti] = (prev_ti, portal_info_or_None)
+        parent: Dict[int, Tuple[int, Optional[Tuple[PortalPair, bool]]]] = {}
+        heap: List[Tuple[float, int]] = [(float(np.linalg.norm(self.centers[t_start] - goal_c)) if use_h else 0.0, t_start)]
+        closed_set: Set[int] = set()
+
+        while heap:
+            _, cur = heapq.heappop(heap)
+            if cur == t_goal:
+                break
+            if cur in closed_set:
+                continue
+            closed_set.add(cur)
+            cur_g = g_score[cur]
+
+            for nxt, edge_cost, _, _, _ in self.adj[cur]:
+                if nxt in closed_set or (cur, nxt) in blocked_edges:
+                    continue
+                ng = cur_g + edge_cost + float(tri_penalty[nxt])
+                if ng < g_score.get(nxt, math.inf):
+                    g_score[nxt] = ng
+                    parent[nxt] = (cur, None)
+                    h = float(np.linalg.norm(self.centers[nxt] - goal_c)) if use_h else 0.0
+                    heapq.heappush(heap, (ng + h, nxt))
+
+            for nxt, pair, reverse in portal_edges.get(cur, ()):
+                if nxt in closed_set:
+                    continue
+                ng = cur_g + PORTAL_EDGE_COST
+                if ng < g_score.get(nxt, math.inf):
+                    g_score[nxt] = ng
+                    parent[nxt] = (cur, (pair, reverse))
+                    heapq.heappush(heap, (ng, nxt))
+
+        if t_goal != t_start and t_goal not in parent:
+            return None
+
+        # 回溯三角链与传送步骤
+        chain: List[Tuple[int, Optional[Tuple[PortalPair, bool]]]] = []
+        cur = t_goal
+        while cur != t_start:
+            prev, pinfo = parent[cur]
+            chain.append((cur, pinfo))
+            cur = prev
+        chain.append((t_start, None))
+        chain.reverse()
+
+        blocked_door_segs = []
+        for door in closed_list:
+            p1, p2 = door.segment_3d(extra_margin=DOOR_CUT_MARGIN)
+            blocked_door_segs.append((p1[[0, 2]], p2[[0, 2]], float(door.pos[1])))
+
+        segments: List[NavSegment] = []
+        walk_buf: List[np.ndarray] = [start]
+        uses_portal = False
+
+        for idx in range(1, len(chain)):
+            ti, pinfo = chain[idx]
+            if pinfo is None:
+                walk_buf.append(self.centers[ti])
+            else:
+                pair, reverse = pinfo
+                uses_portal = True
+                enter_p = np.asarray(pair.exit_pos if reverse else pair.enter_pos, dtype=np.float64)
+                exit_p = np.asarray(pair.enter_pos if reverse else pair.exit_pos, dtype=np.float64)
+                walk_buf.append(enter_p)
+                pts = self._simplify_walk_points(walk_buf, blocked_door_segs, avoid_arr, avoid_radius)
+                segments.append(NavSegment(kind='walk', points=tuple(pts)))
+                segments.append(NavSegment(
+                    kind='portal',
+                    points=(tuple(float(v) for v in enter_p), tuple(float(v) for v in exit_p)),
+                    portal_id=pair.id,
+                    enter_pos=tuple(float(v) for v in enter_p),
+                    exit_pos=tuple(float(v) for v in exit_p),
+                ))
+                walk_buf = [exit_p]
+
+        walk_buf.append(goal)
+        pts = self._simplify_walk_points(walk_buf, blocked_door_segs, avoid_arr, avoid_radius)
+        segments.append(NavSegment(kind='walk', points=tuple(pts)))
+
+        all_pts: List[Tuple[float, float, float]] = []
+        total_dist = 0.0
+        for seg in segments:
+            if seg.kind == 'walk':
+                for i in range(len(seg.points) - 1):
+                    total_dist += float(np.linalg.norm(np.asarray(seg.points[i + 1]) - np.asarray(seg.points[i])))
+            for pt in seg.points:
+                if not all_pts or all_pts[-1] != pt:
+                    all_pts.append(pt)
+
+        return NavPath(
+            points=tuple(all_pts),
+            segments=tuple(segments),
+            distance=round(total_dist, 2),
+            uses_portal=uses_portal,
+        )
+
+    def find_blocking_doors(
+        self,
+        start_xyz: Sequence[float],
+        goal_xyz: Sequence[float],
+        closed_doors: Sequence[DoorObj],
+        portal_pairs: Iterable[PortalPair] = (),
+    ) -> List[DoorObj]:
+        """当目标在无门封锁时可达、在当前关门集合下不可达时，返回阻断路径的具体光幕门列表。"""
+        closed_list = list(closed_doors)
+        if not closed_list:
+            return []
+        if self.find_path(start_xyz, goal_xyz, closed_doors=closed_list, portal_pairs=portal_pairs) is not None:
+            return []
+        if self.find_path(start_xyz, goal_xyz, closed_doors=(), portal_pairs=portal_pairs) is None:
+            return []
+
+        # 逐门试撤：能单独打开通路的即为关键阻断门；若需多门串联，退回沿无门路径相交的门集合
+        culprits = []
+        for idx, door in enumerate(closed_list):
+            others = closed_list[:idx] + closed_list[idx + 1:]
+            if self.find_path(start_xyz, goal_xyz, closed_doors=others, portal_pairs=portal_pairs) is not None:
+                culprits.append(door)
+        if culprits:
+            return culprits
+
+        uncut = self.find_path(start_xyz, goal_xyz, closed_doors=(), portal_pairs=portal_pairs)
+        if uncut is None:
+            return []
+        crossed = []
+        pts = [np.asarray(p, dtype=np.float64) for p in uncut.points]
+        for door in closed_list:
+            d1, d2 = door.segment_3d(extra_margin=DOOR_CUT_MARGIN)
+            b1, b2 = d1[[0, 2]], d2[[0, 2]]
+            dy = float(door.pos[1])
+            for i in range(len(pts) - 1):
+                if abs(0.5 * (pts[i][1] + pts[i + 1][1]) - dy) <= DOOR_VERTICAL_TOL:
+                    if _segments_intersect_2d(pts[i][[0, 2]], pts[i + 1][[0, 2]], b1, b2):
+                        crossed.append(door)
+                        break
+        return crossed

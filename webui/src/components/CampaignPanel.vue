@@ -36,7 +36,8 @@ const mechanismStates = computed<Record<string, MechanismState>>(() => Object.fr
   (snapshot.value?.memory?.mechanisms ?? []).map(item => [item.id, item.completed || item.state === 'on' ? 'on' : item.state === 'off' ? 'off' : 'unknown']),
 ))
 const goalKinds: Record<string, string> = { enemy: '敌人', story: '主线目标', mechanism: '地面机关',
-  advance: '沿路推进', explore: '未探索区域', elevator: '电梯', review_block: '复核光幕', collectible: '收集品' }
+  trigger: '地面机关', scout: '定点侦察', advance: '沿路推进', explore: '未探索区域', elevator: '电梯',
+  review_block: '复核光幕', collectible: '收集品' }
 const annotations = computed(() => snapshot.value?.annotations ?? null)
 const mechanisms = computed(() => annotations.value?.points.filter(point => point.category === 'ground_mechanism') ?? [])
 const elevators = computed(() => annotations.value?.points.filter(point => point.category === 'ground_elevator') ?? [])
@@ -95,8 +96,8 @@ onBeforeUnmount(() => { generation++ })
             <span v-if="mapBlocks.length"><CampaignMarker kind="barrier" :size="16" />{{ t('道路封锁') }}</span>
           </div>
           <div v-if="routes.execution || routes.destination" class="legend route-legend">
-            <span v-if="routes.execution" class="gold">━ {{ t('本段路线') }} · {{ routes.execution.distance.toFixed(1) }} {{ t('地图像素') }}</span>
-            <span v-if="routes.destination" class="purple">┄ {{ t('目的地路线') }} · {{ routes.destination.distance.toFixed(1) }} {{ t('地图像素') }}</span>
+            <span v-if="routes.execution" class="gold">━ {{ t('本段路线') }} · {{ routes.execution.distance.toFixed(1) }} {{ t('世界单位') }}</span>
+            <span v-if="routes.destination" class="purple">┄ {{ t('目的地路线') }} · {{ routes.destination.distance.toFixed(1) }} {{ t('世界单位') }}</span>
           </div>
           <div v-if="annotations" class="legend annotation-legend marker-legend">
             <span v-if="mechanisms.length"><CampaignMarker kind="mechanism" state="off" :size="16" />{{ t('未开启') }}</span>

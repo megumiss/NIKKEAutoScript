@@ -5,9 +5,9 @@ from pathlib import Path
 
 from markdown_it import MarkdownIt
 
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import JSONResponse, Response
 
-from module.campaign.map.catalog import chapter_map
+from module.campaign.world.canvas import render_chapter_map_png
 from module.logger import logger
 from module.webui.process_manager import ProcessManager
 from .deps import InstanceNotFound, validate_instance
@@ -81,17 +81,20 @@ async def campaign(request):
 
 
 async def map_image(request):
-    """按章节下发底图 PNG，供界面叠加小队、敌人与目标点。
+    """按章节实时渲染 3D bg_navi 正射底图 PNG（带内存 LRU 缓存），供界面叠加小队、敌人与目标点。
 
-    底图来自资源仓库同步的地图包，普通与困难共用，所以路径里只有章节号。
-    读盘和地图包校验都放到线程里，避免阻塞事件循环；资源缺失一律按 404 处理，让界面退回无图显示。
-    用 no-cache 而不是 no-store：底图会随资源同步更换，但同一版本可以走协商缓存。
+    普通与困难共用同一份 bg_navi 几何与朝向，全 51 章即开即用，无需静态 map.png。
     """
     try:
         validate_instance(request.path_params['name'])
-        package, _ = await asyncio.to_thread(chapter_map, request.path_params['chapter'])
+        chapter = int(request.path_params['chapter'])
+        png_bytes, digest, _ = await asyncio.to_thread(render_chapter_map_png, chapter)
     except InstanceNotFound as exc:
         return JSONResponse({'error': str(exc)}, status_code=404)
     except (OSError, ValueError, KeyError):
         return JSONResponse({'error': 'Chapter map unavailable.'}, status_code=404)
-    return FileResponse(package / 'map.png', media_type='image/png', headers={'Cache-Control': 'no-cache'})
+    return Response(
+        content=png_bytes,
+        media_type='image/png',
+        headers={'Cache-Control': 'no-cache', 'ETag': digest},
+    )
