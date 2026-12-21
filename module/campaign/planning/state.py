@@ -17,6 +17,8 @@ from module.campaign.world.schema import ChapterWorld, DoorObj, StageNode
 MAX_TARGET_FAILURES = 3
 # 阴性判定已清空需要连续观测到的有效帧数，避免单帧漏检把存活敌人误判为已清。
 CLEAR_CONFIRM_FRAMES = 2
+# 已确认关闭的光幕门需要连续阴性未见光幕的帧数，防止被敌人特效/红光柱遮挡单帧误翻为已开。
+DOOR_OPEN_CONFIRM_FRAMES = 4
 
 
 @dataclass
@@ -40,6 +42,7 @@ class DoorRecord:
     status: str = 'unknown'         # 'unknown' | 'closed' | 'open'
     last_seen_tick: int = 0
     confidence: float = 0.0
+    open_confirm: int = 0
 
 
 @dataclass
@@ -149,28 +152,10 @@ class WorldState:
         if cleared_names:
             changes['enemies_cleared'] = cleared_names
 
-        # 3. 更新主场景正向投屏关联的光幕门状态
+        # 3. 先更新主场景地面机关状态：若机关确认处于 off，同步将尚未探明的绑定门记为 closed
+        triggers_on: List[str] = []
         doors_closed: List[str] = []
         doors_opened: List[str] = []
-        for dob in obs.doors:
-            rec = self.doors.get(dob.door_id)
-            if rec is None:
-                continue
-            prev = rec.status
-            rec.status = dob.state
-            rec.last_seen_tick = self.tick
-            rec.confidence = dob.confidence
-            if dob.state == 'closed' and prev != 'closed':
-                doors_closed.append(dob.game_object)
-            elif dob.state == 'open' and prev == 'closed':
-                doors_opened.append(dob.game_object)
-        if doors_closed:
-            changes['doors_closed'] = doors_closed
-        if doors_opened:
-            changes['doors_opened'] = doors_opened
-
-        # 4. 更新主场景地面机关状态（机关开启后同步释放其非可重复绑定的门）
-        triggers_on: List[str] = []
         for tob in obs.triggers:
             rec = self.triggers.get(tob.trigger_id)
             if rec is None:
@@ -180,8 +165,59 @@ class WorldState:
             rec.last_seen_tick = self.tick
             if tob.state == 'on' and prev != 'on':
                 triggers_on.append(tob.game_object)
+            elif tob.state == 'off':
+                for did in self.world.doors_by_trigger.get(tob.trigger_id, ()):
+                    drec = self.doors.get(did)
+                    if drec is not None and drec.status == 'unknown':
+                        drec.status = 'closed'
+                        drec.open_confirm = 0
+                        dobj = self.world.door_by_id.get(did)
+                        if dobj is not None:
+                            doors_closed.append(dobj.game_object)
         if triggers_on:
             changes['triggers_on'] = triggers_on
+
+        # 4. 更新主场景正向投屏关联的光幕门状态（对 closed -> open 做多帧确认与绑定机关交叉校验）
+        for dob in obs.doors:
+            rec = self.doors.get(dob.door_id)
+            if rec is None:
+                continue
+            prev = rec.status
+            rec.last_seen_tick = self.tick
+            if dob.state == 'closed':
+                rec.status = 'closed'
+                rec.confidence = dob.confidence
+                rec.open_confirm = 0
+                if prev != 'closed':
+                    doors_closed.append(dob.game_object)
+            else:
+                # 若该门绑定的任意机关仍明确处于 off 状态，禁止仅凭未检到光幕（如被红光柱遮挡）误翻为 open
+                dobj = self.world.door_by_id.get(dob.door_id)
+                bound_still_off = bool(
+                    dobj is not None
+                    and any(
+                        self.triggers.get(tid) is not None and self.triggers[tid].status == 'off'
+                        for tid in dobj.bind_trigger_ids
+                    )
+                )
+                if bound_still_off:
+                    rec.open_confirm = 0
+                    continue
+                if prev == 'closed':
+                    rec.open_confirm += 1
+                    if rec.open_confirm >= DOOR_OPEN_CONFIRM_FRAMES:
+                        rec.status = 'open'
+                        rec.confidence = dob.confidence
+                        rec.open_confirm = 0
+                        doors_opened.append(dob.game_object)
+                else:
+                    rec.status = 'open'
+                    rec.confidence = dob.confidence
+                    rec.open_confirm = 0
+        if doors_closed:
+            changes['doors_closed'] = doors_closed
+        if doors_opened:
+            changes['doors_opened'] = doors_opened
 
         return changes
 

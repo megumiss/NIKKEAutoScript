@@ -7,7 +7,7 @@
 | 目录 / 文件 | 职责 |
 | --- | --- |
 | `export_package.py` | 从解包数据生成全 51 章 `data/resources/campaign/` 数据包（含 SHA-256 清单） |
-| `verify_package.py` | 校验 3D 数据包结构、校验和、关卡包围盒、光幕绑定与传送门配对 |
+| `verify_package.py` | 校验数据包结构、校验和、静态路线、关卡包围盒、光幕绑定与传送门配对 |
 | `probe.py` | 全 51 章 × Normal/Hard 3D NavMesh 连通性检查与正射底图渲染探测 |
 | `vision/dataset.py` | 从运行日志整理视觉候选标注与复核拼图 |
 | `vision/evaluate.py` | 使用运行期检测器进行离线回放评估 |

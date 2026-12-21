@@ -13,11 +13,14 @@ GOAL_KINDS = {
 }
 
 GOAL_REASONS = {
-    'reachable_main_enemy': '可达存活主线/普通敌人中 路径最短',
+    'reachable_main_enemy': '可达存活主线/普通敌人中路径最优',
     'reachable_boss': '所有普通敌人已清，前往关底 Boss',
+    'opportunistic_nearby_trigger': '身旁发现未开启解封机关，顺路优先踩下',
+    'route_scheduled_trigger': '按静态推算路线先踩解封机关，避免绕回头路',
+    'route_unlock_blocked_zone': '按静态推算路线踩机关解封后续主线分区',
     'scout_unobserved_stage': '展开小地图定点核验未观测战斗关卡',
     'advance_toward_unobserved_stage': '沿路网向未观测关卡方向推进',
-    'nearest_collectible': '可达收集品中 路径最短',
+    'nearest_collectible': '可达收集品中路径最短',
     'no_remaining_targets': '本章已无可处理战斗目标',
     'all_collectibles_processed': '本章收集品已全部处理完毕',
     'collectibles_unreachable': '剩余收集品被阻断或不可达',

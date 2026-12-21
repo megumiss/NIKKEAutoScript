@@ -43,6 +43,10 @@ def verify_package():
     t_navi0 = time.perf_counter()
     navi = np.load(navi_path)
     navi_load_ms = (time.perf_counter() - t_navi0) * 1000.0
+    if manifest.get('routes_file'):
+        routes_path = PKG_ROOT / manifest['routes_file']
+        assert routes_path.is_file(), f'Missing routes file: {routes_path}'
+        assert sha256_file(routes_path) == manifest['routes_sha256'], 'routes.json sha256 mismatch!'
 
     issues = []
     door_total = 0

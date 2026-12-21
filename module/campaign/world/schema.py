@@ -146,6 +146,42 @@ class PortalPair:
     enter_pos: Vec3
     exit_pos: Vec3
     directed: bool = False
+    bind_trigger_ids: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RouteStep:
+    """静态推算路线中的单个主线关卡或解封机关步骤。"""
+
+    order: int
+    zone: int
+    kind: str                               # 'stage' | 'trigger'
+    id: str
+    label: str
+    pos: Vec3
+    stage_id: Optional[int] = None
+    category: str = ''
+    unlocks_doors: Tuple[str, ...] = ()
+    after_stage_id: Optional[int] = None
+    blocks_main: bool = False
+    via_portal: bool = False
+
+
+@dataclass(frozen=True)
+class ChapterRoute:
+    """单章单难度的静态推图路线与分区骨架（来自 data/resources/campaign/routes.json）。"""
+
+    zone_count: int
+    stage_order: Dict[int, int]
+    trigger_order: Dict[str, int]
+    stage_zone: Dict[int, int]
+    trigger_zone: Dict[str, int]
+    trigger_unlocks: Dict[str, Tuple[str, ...]]
+    steps: Tuple[RouteStep, ...]
+
+    def trigger_steps(self) -> Tuple[RouteStep, ...]:
+        """按推算顺序返回全部解封机关步骤。"""
+        return tuple(s for s in self.steps if s.kind == 'trigger')
 
 
 @dataclass(frozen=True)
@@ -181,6 +217,7 @@ class ChapterWorld:
     portal_sets: Tuple[PortalPair, ...]
     items: Tuple[ItemObj, ...]
     digest: str
+    route: Optional[ChapterRoute] = None
 
     stage_by_id: Dict[int, StageNode] = field(init=False, repr=False)
     door_by_id: Dict[str, DoorObj] = field(init=False, repr=False)

@@ -38,7 +38,8 @@ from module.config.config import TaskEnd
 from module.logger import logger
 
 # 调度器假死计时续期间隔（秒）：推图全程使用 3D 视觉循环，需定期续期防 GameStuckError。
-STUCK_CLEAR_SECONDS = 300.0
+# 定时续期设备 stuck_timer 的间隔（秒）：必须明显小于设备默认 60s 卡死阈值，防止长战斗/重试误抛 Wait too long
+STUCK_REFRESH_SECONDS = 25.0
 # 战斗轮询间隔与最长等待（秒）。
 BATTLE_POLL_SECONDS = 0.6
 BATTLE_TIMEOUT_SECONDS = 600.0
@@ -229,7 +230,7 @@ class CampaignSession(CampaignBattleActions):
         self.auto_off_frames: Dict[str, int] = {key: 0 for key in battle.AUTO_CONTROLS}
         self.auto_skip_logged: set = set()
         self.auto_last_points: Dict[str, Sequence[float]] = {}
-        self._stuck_clear_at = time.monotonic() + STUCK_CLEAR_SECONDS
+        self._stuck_clear_at = time.monotonic() + STUCK_REFRESH_SECONDS
         self.last_obs: Optional[FrameObservation] = None
         self.last_action: Optional[PlannedAction] = None
         self.navigator = Navigator(self)
@@ -261,7 +262,7 @@ class CampaignSession(CampaignBattleActions):
         now = time.monotonic()
         if now >= self._stuck_clear_at:
             self.owner.device.stuck_record_clear()
-            self._stuck_clear_at = now + STUCK_CLEAR_SECONDS
+            self._stuck_clear_at = now + STUCK_REFRESH_SECONDS
 
     def before_input(self):
         self.check()

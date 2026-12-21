@@ -27,25 +27,35 @@ class ScoutTarget:
     distance: float
 
 
-def _estimate_frontier_stage_id(state: WorldState, squad_xyz: np.ndarray) -> int:
-    """估算当前推图进度前沿 stage_id：取已清最高序号与小队身旁最近主线关卡序号的较大值。"""
-    frontier = 0
+def _stage_rank(state: WorldState, stage_id: int) -> int:
+    """优先使用静态推算路线顺序号，缺失时回退原生 stage_id。"""
+    route = state.world.route
+    if route is not None and stage_id in route.stage_order:
+        return route.stage_order[stage_id]
+    return stage_id
+
+
+def _estimate_frontier_rank(state: WorldState, squad_xyz: np.ndarray) -> int:
+    """估算当前推图进度前沿顺序号：取已清最高顺序与小队身旁最近主线关卡顺序的较大值。"""
+    frontier = -1
     for sid, rec in state.stages.items():
         if rec.status == 'cleared':
             st = state.world.stage_by_id.get(sid)
-            if st is not None and st.stage_type_name == 'main' and sid > frontier:
-                frontier = sid
+            if st is not None and st.stage_type_name == 'main':
+                r = _stage_rank(state, sid)
+                if r > frontier:
+                    frontier = r
 
     nearest_dist = FRONTIER_ANCHOR_RADIUS
-    nearest_sid = 0
+    nearest_rank = -1
     for st in state.world.stages:
         if st.stage_type_name != 'main' or st.is_ex:
             continue
         d = float(np.linalg.norm(np.asarray(st.pos, dtype=np.float64) - squad_xyz))
         if d < nearest_dist:
             nearest_dist = d
-            nearest_sid = st.stage_id
-    return max(frontier, nearest_sid)
+            nearest_rank = _stage_rank(state, st.stage_id)
+    return max(frontier, nearest_rank)
 
 
 def choose_scout_target(
@@ -55,7 +65,7 @@ def choose_scout_target(
     view_xyz: Optional[Sequence[float]] = None,
     exclude_ids: AbstractSet[int] = frozenset(),
 ) -> Optional[ScoutTarget]:
-    """选择下一个最值得展开小地图侦察的未观测关卡（前向主线优先，其次才回扫旧点）。
+    """选择下一个最值得展开小地图侦察的未观测关卡（沿静态路线前向主线优先，其次才回扫旧点）。
 
     squad_xyz 用于计算进度前沿，view_xyz（连扫时为当前展开视口中心）用于同级目标的距离排序。
     """
@@ -64,25 +74,26 @@ def choose_scout_target(
         return None
     sq = np.asarray(squad_xyz, dtype=np.float64)
     ref = np.asarray(view_xyz, dtype=np.float64) if view_xyz is not None else sq
-    frontier_id = _estimate_frontier_stage_id(state, sq)
+    frontier_rank = _estimate_frontier_rank(state, sq)
 
     scored = []
     for st in candidates:
         dist = float(np.linalg.norm(np.asarray(st.pos, dtype=np.float64) - ref))
         is_main = st.stage_type_name == 'main'
-        is_forward = st.stage_id >= frontier_id
+        rank = _stage_rank(state, st.stage_id)
+        is_forward = rank >= frontier_rank
         if is_forward and is_main:
-            # Tier 0：前沿及前方的未观测主线，按关卡序号顺推
-            key = (0, st.stage_id, dist)
+            # Tier 0：前沿及前方的未观测主线，按静态路线顺序顺推
+            key = (0, rank, dist)
         elif is_forward:
             # Tier 1：前沿及前方的支线
-            key = (1, st.stage_id, dist)
+            key = (1, rank, dist)
         elif is_main:
             # Tier 2：落后于前沿的未观测主线，从靠近前沿处往回核验
-            key = (2, -st.stage_id, dist)
+            key = (2, -rank, dist)
         else:
             # Tier 3：落后于前沿的支线
-            key = (3, dist, st.stage_id)
+            key = (3, dist, rank)
         scored.append((key, dist, st))
 
     scored.sort(key=lambda item: item[0])

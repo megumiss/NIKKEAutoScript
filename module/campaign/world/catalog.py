@@ -9,18 +9,20 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from module.campaign.world.schema import (
     CameraSpec,
+    ChapterRoute,
     ChapterWorld,
     DoorObj,
     ItemObj,
     MinimapCameraSpec,
     PortalObj,
     PortalPair,
+    RouteStep,
     StageNode,
     TriggerObj,
 )
@@ -113,8 +115,52 @@ def available_chapters(root: Path = DEFAULT_CAMPAIGN_DATA_ROOT) -> List[int]:
     return sorted(int(item['chapter']) for item in manifest.get('chapters', []))
 
 
+@lru_cache(maxsize=4)
+def _load_routes_archive(root: Path = DEFAULT_CAMPAIGN_DATA_ROOT) -> Optional[dict]:
+    """加载并缓存静态推图路线文件 routes.json；缺失时返回 None 降级为无预设路线模式。"""
+    routes_path = Path(root) / 'routes.json'
+    if not routes_path.is_file():
+        return None
+    return json.loads(routes_path.read_text(encoding='utf-8'))
+
+
+def _parse_chapter_route(key: str, difficulty: str, root: Path) -> Optional[ChapterRoute]:
+    archive = _load_routes_archive(root)
+    if not archive:
+        return None
+    raw = archive.get('chapters', {}).get(key, {}).get(difficulty)
+    if not raw:
+        return None
+    steps = tuple(
+        RouteStep(
+            order=int(s['order']),
+            zone=int(s['zone']),
+            kind=str(s['kind']),
+            id=str(s['id']),
+            label=str(s['label']),
+            pos=tuple(float(v) for v in s['pos']),
+            stage_id=int(s['stage_id']) if s.get('stage_id') is not None else None,
+            category=str(s.get('category') or ''),
+            unlocks_doors=tuple(str(did) for did in s.get('unlocks_doors', ())),
+            after_stage_id=int(s['after_stage_id']) if s.get('after_stage_id') is not None else None,
+            blocks_main=bool(s.get('blocks_main', False)),
+            via_portal=bool(s.get('via_portal', False)),
+        )
+        for s in raw.get('steps', ())
+    )
+    return ChapterRoute(
+        zone_count=int(raw.get('zone_count', 1)),
+        stage_order={int(k): int(v) for k, v in raw.get('stage_order', {}).items()},
+        trigger_order={str(k): int(v) for k, v in raw.get('trigger_order', {}).items()},
+        stage_zone={int(k): int(v) for k, v in raw.get('stage_zone', {}).items()},
+        trigger_zone={str(k): int(v) for k, v in raw.get('trigger_zone', {}).items()},
+        trigger_unlocks={str(k): tuple(str(x) for x in v) for k, v in raw.get('trigger_unlocks', {}).items()},
+        steps=steps,
+    )
+
+
 def verify_package(root: Path = DEFAULT_CAMPAIGN_DATA_ROOT) -> Tuple[bool, List[str]]:
-    """逐文件核验 manifest.json 中记录的 navi.npz 与全部章节 JSON SHA-256。"""
+    """逐文件核验 manifest.json 中记录的 navi.npz、routes.json 与全部章节 JSON SHA-256。"""
     root = Path(root)
     issues: List[str] = []
     try:
@@ -127,6 +173,14 @@ def verify_package(root: Path = DEFAULT_CAMPAIGN_DATA_ROOT) -> Tuple[bool, List[
         issues.append(f'缺少导航网格文件：{navi_path.name}')
     elif _sha256(navi_path) != manifest.get('navi_sha256'):
         issues.append(f'导航网格 SHA-256 校验不匹配：{navi_path.name}')
+
+    routes_rel = manifest.get('routes_file')
+    if routes_rel:
+        routes_path = root / routes_rel
+        if not routes_path.is_file():
+            issues.append(f'缺少静态路线文件：{routes_rel}')
+        elif _sha256(routes_path) != manifest.get('routes_sha256'):
+            issues.append(f'静态路线 SHA-256 校验不匹配：{routes_rel}')
 
     for entry in manifest.get('chapters', []):
         rel = entry['file']
@@ -243,6 +297,7 @@ def load_chapter_world(
             enter_pos=tuple(float(v) for v in ps['enter_pos']),
             exit_pos=tuple(float(v) for v in ps['exit_pos']),
             directed=False,
+            bind_trigger_ids=tuple(str(tid) for tid in ps.get('bind_trigger_ids', ())),
         )
         for ps in diff_data.get('portal_sets', [])
         if ps.get('enter_pos') and ps.get('exit_pos')
@@ -266,6 +321,7 @@ def load_chapter_world(
 
     navi_meta = ch_data['navi']
     digest = hashlib.sha256(raw_bytes + manifest['navi_sha256'].encode('ascii')).hexdigest()[:16]
+    route = _parse_chapter_route(key, difficulty, root)
 
     return ChapterWorld(
         chapter=chapter,
@@ -286,4 +342,5 @@ def load_chapter_world(
         portal_sets=portal_sets,
         items=items,
         digest=digest,
+        route=route,
     )
