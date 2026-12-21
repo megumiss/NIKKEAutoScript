@@ -64,6 +64,8 @@ class StageNode:
     quick_battle: bool
     has_scenario: bool
     name_key: str
+    awake_load: bool = True
+    spawn_after_stage_ids: Tuple[int, ...] = ()
 
     @property
     def is_combat(self) -> bool:
@@ -165,6 +167,8 @@ class RouteStep:
     after_stage_id: Optional[int] = None
     blocks_main: bool = False
     via_portal: bool = False
+    wave: int = 0
+    spawn_after_stage_ids: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -225,6 +229,7 @@ class ChapterWorld:
     portal_by_id: Dict[str, PortalObj] = field(init=False, repr=False)
     item_by_id: Dict[str, ItemObj] = field(init=False, repr=False)
     doors_by_trigger: Dict[str, Tuple[str, ...]] = field(init=False, repr=False)
+    spawns_by_stage: Dict[int, Tuple[int, ...]] = field(init=False, repr=False)
     _navmesh: Optional[object] = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
@@ -239,6 +244,12 @@ class ChapterWorld:
             for tid in door.bind_trigger_ids:
                 mapping.setdefault(tid, []).append(door.id)
         self.doors_by_trigger = {tid: tuple(ids) for tid, ids in mapping.items()}
+        spawn_map: Dict[int, List[int]] = {}
+        for st in self.stages:
+            for parent_sid in st.spawn_after_stage_ids:
+                if parent_sid in self.stage_by_id and parent_sid != st.stage_id:
+                    spawn_map.setdefault(parent_sid, []).append(st.stage_id)
+        self.spawns_by_stage = {pid: tuple(sorted(set(cids))) for pid, cids in spawn_map.items()}
 
     @property
     def navmesh(self):

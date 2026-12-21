@@ -145,6 +145,8 @@ def _parse_chapter_route(key: str, difficulty: str, root: Path) -> Optional[Chap
             after_stage_id=int(s['after_stage_id']) if s.get('after_stage_id') is not None else None,
             blocks_main=bool(s.get('blocks_main', False)),
             via_portal=bool(s.get('via_portal', False)),
+            wave=int(s.get('wave', 0)),
+            spawn_after_stage_ids=tuple(int(p) for p in s.get('spawn_after_stage_ids', ())),
         )
         for s in raw.get('steps', ())
     )
@@ -246,6 +248,8 @@ def load_chapter_world(
             quick_battle=bool(s.get('quick_battle', False)),
             has_scenario=bool(s.get('has_scenario', False)),
             name_key=str(s.get('name_key') or ''),
+            awake_load=bool(s.get('awake_load', True)),
+            spawn_after_stage_ids=tuple(int(p) for p in s.get('spawn_after_stage_ids', ())),
         )
         for s in diff_data.get('stages', [])
     )

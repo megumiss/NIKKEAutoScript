@@ -19,6 +19,7 @@ GOAL_REASONS = {
     'route_scheduled_trigger': '按静态推算路线先踩解封机关，避免绕回头路',
     'route_unlock_blocked_zone': '按静态推算路线踩机关解封后续主线分区',
     'scout_unobserved_stage': '展开小地图定点核验未观测战斗关卡',
+    'scout_recheck_spawned_stage': '复核疑似延迟/返程刷出的后续关卡',
     'advance_toward_unobserved_stage': '沿路网向未观测关卡方向推进',
     'nearest_collectible': '可达收集品中路径最短',
     'no_remaining_targets': '本章已无可处理战斗目标',

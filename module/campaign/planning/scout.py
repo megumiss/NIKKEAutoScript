@@ -36,10 +36,10 @@ def _stage_rank(state: WorldState, stage_id: int) -> int:
 
 
 def _estimate_frontier_rank(state: WorldState, squad_xyz: np.ndarray) -> int:
-    """估算当前推图进度前沿顺序号：取已清最高顺序与小队身旁最近主线关卡顺序的较大值。"""
+    """估算当前推图进度前沿顺序号：取已清/已过最高顺序与小队身旁最近已激活主线关卡顺序的较大值。"""
     frontier = -1
     for sid, rec in state.stages.items():
-        if rec.status == 'cleared':
+        if rec.status in ('cleared', 'empty'):
             st = state.world.stage_by_id.get(sid)
             if st is not None and st.stage_type_name == 'main':
                 r = _stage_rank(state, sid)
@@ -50,6 +50,9 @@ def _estimate_frontier_rank(state: WorldState, squad_xyz: np.ndarray) -> int:
     nearest_rank = -1
     for st in state.world.stages:
         if st.stage_type_name != 'main' or st.is_ex:
+            continue
+        # 尚未刷出的返程高序号关卡（dormant）绝不能拉高当前进度前沿
+        if state.stages[st.stage_id].status == 'dormant':
             continue
         d = float(np.linalg.norm(np.asarray(st.pos, dtype=np.float64) - squad_xyz))
         if d < nearest_dist:

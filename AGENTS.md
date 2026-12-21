@@ -7,7 +7,7 @@
 
 配置与运行时文件在 `config/`；模板图与多语言资源在 `assets/`（如 `assets/zh-CN/event_dated/...`）；日志与错误截图在 `log/`。  
 运行地图与扩展攻略等资源来自独立仓库 NIKKEAutoScriptResource，按 `UpdateSource` 经 `ResourceRepository`（Git 模式支持按模块稀疏按需下载）或 Mirror酱全量/增量同步到 `data/resources/`（不提交，`campaign/` 为全章 3D 导航与关卡数据包，`models/campaign/` 为推图模型与元数据，`lost-sector/` 为迷失地区攻略与地图资源）。
-自动推图开发工具集中在 `dev_tools/campaign/`，包含 3D 数据包导出校验（`export_package.py`、`verify_package.py`、`probe.py`）与视觉训练工具（`vision/`）；根目录不再保留旧脚本入口，调用方统一使用模块路径。
+自动推图视觉开发与离线评估工具集中在 `dev_tools/campaign/vision/`；数据包导出与静态路线构建工具维护在 NIKKE-Hub；根目录不再保留旧脚本入口，调用方统一使用模块路径。
 桌面 Tauri 2 工程位于 `webapp/`；Vue SPA 位于 `webui/`，由 Python 后端托管。  
 SPA 源码结构：`webui/src/views/`（按页面拆分）、`webui/src/stores/`（Pinia 共享状态）、`webui/src/composables/`（Tauri 壳、文本域等复用逻辑）、`webui/src/components/`（壳与通用组件）；`App.vue` 只是布局壳，按路由切换视图。
 

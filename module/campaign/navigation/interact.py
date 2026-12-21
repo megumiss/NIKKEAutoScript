@@ -41,7 +41,9 @@ def engage_enemy(session, navigator: Navigator, action: PlannedAction, obs: Fram
         won = session.run_battle_loop(max_retries=MAX_BATTLE_RETRIES)
         if not won:
             raise BattleFailed(f'关卡 {action.label}（{action.stage_id}）战败达到上限，停止自动推图。')
-        session.state.mark_stage_cleared(action.stage_id)
+        spawned = session.state.mark_stage_cleared(action.stage_id)
+        if spawned:
+            logger.info(f'关卡 {action.label} 已清，唤醒后续波次 {len(spawned)} 个：{", ".join(spawned[:6])}')
         session.observer.reset_tracking()
         return session.relocalize_after_transition()
 

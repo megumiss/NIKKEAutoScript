@@ -6,18 +6,12 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `manifest.json` | 数据包版本、`minimap_camera`、`minimap_hud`、`marker_offsets_y`、全 51 章索引与 52 份 SHA-256 校验和 |
+| `manifest.json` | 数据包版本、`minimap_camera`、`minimap_hud`、`marker_offsets_y`、全 51 章索引与 SHA-256 校验和 |
 | `navi.npz` | 62,747 个 `float32` `bg_navi` 三角面（按章偏移索引，Normal/Hard 共用） |
-| `chapters/ch00.json` – `ch50.json` | 每章 `CameraPoint`（`yaw_deg` / `pitch_deg` / `fov_deg` / `default_dist`）及 `normal`/`hard` 的 `squad_spawners`、`stages`、`doors`、`triggers`、`portals`、`portal_sets`、`items` |
+| `chapters/ch00.json` – `ch50.json` | 每章 `CameraPoint`（`yaw_deg` / `pitch_deg` / `fov_deg` / `default_dist`）及 `normal`/`hard` 的 `squad_spawners`、`stages`（含 `awake_load` 与 `spawn_after_stage_ids` 分波依赖）、`doors`、`triggers`、`portals`、`portal_sets`、`items` |
+| `routes.json` | 全 51 章 × Normal/Hard 的离线路线骨架、分区、机关锚点与波次信息 |
 
-资源管理与校验命令：
-
-```powershell
-python -m dev_tools.campaign.verify_package
-python -m dev_tools.campaign.probe --verify-all
-```
-
-导出脚本：`dev_tools/campaign/export_package.py`（从解包数据重新生成完整数据包）。
+数据导出与路线构建工具维护在 `NIKKE-Hub/NikkeHub/tools/nkas/`（`nkas_export_campaign_package.py` 与 `nkas_build_campaign_routes.py`）；NKAS 运行期启动时由 `module.campaign.world.catalog.verify_package()` 自动完成完整性校验。
 
 ## 2. 模块分层
 

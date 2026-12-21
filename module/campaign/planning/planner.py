@@ -302,6 +302,12 @@ class GoalPlanner:
 
         # 4. 当前无已知可达活敌 -> 沿静态路线定点侦察未观测关卡集群，或向目标方向推进
         scout = choose_scout_target(self.state, squad_xyz)
+        recheck_triggered = False
+        if scout is None:
+            reopened = self.state.reopen_pending_for_recheck()
+            if reopened:
+                recheck_triggered = True
+                scout = choose_scout_target(self.state, squad_xyz)
         if scout is not None:
             if scout.cluster_id not in self.state.scouted_clusters:
                 return PlannedAction(
@@ -310,7 +316,7 @@ class GoalPlanner:
                     label=scout.label,
                     target_xyz=scout.world_xyz,
                     path=None,
-                    reason='scout_unobserved_stage',
+                    reason='scout_recheck_spawned_stage' if recheck_triggered else 'scout_unobserved_stage',
                     stage_id=scout.stage_id,
                 )
             path = self._route(squad_xyz, scout.world_xyz)
