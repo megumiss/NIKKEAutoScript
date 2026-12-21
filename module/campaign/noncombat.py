@@ -206,66 +206,6 @@ def chapter_next(field, reader, templates=None, chapter=None):
     return cards[0]
 
 
-def chapter_progress(field, reader):
-    """读取章节列表中当前章节的蓝色敌人计数，返回（面板是否确认，进度或 None）。
-
-    优先用「正在执行作战」定位当前卡片，仅缺少该文本时用英文 MAIN QUEST；章节列表会滚动，
-    左右分支也会变化，不能使用固定卡片坐标。图标搜索从卡片标题下方开始，排除蓝色章节名文字；
-    中文执行标识下移 45、英文标题下移 70 客户区像素，两者均覆盖卡片下方的计数行。
-    按颜色与连通域尺寸定位唯一蓝色菱形，再只 OCR 图标右侧原尺寸计数，不读取黄色、红色或其他章节。
-    面板、当前标识、唯一蓝色图标或唯一合法比值未确认时返回 None。
-    """
-    x1, y1, x2, y2 = (630, 80, 1145, 830)
-    result = reader.ocr(field[y1:y2, x1:x2], direct_ocr=True, threshold=CHAPTER_OCR_THRESHOLD)
-    details = result['details']
-    visible = any(' '.join(item['text'].upper().split()) == 'CHAPTER LIST' for item in details)
-    current = [item for item in details if '正在执行作战' in item['text']]
-    progress_offset = 45
-    if not current:
-        current = [item for item in details if 'MAIN QUEST' in item['text'].upper()]
-        progress_offset = 70
-    if not visible or len(current) != 1:
-        return visible, None
-    current = current[0]
-    box = np.asarray(current.get('bbox'), float)
-    if box.size not in (4, 8):
-        return visible, None
-    box = box.reshape(-1, 2)
-    center_x = float(box[:, 0].mean()) + x1
-    bottom = float(box[:, 1].max()) + y1
-    left, right = int(center_x - 90), int(center_x + 90)
-    top, lower = int(bottom + progress_offset), int(bottom + 100)
-    if not (0 <= left < right <= field.shape[1] and 0 <= top < lower <= field.shape[0]):
-        return visible, None
-    region = field[top:lower, left:right]
-    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
-    mask = ((hsv[:, :, 0] > 70) & (hsv[:, :, 0] < 120)
-            & (hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 70)).astype(np.uint8)
-    _, _, stats, centers = cv2.connectedComponentsWithStats(mask)
-    icons = []
-    for stat, center in zip(stats[1:], centers[1:]):
-        x, y, width, height, area = map(int, stat)
-        if 4 <= width <= 18 and 4 <= height <= 18 and area >= 8:
-            icons.append((area, center))
-    if len(icons) != 1:
-        return visible, None
-    center = icons[0][1] + [left, top]
-    cx, cy = center
-    crop = field[int(cy - 10):int(cy + 10), int(cx + 5):int(cx + 53)]
-    result = reader.ocr(crop, direct_ocr=True, threshold=CHAPTER_OCR_THRESHOLD)
-    ratios = []
-    for item in result['details']:
-        match = re.fullmatch(r'\s*(\d+)\s*/\s*(\d+)\s*', item['text'])
-        if match is not None:
-            ratios.append(tuple(map(int, match.groups())))
-    if len(ratios) != 1:
-        return visible, None
-    cleared, total = ratios[0]
-    if total <= 0 or cleared > total:
-        return visible, None
-    return visible, (cleared, total)
-
-
 class ChapterTransitionTimeout(RuntimeError):
     """章节间页面超过换章时限仍未确认新章野外，必须停止而不能按旧章节恢复导航。"""
 
@@ -509,28 +449,6 @@ class CampaignSceneController:
         if clicked:
             logger.info(f'场景流程：已点击{label}，客户区落点 ({point[0]:.0f}, {point[1]:.0f})。')
         return clicked
-
-    def enemy_progress(self):
-        """打开章节列表读取当前章节的蓝色敌人进度，确认面板后才允许点击关闭。
-
-        只在 Boss 前检查调用，不改变章节或难度。面板未确认、当前卡片不可见或计数不可靠时返回 None，
-        由调用方回退到区域补扫；关闭后等待界面返回，再由执行层重新取得野外快照。
-        """
-        self.session.target_inputs = 0
-        self.tap(CHAPTER_ENTRY_POINT, '章节列表')
-        self.session.pause(1)
-        field = self.session.win.client()
-        visible, progress = chapter_progress(field, self.session.owner.chapter_ocr)
-        self.session.record('chapter_enemy_progress', field=field, force=True,
-                            visible=visible, progress=progress)
-        if visible:
-            self.tap(CHAPTER_CLOSE_POINT, '关闭章节列表')
-            self.session.pause(.5)
-        if progress is None:
-            logger.warning('当前章节敌人进度未能可靠读取，Boss 前继续使用区域补扫。')
-        else:
-            logger.info(f'当前章节敌人进度：{progress[0]}/{progress[1]}（Boss 尚未击败）。')
-        return progress
 
     def ui_point(self, field, button, bounds=(630, 250, 1145, 850)):
         """只在按钮所在的客户区范围匹配现有 UI 资源，不搜索全屏或遍历无关菜单。

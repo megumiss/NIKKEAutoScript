@@ -89,8 +89,6 @@
 
 - 扩展资源仓库地址保存在部署配置 `config/deploy.yaml` 的 `Deploy.Git.ResourceRepository`，在侧边栏「资源」页显示并修改；
   同步后的 `data/resources/` 由所有实例共用，同时只允许一个资源同步任务；Mirror酱继续使用部署页的更新源与 CDK，不使用仓库地址。
-- `CampaignSettings.MissedEnemyScan`：Boss 前遗漏补扫，默认关闭；不影响开局／恢复扫描、
-  普通敌人处理、按需侦察和安全检查。开启后检查章节敌人进度并补扫遗漏区域。
 - `CampaignSettings.DebugMode`：调试留档，默认关闭；实时预览和正常任务不依赖该开关。
 
 推图开关按任务保存并在下次启动任务时生效；资源仓库地址在下次手动同步或版本检查时生效。
