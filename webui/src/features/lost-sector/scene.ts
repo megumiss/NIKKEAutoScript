@@ -9,6 +9,8 @@ export interface SceneCamera {
   frameHeight?: number
 }
 
+export type SceneSpriteRect = [number, number, number, number, number, number]
+
 export interface SceneObject {
   id?: string
   x?: number
@@ -17,6 +19,7 @@ export interface SceneObject {
   buttonY?: number
   pos?: number[]
   rot?: number
+  sprite?: SceneSpriteRect | Record<string, SceneSpriteRect | undefined>
   axis?: number[]
   blocks?: Array<{ x?: number; y?: number; pos?: number[]; boss?: boolean }>
   cells?: Array<{ x?: number; y?: number; pos?: number[]; rot?: number }>

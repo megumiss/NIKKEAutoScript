@@ -103,6 +103,12 @@ const selectedId = ref('')
 const dragging = ref(false)
 const iconImages: Record<string, HTMLImageElement> = {}
 const sceneCache = new Map<string, SceneDefinition>()
+const crateAtlasCache = new Map<string, HTMLImageElement>()
+const rockAtlasCache = new Map<string, HTMLImageElement>()
+const objectAtlasCache = new Map<string, HTMLImageElement>()
+let activeCrateAtlas: HTMLImageElement | null = null
+let activeRockAtlas: HTMLImageElement | null = null
+let activeObjectAtlas: HTMLImageElement | null = null
 let resizeObserver: ResizeObserver | undefined
 let gesture: { id: number; x: number; y: number; tx: number; ty: number; captured: boolean } | null = null
 let dragDistance = 0
@@ -152,6 +158,35 @@ async function loadScene(): Promise<void> {
     }
     if (props.level.id !== id) return
     scene.value = data
+    const loadAtlas = (
+      cache: Map<string, HTMLImageElement>,
+      relPath: string,
+      enabled: boolean,
+    ): HTMLImageElement | null => {
+      if (!enabled) return null
+      let atlas = cache.get(cacheKey)
+      if (!atlas) {
+        atlas = new Image()
+        atlas.onload = () => {
+          if (props.level.id === id) renderEffects()
+        }
+        atlas.src = lostSectorAssetUrl(relPath)
+        cache.set(cacheKey, atlas)
+      }
+      return atlas
+    }
+    const hasCrateAtlas = Boolean(data.goals?.some(goal => goal.sprite && !Array.isArray(goal.sprite)))
+    const hasRockAtlas = Boolean(
+      data.rockClusters?.some(cluster => Array.isArray(cluster.sprite))
+      || data.hardRocks?.some(rock => Array.isArray(rock.sprite)),
+    )
+    const hasObjectAtlas = Boolean(
+      (['portals', 'plates', 'carryBoxes', 'hackBoxes', 'bombBoxes'] as const)
+        .some(group => data[group]?.some(item => Boolean(item.sprite))),
+    )
+    activeCrateAtlas = loadAtlas(crateAtlasCache, `crates/${encodeURIComponent(id)}.webp`, hasCrateAtlas)
+    activeRockAtlas = loadAtlas(rockAtlasCache, `rocks/${encodeURIComponent(id)}.webp`, hasRockAtlas)
+    activeObjectAtlas = loadAtlas(objectAtlasCache, `objects/${encodeURIComponent(id)}.webp`, hasObjectAtlas)
     loadingScene.value = false
     ensureIcons()
     await nextTick()
@@ -440,12 +475,13 @@ function projectGridPoint(x: number, y: number): ProjectedPoint | null {
   return scene.value ? projectGrid(scene.value, x, y) : null
 }
 
-/** 优先按对象真实世界坐标投影，缺失时回退到关卡格点；同时返回对象对应场景记录。 */
-function projectObjectPoint(id: string, fallbackX = 0, fallbackY = 0): { point: ProjectedPoint; object?: SceneObject } | null {
+/** 优先按对象真实世界坐标投影，缺失时回退到关卡格点；同时返回世界坐标与场景记录。 */
+function projectObjectPoint(id: string, fallbackX = 0, fallbackY = 0): { point: ProjectedPoint; world: number[]; object?: SceneObject } | null {
   const current = scene.value
   if (!current) return null
   const object = sceneObjects.value.get(id)
-  return { point: projectWorld(sceneObjectWorld(current, object, fallbackX, fallbackY), current.camera), object }
+  const world = sceneObjectWorld(current, object, fallbackX, fallbackY)
+  return { point: projectWorld(world, current.camera), world, object }
 }
 
 function sceneLabelWidth(text: string, fontSize = 15): number {
@@ -612,7 +648,14 @@ const calloutViews = computed<CalloutView[]>(() => {
     })
 })
 
-function boxProjection(family: 'bomb' | 'hack' | 'carry', id: string, fallback: GridPoint): ProjectedPoint | null {
+function isBoxAtInitialPos(family: 'bomb' | 'hack' | 'carry', id: string, fallback: GridPoint): boolean {
+  const runtimeMap = family === 'bomb' ? props.state.bombBoxPositions : family === 'hack' ? props.state.hackBoxPositions : props.state.carryBoxPositions
+  if (!Object.prototype.hasOwnProperty.call(runtimeMap || {}, id)) return true
+  const position = runtimeMap[id]
+  return Boolean(position && position.x === fallback.x && position.y === fallback.y)
+}
+
+function boxWorld(family: 'bomb' | 'hack' | 'carry', id: string, fallback: GridPoint): number[] | null {
   const current = scene.value
   if (!current) return null
   const runtimeMap = family === 'bomb' ? props.state.bombBoxPositions : family === 'hack' ? props.state.hackBoxPositions : props.state.carryBoxPositions
@@ -620,11 +663,18 @@ function boxProjection(family: 'bomb' | 'hack' | 'carry', id: string, fallback: 
     const position = runtimeMap[id]
     if (!position) return null
     if (position.x === fallback.x && position.y === fallback.y) {
-      return projectObjectPoint(id, fallback.x, fallback.y)?.point || projectGrid(current, position.x, position.y)
+      return projectObjectPoint(id, fallback.x, fallback.y)?.world || gridToWorld(current, position.x, position.y)
     }
-    return projectGrid(current, position.x, position.y)
+    return gridToWorld(current, position.x, position.y)
   }
-  return projectObjectPoint(id, fallback.x, fallback.y)?.point || null
+  return projectObjectPoint(id, fallback.x, fallback.y)?.world || null
+}
+
+function boxProjection(family: 'bomb' | 'hack' | 'carry', id: string, fallback: GridPoint): ProjectedPoint | null {
+  const current = scene.value
+  if (!current) return null
+  const world = boxWorld(family, id, fallback)
+  return world ? projectWorld(world, current.camera) : null
 }
 
 function cellsProjection(id: string, fallback: GridPoint[]): ProjectedPoint[] {
@@ -935,11 +985,53 @@ function plateSpriteName(
   return `${large ? 'lbtn' : 'btn'}_${colorKey}_${stateKey}`
 }
 
-function canvasSprite(ctx: CanvasRenderingContext2D, name: string, point: ProjectedPoint, worldUnits: number): void {
+/** 从按关卡真 3D 预渲染图集中绘制单个状态裁片，失败返回 false 以便回退到通用精灵。 */
+function drawAtlasSprite(
+  ctx: CanvasRenderingContext2D,
+  atlas: HTMLImageElement | null,
+  sprite: SceneObject['sprite'],
+  stateKey?: string,
+  shadow = false,
+): boolean {
+  if (!atlas?.complete || !atlas.naturalWidth || !sprite) return false
+  const rect = Array.isArray(sprite) ? sprite : (stateKey ? sprite[stateKey] : undefined)
+  if (!Array.isArray(rect) || rect.length !== 6) return false
+  const [sx, sy, sw, sh, dx, dy] = rect
+  if (!shadow) {
+    ctx.drawImage(atlas, sx, sy, sw, sh, dx, dy, sw, sh)
+    return true
+  }
+  ctx.save()
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.26)'
+  ctx.shadowOffsetX = 0
+  ctx.shadowOffsetY = 6
+  ctx.shadowBlur = 8
+  ctx.drawImage(atlas, sx, sy, sw, sh, dx, dy, sw, sh)
+  ctx.restore()
+  return true
+}
+
+function canvasSprite(
+  ctx: CanvasRenderingContext2D,
+  name: string,
+  point: ProjectedPoint,
+  worldUnits: number,
+  options?: { shadow?: boolean },
+): void {
   const image = iconImages[name]
   if (!image?.complete || !image.naturalWidth) return
   const drawSize = worldUnits * point.f
+  if (!options?.shadow) {
+    ctx.drawImage(image, point.x - drawSize * .5, point.y - drawSize * .62, drawSize, drawSize)
+    return
+  }
+  ctx.save()
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.28)'
+  ctx.shadowOffsetX = 0
+  ctx.shadowOffsetY = Math.max(2, point.f * .42)
+  ctx.shadowBlur = Math.max(3, point.f * .55)
   ctx.drawImage(image, point.x - drawSize * .5, point.y - drawSize * .62, drawSize, drawSize)
+  ctx.restore()
 }
 
 function canvasCell(
@@ -960,26 +1052,28 @@ function canvasCell(
   ctx.restore()
 }
 
-/** 绘制未破坏的岩石群与硬岩 3D 贴图，破坏后直接不绘制以呈现纯地形底图。 */
+/** 绘制未破坏的岩石群与硬岩；优先使用按关卡真实 3D 相机与地形 Z-buffer 预渲染的岩石图集，破坏后不绘制以露出底图。 */
 function renderRocks(ctx: CanvasRenderingContext2D, current: SceneDefinition): void {
   const broken = new Set(props.state.rocksBroken)
   const snapRot = (raw?: number): number => (((Math.round(Number(raw ?? 0) / 90) * 90) % 360) + 360) % 360
   for (const cluster of props.level.map.rockClusters) {
     if (broken.has(cluster.id)) continue
     const sceneRock = sceneObjects.value.get(cluster.id)
+    if (drawAtlasSprite(ctx, activeRockAtlas, sceneRock?.sprite, undefined, true)) continue
     const realCells = (sceneRock?.cells || []) as Array<{ pos?: number[]; x?: number; y?: number; rot?: number }>
     cluster.cells.forEach((cell, index) => {
       const matched = realCells[index]
       const world = matched?.pos?.length ? matched.pos : gridToWorld(current, cell.x, cell.y)
       const projected = projectWorld(world, current.camera)
-      canvasSprite(ctx, `rock_${snapRot(matched?.rot)}`, projected, 5)
+      canvasSprite(ctx, `rock_${snapRot(matched?.rot)}`, projected, 5, { shadow: true })
     })
   }
   for (const rock of props.level.map.hardRocks) {
     if (broken.has(rock.id)) continue
     const resolved = projectObjectPoint(rock.id, rock.x, rock.y)
     if (!resolved) continue
-    canvasSprite(ctx, `hard_rock_${snapRot(resolved.object?.rot)}`, resolved.point, 8)
+    if (drawAtlasSprite(ctx, activeRockAtlas, resolved.object?.sprite, undefined, true)) continue
+    canvasSprite(ctx, `hard_rock_${snapRot(resolved.object?.rot)}`, resolved.point, 8, { shadow: true })
   }
 }
 
@@ -1054,9 +1148,15 @@ function renderEffects(): void {
     const active = isPlateActive(props.level, props.state, plate)
     const broken = isPlateBroken(props.state, plate)
     const sprite = plateSpriteName(plate, large, sceneKind, active, broken)
+    const stateKey = active && !broken ? 'on' : 'off'
+    const plateStateKey = plate.kind === 'toggleColor'
+      ? `${normalizeSpriteColor(props.state.colorStates[plate.id] ?? plate.initialColor)}_${stateKey}`
+      : stateKey
     ctx.save()
     if (broken) ctx.globalAlpha = .58
-    canvasSprite(ctx, sprite, projected, large ? 10 : 5)
+    if (!drawAtlasSprite(ctx, activeObjectAtlas, scenePlate?.sprite, plateStateKey, false)) {
+      canvasSprite(ctx, sprite, projected, large ? 10 : 5)
+    }
     ctx.restore()
 
     const color = active
@@ -1099,67 +1199,78 @@ function renderEffects(): void {
 
   // 成对电梯按开闭状态切换真实 3D 贴图（入口开启、出口关闭），双向传送门保持开启。
   for (const portal of props.level.map.portals) {
-    const projected = projectObjectPoint(portal.id, portal.x, portal.y)?.point
-    if (!projected) continue
+    const resolved = projectObjectPoint(portal.id, portal.x, portal.y)
+    if (!resolved) continue
+    const projected = resolved.point
     const info = portalStateInfo(props.level, props.state, portal.id)
     const isOpen = !info || info.portalType === 0 || info.role === 'both' || info.role === 'entry'
     const center = { x: projected.x, y: projected.y - projected.f * .42 }
     const color = !info || info.portalType !== 1
       ? (info?.portalType === 2 && info.role === 'exit' ? '#b58cff' : '#29adff')
       : (isOpen ? '#61ffe0' : '#ffbe6b')
-    canvasSprite(ctx, isOpen ? 'portal_open' : 'portal_close', projected, 8)
+    if (!drawAtlasSprite(ctx, activeObjectAtlas, resolved.object?.sprite, isOpen ? 'open' : 'close', !isOpen)) {
+      canvasSprite(ctx, isOpen ? 'portal_open' : 'portal_close', projected, 8, { shadow: !isOpen })
+    }
     canvasGlow(ctx, center.x, center.y, projected.f * (isOpen ? 2.1 : 1.7), color, isOpen ? .14 : .08)
   }
 
-  // 目标箱按收集状态与场景真实朝向切换 3D 关闭/开启贴图。
+  // 目标箱优先使用按关卡真实 3D 透视相机与地形 Z-buffer 预渲染的关/开图集，彻底消除浮层感与前墙穿帮。
   for (const goal of props.level.map.goals) {
     const resolved = projectObjectPoint(goal.id, goal.x, goal.y)
     if (!resolved) continue
     const projected = resolved.point
     const collected = props.state.boxesCollected.includes(goal.id)
     const finalBox = goal.kind === 'final'
-    const rawRot = Number(resolved.object?.rot ?? 0)
-    const rot = (((Math.round(rawRot / 90) * 90) % 360) + 360) % 360
-    const spriteName = finalBox
-      ? (collected ? `crate_final_open_${rot}` : `crate_final_close_${rot}`)
-      : (collected ? `crate_normal_open_${rot}` : `crate_normal_close_${rot}`)
-    canvasSprite(ctx, spriteName, projected, 6)
-    const center = { x: projected.x, y: projected.y - projected.f * .55 }
+    const center = { x: projected.x, y: projected.y - projected.f * .28 }
     if (!collected) {
-      canvasGlow(ctx, center.x, center.y, projected.f * 2.1, finalBox ? '#ffae48' : '#e8fbff', finalBox ? .22 : .09)
+      canvasGlow(ctx, center.x, center.y, projected.f * 2.1, finalBox ? '#ffae48' : '#e8fbff', finalBox ? .24 : .12)
     } else {
-      canvasGlow(ctx, center.x, center.y, projected.f * 2.2, '#65ffd2', .18)
+      canvasGlow(ctx, center.x, center.y, projected.f * 2.1, '#65ffd2', .2)
+    }
+    if (!drawAtlasSprite(ctx, activeCrateAtlas, resolved.object?.sprite, collected ? 'open' : 'close', true)) {
+      const rawRot = Number(resolved.object?.rot ?? 0)
+      const rot = (((Math.round(rawRot / 90) * 90) % 360) + 360) % 360
+      const spriteName = finalBox
+        ? (collected ? `crate_final_open_${rot}` : `crate_final_close_${rot}`)
+        : (collected ? `crate_normal_open_${rot}` : `crate_normal_close_${rot}`)
+      canvasSprite(ctx, spriteName, projected, 6, { shadow: true })
     }
   }
 
-  // 可搬运箱、黑客箱（含普通/定时与充能展开态）与炸弹（含激活警告与引爆消失）随步骤动态绘制。
+  // 可搬运箱、黑客箱（含普通/定时与充能展开态）与炸弹（含激活警告与引爆消失）随步骤动态绘制；位于初始位置时优先使用真 3D 图集。
   for (const box of props.level.map.carryBoxes) {
     if (boxCarrier(props.state, box.id)) continue
-    const projected = boxProjection('carry', box.id, box)
-    if (!projected) continue
-    canvasSprite(ctx, 'carry_box', projected, 5)
+    const world = boxWorld('carry', box.id, box)
+    if (!world) continue
+    const sceneBox = sceneObjects.value.get(box.id)
+    if (isBoxAtInitialPos('carry', box.id, box) && drawAtlasSprite(ctx, activeObjectAtlas, sceneBox?.sprite, 'idle', true)) continue
+    canvasSprite(ctx, 'carry_box', project(world), 5, { shadow: true })
   }
 
   for (const box of props.level.map.hackBoxes) {
     if (boxCarrier(props.state, box.id)) continue
-    const projected = boxProjection('hack', box.id, box)
-    if (!projected) continue
+    const world = boxWorld('hack', box.id, box)
+    if (!world) continue
+    const projected = project(world)
     const sceneBox = sceneObjects.value.get(box.id)
     const timed = sceneBox?.timed === true
     const charged = props.state.hackBoxesCharged.includes(box.id)
-    const spriteName = timed
-      ? (charged ? 'hack_timed_open' : 'hack_timed_idle')
-      : (charged ? 'hack_normal_open' : 'hack_normal_idle')
     if (charged) {
       canvasGlow(ctx, projected.x, projected.y - projected.f * .45, projected.f * 2.3, '#5effd8', .32)
     }
-    canvasSprite(ctx, spriteName, projected, 5)
+    if (!charged && isBoxAtInitialPos('hack', box.id, box) && drawAtlasSprite(ctx, activeObjectAtlas, sceneBox?.sprite, 'idle', true)) continue
+    const spriteName = timed
+      ? (charged ? 'hack_timed_open' : 'hack_timed_idle')
+      : (charged ? 'hack_normal_open' : 'hack_normal_idle')
+    canvasSprite(ctx, spriteName, projected, 5, { shadow: true })
   }
 
   for (const box of props.level.map.bombBoxes) {
     if (boxCarrier(props.state, box.id)) continue
-    const projected = boxProjection('bomb', box.id, box)
-    if (!projected) continue
+    const world = boxWorld('bomb', box.id, box)
+    if (!world) continue
+    const projected = project(world)
+    const sceneBox = sceneObjects.value.get(box.id)
     const armed = props.state.bombBoxesArmed.includes(box.id)
     if (armed) {
       canvasRing(
@@ -1172,7 +1283,8 @@ function renderEffects(): void {
       )
       canvasGlow(ctx, projected.x, projected.y - projected.f * .45, projected.f * 2.4, '#ff5e3a', .42)
     }
-    canvasSprite(ctx, armed ? 'bomb_on' : 'bomb_idle', projected, 5)
+    if (!armed && isBoxAtInitialPos('bomb', box.id, box) && drawAtlasSprite(ctx, activeObjectAtlas, sceneBox?.sprite, 'idle', true)) continue
+    canvasSprite(ctx, armed ? 'bomb_on' : 'bomb_idle', projected, 5, { shadow: true })
   }
 
   for (const pad of props.level.map.capacityPads) {
@@ -1280,7 +1392,7 @@ function renderEffects(): void {
         isBoss ? '#61141966' : '#3a10164a',
         Math.max(1.5, point.f * (isBoss ? .11 : .08)),
       )
-      canvasSprite(ctx, isBoss ? 'rapture_boss' : 'rapture_normal', point, 4)
+      canvasSprite(ctx, isBoss ? 'rapture_boss' : 'rapture_normal', point, 4, { shadow: true })
     })
   }
 
