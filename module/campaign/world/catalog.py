@@ -265,6 +265,7 @@ def load_chapter_world(
             door_type=int(d.get('door_type', 0)),
             repeatable=bool(d.get('repeatable', False)),
             bind_trigger_ids=tuple(str(tid) for tid in d.get('bind_trigger_ids', [])),
+            start_state=int(d.get('start_state', 0)),
         )
         for d in diff_data.get('doors', [])
     )
@@ -275,7 +276,7 @@ def load_chapter_world(
             game_object=str(t['game_object']),
             position_id=str(t['position_id']),
             pos=tuple(float(v) for v in t['pos']),
-            trigger_type=int(t.get('trigger_type', 0)),
+            switch_type=int(t.get('switch_type', t.get('trigger_type', 0))),
             repeatable=bool(t.get('repeatable', False)),
         )
         for t in diff_data.get('triggers', [])

@@ -90,7 +90,7 @@ class StageNode:
 
 @dataclass(frozen=True)
 class DoorObj:
-    """光幕屏障门（精确中心、朝向、门宽及绑定机关 ID 列表）。"""
+    """光幕屏障门（精确中心、朝向、门宽、初始态及绑定机关 ID 列表）。"""
 
     id: str
     game_object: str
@@ -101,10 +101,12 @@ class DoorObj:
     door_type: int
     repeatable: bool
     bind_trigger_ids: Tuple[str, ...]
+    start_state: int = 0            # 0: 初始关闭 | 1: 初始开启
 
     def segment_3d(self, extra_margin: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
-        """返回门横跨道路的两端 3D 坐标；extra_margin 用于两侧各外扩防漏切。"""
-        half = max(0.5, self.width * 0.5) + float(extra_margin)
+        """返回门横跨道路的两端 3D 坐标；对异常 0 宽门采用 6.0 保底宽，extra_margin 用于防漏切。"""
+        eff_width = self.width if self.width >= 2.0 else 6.0
+        half = eff_width * 0.5 + float(extra_margin)
         rad = math.radians(self.yaw_deg)
         # Unity 门对象本地 X 轴为两根立柱连线方向，绕 Y 轴旋转 yaw_deg 得世界向量 (cos, 0, -sin)
         dx = math.cos(rad) * half
@@ -122,7 +124,7 @@ class TriggerObj:
     game_object: str
     position_id: str
     pos: Vec3
-    trigger_type: int
+    switch_type: int
     repeatable: bool
 
 
@@ -227,8 +229,10 @@ class ChapterWorld:
     door_by_id: Dict[str, DoorObj] = field(init=False, repr=False)
     trigger_by_id: Dict[str, TriggerObj] = field(init=False, repr=False)
     portal_by_id: Dict[str, PortalObj] = field(init=False, repr=False)
+    portal_set_by_id: Dict[str, PortalPair] = field(init=False, repr=False)
     item_by_id: Dict[str, ItemObj] = field(init=False, repr=False)
     doors_by_trigger: Dict[str, Tuple[str, ...]] = field(init=False, repr=False)
+    portals_by_trigger: Dict[str, Tuple[str, ...]] = field(init=False, repr=False)
     spawns_by_stage: Dict[int, Tuple[int, ...]] = field(init=False, repr=False)
     _navmesh: Optional[object] = field(default=None, init=False, repr=False)
 
@@ -238,12 +242,18 @@ class ChapterWorld:
         self.door_by_id = {item.id: item for item in self.doors}
         self.trigger_by_id = {item.id: item for item in self.triggers}
         self.portal_by_id = {item.id: item for item in self.portals}
+        self.portal_set_by_id = {item.id: item for item in self.portal_sets}
         self.item_by_id = {item.id: item for item in self.items}
         mapping: Dict[str, List[str]] = {}
         for door in self.doors:
             for tid in door.bind_trigger_ids:
                 mapping.setdefault(tid, []).append(door.id)
         self.doors_by_trigger = {tid: tuple(ids) for tid, ids in mapping.items()}
+        pmapping: Dict[str, List[str]] = {}
+        for ps in self.portal_sets:
+            for tid in ps.bind_trigger_ids:
+                pmapping.setdefault(tid, []).append(ps.id)
+        self.portals_by_trigger = {tid: tuple(ids) for tid, ids in pmapping.items()}
         spawn_map: Dict[int, List[int]] = {}
         for st in self.stages:
             for parent_sid in st.spawn_after_stage_ids:

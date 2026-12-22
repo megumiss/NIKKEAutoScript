@@ -1,24 +1,24 @@
-"""基于游戏权威真值 ID 的 3D 推图运行状态机（WorldState）。
+"""基于游戏权威真值 ID 与拓扑分区的推图运行状态机（WorldState）。
 
-彻底取消旧 2D 体系的像素距离合并（ENEMY_MERGE_RADIUS / CURTAIN_MATCH_RADIUS）：
-所有关卡、光幕门、地面机关与遗物均按游戏内唯一 ID 建索引，跨帧只追踪它们的动态状态
-（alive/cleared/failed、open/closed、off/on、observed）。换章或换难度时新建实例。
+核心约定：
+- 关卡按游戏原生 StageSpawner._isAwakeLoad 与 _spawnObjectsFromDead 维护 6 态分波生命期；
+- 光幕门与绑定机关的电梯不依赖 YOLO 视觉状态猜测，而是按游戏真值 start_state / bind_trigger_ids
+  建初始拓扑态，中途接手时按小队精确 NavMesh 拓扑分区自动解锁前置设施，本区及前方设施通过主动
+  踩踏地面机关（3D 坐标到位确认）解锁，辅以门旁卡阻/传送超时几何自愈。
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
 from module.campaign.vision.observer import FrameObservation
-from module.campaign.world.schema import ChapterWorld, DoorObj, StageNode
+from module.campaign.world.schema import ChapterWorld, DoorObj, PortalPair, StageNode
 
 # 同一目标连续失败达该次数后本轮跳过，防止原地死循环。
 MAX_TARGET_FAILURES = 3
 # 阴性判定已清空需要连续观测到的有效帧数，避免单帧漏检把存活敌人误判为已清。
 CLEAR_CONFIRM_FRAMES = 2
-# 已确认关闭的光幕门需要连续阴性未见光幕的帧数，防止被敌人特效/红光柱遮挡单帧误翻为已开。
-DOOR_OPEN_CONFIRM_FRAMES = 4
 
 
 @dataclass
@@ -46,21 +46,27 @@ class StageRecord:
 
 @dataclass
 class DoorRecord:
-    """单扇光幕门的动态状态记录。"""
+    """单扇光幕门的拓扑状态记录（由真值初态、踩机关与卡阻自愈驱动）。"""
 
     door_id: str
-    status: str = 'unknown'         # 'unknown' | 'closed' | 'open'
+    status: str = 'closed'          # 'closed' | 'open'
     last_seen_tick: int = 0
-    confidence: float = 0.0
-    open_confirm: int = 0
+
+
+@dataclass
+class PortalSetRecord:
+    """单组成对传送门/电梯的解锁状态记录。"""
+
+    portal_set_id: str
+    status: str = 'active'          # 'active' | 'locked'
 
 
 @dataclass
 class TriggerRecord:
-    """单个地面机关的动态状态记录。"""
+    """单个地面机关的触发状态记录。"""
 
     trigger_id: str
-    status: str = 'unknown'         # 'unknown' | 'off' | 'on'
+    status: str = 'unknown'         # 'unknown' | 'on'
     last_seen_tick: int = 0
     failures: int = 0
 
@@ -92,8 +98,17 @@ class WorldState:
             )
             for st in world.stages
         }
+        # 门按游戏原生 start_state 初始化（0=初始关，1=初始开）；绑定机关的电梯初始为 locked
         self.doors: Dict[str, DoorRecord] = {
-            d.id: DoorRecord(door_id=d.id) for d in world.doors
+            d.id: DoorRecord(door_id=d.id, status='open' if d.start_state == 1 else 'closed')
+            for d in world.doors
+        }
+        self.portal_sets: Dict[str, PortalSetRecord] = {
+            ps.id: PortalSetRecord(
+                portal_set_id=ps.id,
+                status='locked' if ps.bind_trigger_ids else 'active',
+            )
+            for ps in world.portal_sets
         }
         self.triggers: Dict[str, TriggerRecord] = {
             t.id: TriggerRecord(trigger_id=t.id) for t in world.triggers
@@ -106,6 +121,68 @@ class WorldState:
         self.observed_stage_ids: Set[int] = set()
         self.scouted_clusters: Set[int] = set()
 
+        # 基于 NavMesh 精确 BFS 计算各三角面与机关所属拓扑分区，供贴门定位与中途接手自动同步
+        start_pos = (
+            world.squad_spawners[0]
+            if world.squad_spawners
+            else (world.stages[0].pos if world.stages else None)
+        )
+        if start_pos is not None:
+            self._tri_zones, self._zone_count = world.navmesh.compute_tri_zones(
+                start_pos, world.doors, world.triggers, world.portal_sets
+            )
+        else:
+            self._tri_zones, self._zone_count = {}, 1
+
+        self._trigger_zones: Dict[str, int] = {}
+        for tr in world.triggers:
+            route = world.route
+            if route is not None and tr.id in route.trigger_zone:
+                self._trigger_zones[tr.id] = route.trigger_zone[tr.id]
+            else:
+                ti = world.navmesh.locate_triangle(tr.pos)
+                self._trigger_zones[tr.id] = self._tri_zones.get(ti, 0)
+        self._highest_squad_zone: int = 0
+
+    def squad_zone(self, squad_xyz: Sequence[float]) -> int:
+        """按小队当前所处 NavMesh 三角面返回精确拓扑分区编号（隔墙/贴门绝不误判高分区）。"""
+        ti = self.world.navmesh.locate_triangle(squad_xyz)
+        if ti >= 0 and ti in self._tri_zones:
+            return self._tri_zones[ti]
+        return self._highest_squad_zone
+
+    def sync_facilities_for_squad(self, squad_xyz: Sequence[float]) -> List[str]:
+        """中途接手或跨区后自动同步：小队已身处更高分区时，将前置分区的非重复门/电梯标为已解锁。"""
+        cur_zone = self.squad_zone(squad_xyz)
+        if cur_zone <= self._highest_squad_zone:
+            return []
+        self._highest_squad_zone = cur_zone
+        unlocked: List[str] = []
+        for tr in self.world.triggers:
+            if self._trigger_zones.get(tr.id, 0) >= cur_zone:
+                continue
+            door_ids = self.world.doors_by_trigger.get(tr.id, ())
+            portal_ids = self.world.portals_by_trigger.get(tr.id, ())
+            # 可重复互斥门（如 Ch16 Door_D_1/D_2）不凭分区硬猜朝向，交给门旁卡阻自愈处理
+            if any(self.world.door_by_id[did].repeatable for did in door_ids if did in self.world.door_by_id):
+                continue
+            changed = False
+            for did in door_ids:
+                drec = self.doors.get(did)
+                if drec is not None and drec.status == 'closed':
+                    drec.status = 'open'
+                    changed = True
+                    unlocked.append(self.world.door_by_id[did].game_object)
+            for pid in portal_ids:
+                prec = self.portal_sets.get(pid)
+                if prec is not None and prec.status == 'locked':
+                    prec.status = 'active'
+                    changed = True
+                    unlocked.append(self.world.portal_set_by_id[pid].game_object)
+            if changed:
+                self.triggers[tr.id].status = 'on'
+        return unlocked
+
     def _wake_children(self, parent_sid: int, *, from_combat_clear: bool) -> List[str]:
         """前置关卡确认已清或为空后，按场景原生 _spawnObjectsFromDead 依赖链唤醒下游波次关卡。"""
         spawned: List[str] = []
@@ -114,7 +191,6 @@ class WorldState:
             child_rec = self.stages.get(child_sid)
             if child_node is None or child_rec is None:
                 continue
-            # 多前置时要求所有前置均已 cleared 或 empty 才唤醒
             all_parents_done = all(
                 self.stages[pid].status in ('cleared', 'empty')
                 for pid in child_node.spawn_after_stage_ids
@@ -155,7 +231,10 @@ class WorldState:
         return spawned
 
     def update(self, obs: FrameObservation) -> Dict[str, object]:
-        """并入单帧 3D 观测，返回本帧状态变更摘要供日志输出。"""
+        """并入单帧 3D 观测，返回本帧状态变更摘要供日志输出。
+
+        光幕门与地面机关不再由 YOLO 视觉分类改写状态，避免个别视角/遮挡误判污染拓扑。
+        """
         self.tick += 1
         changes: Dict[str, object] = {}
         if not obs.accepted:
@@ -165,6 +244,9 @@ class WorldState:
         self.unlocated_ticks = 0
         if obs.squad_xyz is not None:
             self.last_squad_xyz = obs.squad_xyz
+            synced = self.sync_facilities_for_squad(obs.squad_xyz)
+            if synced:
+                changes['facilities_synced'] = synced
 
         # 1. 更新小地图检出的存活敌人（阳性证据）
         seen_stage_ids: Set[int] = set()
@@ -206,7 +288,6 @@ class WorldState:
             if rec is None or rec.status in ('dormant', 'cleared', 'empty'):
                 continue
             node = self.world.stage_by_id[sid]
-            # 刚交战/交互过的点只需 1 帧无标志即确认已清；其他点需连续 CLEAR_CONFIRM_FRAMES 帧确认
             needed = 1 if rec.status == 'engaged' else CLEAR_CONFIRM_FRAMES
             rec.absent_confirm += 1
             if rec.absent_confirm >= needed:
@@ -221,73 +302,6 @@ class WorldState:
             changes['enemies_cleared'] = cleared_names
         if spawned_names:
             changes['stages_spawned'] = list(dict.fromkeys(spawned_names))
-
-        # 3. 先更新主场景地面机关状态：若机关确认处于 off，同步将尚未探明的绑定门记为 closed
-        triggers_on: List[str] = []
-        doors_closed: List[str] = []
-        doors_opened: List[str] = []
-        for tob in obs.triggers:
-            rec = self.triggers.get(tob.trigger_id)
-            if rec is None:
-                continue
-            prev = rec.status
-            rec.status = tob.state
-            rec.last_seen_tick = self.tick
-            if tob.state == 'on' and prev != 'on':
-                triggers_on.append(tob.game_object)
-            elif tob.state == 'off':
-                for did in self.world.doors_by_trigger.get(tob.trigger_id, ()):
-                    drec = self.doors.get(did)
-                    if drec is not None and drec.status == 'unknown':
-                        drec.status = 'closed'
-                        drec.open_confirm = 0
-                        dobj = self.world.door_by_id.get(did)
-                        if dobj is not None:
-                            doors_closed.append(dobj.game_object)
-        if triggers_on:
-            changes['triggers_on'] = triggers_on
-
-        # 4. 更新主场景正向投屏关联的光幕门状态（对 closed -> open 做多帧确认与绑定机关交叉校验）
-        for dob in obs.doors:
-            rec = self.doors.get(dob.door_id)
-            if rec is None:
-                continue
-            prev = rec.status
-            rec.last_seen_tick = self.tick
-            if dob.state == 'closed':
-                rec.status = 'closed'
-                rec.confidence = dob.confidence
-                rec.open_confirm = 0
-                if prev != 'closed':
-                    doors_closed.append(dob.game_object)
-            else:
-                # 若该门绑定的任意机关仍明确处于 off 状态，禁止仅凭未检到光幕（如被红光柱遮挡）误翻为 open
-                dobj = self.world.door_by_id.get(dob.door_id)
-                bound_still_off = bool(
-                    dobj is not None
-                    and any(
-                        self.triggers.get(tid) is not None and self.triggers[tid].status == 'off'
-                        for tid in dobj.bind_trigger_ids
-                    )
-                )
-                if bound_still_off:
-                    rec.open_confirm = 0
-                    continue
-                if prev == 'closed':
-                    rec.open_confirm += 1
-                    if rec.open_confirm >= DOOR_OPEN_CONFIRM_FRAMES:
-                        rec.status = 'open'
-                        rec.confidence = dob.confidence
-                        rec.open_confirm = 0
-                        doors_opened.append(dob.game_object)
-                else:
-                    rec.status = 'open'
-                    rec.confidence = dob.confidence
-                    rec.open_confirm = 0
-        if doors_closed:
-            changes['doors_closed'] = doors_closed
-        if doors_opened:
-            changes['doors_opened'] = doors_opened
 
         return changes
 
@@ -312,18 +326,64 @@ class WorldState:
         if rec is not None:
             rec.failures += 1
 
-    def mark_trigger_activated(self, trigger_id: str):
+    def mark_trigger_activated(self, trigger_id: str) -> List[str]:
+        """3D 坐标确认小队已踩到机关后调用：永久解锁普通门与绑定电梯，翻转互斥可重复门。"""
         rec = self.triggers.get(trigger_id)
         if rec is not None:
             rec.status = 'on'
-        # 若该机关绑定了门，将对应门状态重置为 unknown 并允许重新侦察尚未确认的后续关卡
+            rec.failures = 0
+            rec.last_seen_tick = self.tick
+        affected: List[str] = []
         for door_id in self.world.doors_by_trigger.get(trigger_id, ()):
+            dobj = self.world.door_by_id.get(door_id)
             drec = self.doors.get(door_id)
-            if drec is not None and drec.status == 'closed':
-                drec.status = 'unknown'
+            if dobj is None or drec is None:
+                continue
+            if dobj.repeatable:
+                drec.status = 'open' if drec.status == 'closed' else 'closed'
+                affected.append(f'{dobj.game_object}:{drec.status}')
+            else:
+                drec.status = 'open'
+                affected.append(f'{dobj.game_object}:open')
+        for portal_id in self.world.portals_by_trigger.get(trigger_id, ()):
+            prec = self.portal_sets.get(portal_id)
+            pobj = self.world.portal_set_by_id.get(portal_id)
+            if prec is not None:
+                prec.status = 'active'
+                if pobj is not None:
+                    affected.append(f'{pobj.game_object}:active')
         for sid, srec in self.stages.items():
             if srec.status == 'unknown':
                 self.scouted_clusters.discard(sid)
+        return affected
+
+    def mark_door_closed(self, door_id: str) -> bool:
+        """门旁卡阻几何自愈：将疑似仍关闭的门重新标回 closed 并允许重踩其绑定机关。"""
+        drec = self.doors.get(door_id)
+        dobj = self.world.door_by_id.get(door_id)
+        if drec is None or dobj is None:
+            return False
+        drec.status = 'closed'
+        for tid in dobj.bind_trigger_ids:
+            trec = self.triggers.get(tid)
+            if trec is not None:
+                trec.status = 'unknown'
+                trec.failures = 0
+        return True
+
+    def mark_portal_locked(self, portal_set_id: str) -> bool:
+        """电梯点击无传送自愈：对带绑定机关的电梯标回 locked 并允许重踩其绑定机关。"""
+        pobj = self.world.portal_set_by_id.get(portal_set_id)
+        prec = self.portal_sets.get(portal_set_id)
+        if pobj is None or prec is None or not pobj.bind_trigger_ids:
+            return False
+        prec.status = 'locked'
+        for tid in pobj.bind_trigger_ids:
+            trec = self.triggers.get(tid)
+            if trec is not None:
+                trec.status = 'unknown'
+                trec.failures = 0
+        return True
 
     def mark_trigger_failed(self, trigger_id: str):
         rec = self.triggers.get(trigger_id)
@@ -343,11 +403,27 @@ class WorldState:
                 rec.status = 'skipped'
 
     def blocking_doors(self) -> List[DoorObj]:
-        """返回当前已知处于关闭挡路态的光幕门对象列表（仅已确认 closed 的门才阻断寻路）。"""
+        """返回当前处于关闭态的光幕门列表。"""
         return [
             self.world.door_by_id[did]
             for did, rec in self.doors.items()
             if rec.status == 'closed'
+        ]
+
+    def active_portal_sets(self) -> List[PortalPair]:
+        """返回当前已解锁可通行的电梯/传送门列表。"""
+        return [
+            self.world.portal_set_by_id[pid]
+            for pid, rec in self.portal_sets.items()
+            if rec.status == 'active'
+        ]
+
+    def locked_portal_sets(self) -> List[PortalPair]:
+        """返回当前绑定机关尚未激活的电梯/传送门列表。"""
+        return [
+            self.world.portal_set_by_id[pid]
+            for pid, rec in self.portal_sets.items()
+            if rec.status == 'locked'
         ]
 
     def alive_combat_stages(self) -> List[StageNode]:
@@ -404,7 +480,6 @@ class WorldState:
                 return route.stage_order[st.stage_id]
             return 10**6 + st.stage_id
 
-        # 1. 若仍有主线/Boss 停留在 dormant（例如极端漏匹配导致前置未传播），放开当前最靠前的一批
         dormant_main = [
             st for st in self.world.stages
             if (st.is_boss or (st.stage_type_name == 'main' and (st.is_combat or st.is_scenario)))
@@ -424,7 +499,6 @@ class WorldState:
                 self.scouted_clusters.discard(st.stage_id)
             return batch
 
-        # 2. 若本轮已实打实清过怪且关底 Boss 未 cleared，对排在最高已清进度之后的 empty 主线/Boss 做一次定向复核
         max_cleared_order = -1
         for st in self.world.stages:
             if self.stages[st.stage_id].status == 'cleared' and st.stage_type_name == 'main':
@@ -457,8 +531,10 @@ class WorldState:
         cleared = sum(1 for rec in self.stages.values() if rec.status in ('cleared', 'empty'))
         dormant = sum(1 for rec in self.stages.values() if rec.status == 'dormant')
         closed_d = sum(1 for rec in self.doors.values() if rec.status == 'closed')
+        locked_p = sum(1 for rec in self.portal_sets.values() if rec.status == 'locked')
+        extra = f'，未通电电梯 {locked_p}' if locked_p else ''
         return (
             f'第 {self.chapter} 章({self.difficulty.upper()}) 第 {self.tick} 拍：'
             f'存活目标 {alive_n}，Boss {alive_b}，已过/清 {cleared}/{len(self.stages)}，'
-            f'未刷 {dormant}，挡路光幕 {closed_d}'
+            f'未刷 {dormant}，未开门 {closed_d}{extra}'
         )
