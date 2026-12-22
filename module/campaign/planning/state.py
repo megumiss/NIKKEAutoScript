@@ -120,6 +120,8 @@ class WorldState:
         self.unmatched_enemies: Dict[str, Tuple[str, Tuple[float, float, float], int]] = {}
         self.observed_stage_ids: Set[int] = set()
         self.scouted_clusters: Set[int] = set()
+        # 误触 EX 准备弹窗后记录的强化避让半径（stage_id -> radius），防止路线反复擦边弹窗
+        self.ex_avoid_boost: Dict[int, float] = {}
 
         # 基于 NavMesh 精确 BFS 计算各三角面与机关所属拓扑分区，供贴门定位与中途接手自动同步
         start_pos = (
@@ -436,6 +438,45 @@ class WorldState:
             if st.is_combat or (st.is_scenario and st.stage_type_name == 'main'):
                 out.append(st)
         return out
+
+    def stage_status_map(self) -> Dict[int, str]:
+        """导出当前全部关卡的 6 态映射，供观测器执行状态感知匈牙利匹配与主场景敌环筛选。"""
+        return {sid: rec.status for sid, rec in self.stages.items()}
+
+    def mark_ex_encountered(
+        self,
+        squad_xyz: Optional[Sequence[float]],
+        max_dist: float = 10.0,
+        boost_radius: float = 7.5,
+    ) -> Optional[StageNode]:
+        """误触 EX 准备弹窗时，把小队附近最近的 EX 关卡恢复为 alive 并扩大其避让半径。"""
+        if squad_xyz is None:
+            return None
+        sq = np.asarray(squad_xyz, dtype=np.float64)
+        best: Optional[Tuple[float, StageNode]] = None
+        for st in self.world.stages:
+            if not st.is_ex:
+                continue
+            d = float(np.linalg.norm(np.asarray(st.pos, dtype=np.float64) - sq))
+            if d <= max_dist and (best is None or d < best[0]):
+                best = (d, st)
+        if best is None:
+            return None
+        st = best[1]
+        rec = self.stages[st.stage_id]
+        rec.status = 'alive'
+        rec.absent_confirm = 0
+        rec.last_seen_tick = self.tick
+        self.ex_avoid_boost[st.stage_id] = max(boost_radius, self.ex_avoid_boost.get(st.stage_id, 0.0))
+        return st
+
+    def ex_avoid_radius(self, default: float = 5.5) -> float:
+        """返回当前寻路应使用的 EX 安全避让半径（有误触强化记录时自动放宽）。"""
+        active_boosts = [
+            rad for sid, rad in self.ex_avoid_boost.items()
+            if sid in self.stages and self.stages[sid].status in ('unknown', 'alive', 'engaged')
+        ]
+        return max([default, *active_boosts]) if active_boosts else default
 
     def alive_ex_positions(self) -> List[Tuple[float, float, float]]:
         """返回可能已在场上的 EX 关卡 3D 坐标（已清或尚未刷出的 dormant 无需避让）。"""

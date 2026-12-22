@@ -58,13 +58,14 @@ class GoalPlanner:
         closed_doors = self.state.blocking_doors()
         active_portals = self.state.active_portal_sets()
         avoid_pts = self.state.alive_ex_positions() if avoid_ex else ()
+        avoid_rad = self.state.ex_avoid_radius(EX_AVOID_RADIUS) if avoid_ex else 0.0
         return self.navmesh.find_path(
             squad_xyz,
             target_xyz,
             closed_doors=closed_doors,
             portal_pairs=active_portals,
             avoid_points=avoid_pts,
-            avoid_radius=EX_AVOID_RADIUS if avoid_ex else 0.0,
+            avoid_radius=avoid_rad,
         )
 
     def _route_to_trigger(self, squad_xyz: Sequence[float], trig_pos: Sequence[float], related_door_ids: Sequence[str] = ()) -> Optional[NavPath]:
@@ -87,7 +88,7 @@ class GoalPlanner:
             closed_doors=other_closed,
             portal_pairs=self.state.active_portal_sets(),
             avoid_points=self.state.alive_ex_positions(),
-            avoid_radius=EX_AVOID_RADIUS,
+            avoid_radius=self.state.ex_avoid_radius(EX_AVOID_RADIUS),
         )
 
     def _plan_unlock_for_blocked(self, squad_xyz: Sequence[float], goal_xyz: Sequence[float], reason_prefix: str) -> Optional[PlannedAction]:

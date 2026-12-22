@@ -295,8 +295,17 @@ class CampaignSession(CampaignBattleActions):
         return battle.score(battle.ENTER_BATTLE_TPL, field_bgr) >= battle.ENTRY_THRESHOLD
 
     def popup(self, field_bgr: np.ndarray):
-        """关闭 EX 关卡准备弹窗，避免误入非主线 EX 战。"""
+        """关闭 EX 关卡准备弹窗，并将邻近 EX 关卡回写存活与强化避让半径，避免反复擦边弹窗。"""
         if battle.ex_stage(field_bgr):
+            squad_xyz = (
+                self.last_obs.squad_xyz
+                if self.last_obs is not None and self.last_obs.squad_xyz is not None
+                else self.state.last_squad_xyz
+            )
+            prev_boost = dict(self.state.ex_avoid_boost)
+            hit = self.state.mark_ex_encountered(squad_xyz)
+            if hit is not None and hit.stage_id not in prev_boost:
+                logger.warning(f'触发 EX 关卡 {hit.game_object} 准备弹窗，已关闭并扩大绕行避让半径。')
             self.tap(ENTRY_CLOSE_POINT, SETTLE_TAP_INTERVAL)
 
     def click_client(self, cx, cy=None, *, camera_only: bool = False):
@@ -330,6 +339,7 @@ class CampaignSession(CampaignBattleActions):
         *,
         use_warm_start: bool = True,
         expected_root: Optional[Sequence[float]] = None,
+        expected_camera_xz: Optional[Tuple[float, float]] = None,
     ) -> FrameObservation:
         obs = self.observer.observe(
             field_bgr,
@@ -338,6 +348,8 @@ class CampaignSession(CampaignBattleActions):
             use_warm_start=use_warm_start,
             encode_panel=True,
             expected_root=expected_root,
+            stage_statuses=self.state.stage_status_map(),
+            expected_camera_xz=expected_camera_xz,
         )
         self.last_obs = obs
         return obs

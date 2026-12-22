@@ -140,8 +140,66 @@ class OnnxYoloDetector:
         return results
 
 
+# 同一位置不允许同时保留的互斥类别组（按高置信度胜出）
+MINIMAP_EXCLUSIVE_GROUPS = (
+    frozenset(('minimap_enemy_normal', 'minimap_enemy_ex', 'minimap_enemy_boss')),
+)
+SCENE_EXCLUSIVE_GROUPS = (
+    frozenset(('scene_ground_mechanism_off', 'scene_ground_mechanism_on')),
+    frozenset(('scene_elevator_start', 'scene_elevator_end')),
+)
+
+
+def _box_iou(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 1e-6 else 0.0
+
+
+def suppress_exclusive_overlaps(
+    detections: List[Detection],
+    exclusive_groups: Tuple[frozenset, ...],
+    iou_threshold: float = 0.45,
+) -> List[Detection]:
+    """对互斥类别组执行跨类同位抑制，同一目标只保留最高置信度框（消除一怪双框或开关双检）。"""
+    if len(detections) <= 1 or not exclusive_groups:
+        return detections
+    ordered = sorted(detections, key=lambda item: item.confidence, reverse=True)
+    kept: List[Detection] = []
+    for cand in ordered:
+        group = next((g for g in exclusive_groups if cand.label in g), None)
+        if group is None:
+            kept.append(cand)
+            continue
+        duplicate = False
+        cw = max(1.0, cand.xyxy[2] - cand.xyxy[0])
+        ch = max(1.0, cand.xyxy[3] - cand.xyxy[1])
+        for prev in kept:
+            if prev.label not in group:
+                continue
+            if _box_iou(cand.xyxy, prev.xyxy) >= iou_threshold:
+                duplicate = True
+                break
+            pw = max(1.0, prev.xyxy[2] - prev.xyxy[0])
+            ph = max(1.0, prev.xyxy[3] - prev.xyxy[1])
+            ref = min(cw, ch, pw, ph)
+            if float(np.hypot(cand.cx - prev.cx, cand.cy - prev.cy)) <= 0.45 * ref:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(cand)
+    return kept
+
+
 class CampaignDetectors:
-    """推图三模型统一门面，负责坐标归一化与 HUD 屏蔽。"""
+    """推图三模型统一门面，负责坐标归一化、跨类同位去重与 HUD 屏蔽。"""
 
     def __init__(self, models_root: Path = DEFAULT_CAMPAIGN_MODELS_ROOT):
         root = Path(models_root)
@@ -150,7 +208,7 @@ class CampaignDetectors:
         self.scene = OnnxYoloDetector(root / 'scene.onnx')
 
     def detect_compact(self, client_bgr: np.ndarray) -> List[Detection]:
-        """对紧凑小地图检测并将结果换算到 198×198 紧凑面板像素系。"""
+        """对紧凑小地图检测、跨类去重并将结果换算到 198×198 紧凑面板像素系。"""
         left, top, right, bottom = COMPACT_YOLO_ROI_1080
         img_1080 = cv2.resize(client_bgr, (1920, 1080), interpolation=cv2.INTER_LINEAR)
         crop = img_1080[top:bottom, left:right]
@@ -159,7 +217,7 @@ class CampaignDetectors:
         ox, oy = float(COMPACT_BOX[0]), float(COMPACT_BOX[1])
 
         converted: List[Detection] = []
-        for d in self.compact.detect(crop):
+        for d in suppress_exclusive_overlaps(self.compact.detect(crop), MINIMAP_EXCLUSIVE_GROUPS):
             bx1 = (left + d.xyxy[0]) * sx - ox
             by1 = (top + d.xyxy[1]) * sy - oy
             bx2 = (left + d.xyxy[2]) * sx - ox
@@ -176,12 +234,13 @@ class CampaignDetectors:
         return converted
 
     def detect_expanded(self, expanded_panel_bgr: np.ndarray) -> List[Detection]:
-        """对 486×462 展开小地图面板执行检测。"""
-        return self.expanded.detect(expanded_panel_bgr)
+        """对 486×462 展开小地图面板执行检测并做跨类同位去重。"""
+        return suppress_exclusive_overlaps(self.expanded.detect(expanded_panel_bgr), MINIMAP_EXCLUSIVE_GROUPS)
 
     def detect_scene(self, client_bgr: np.ndarray) -> List[Detection]:
-        """对 1776×999 主画面执行检测并过滤固定 HUD 区域内的误检。"""
-        return [d for d in self.scene.detect(client_bgr) if not is_hud_point(d.cx, d.cy)]
+        """对 1776×999 主画面执行检测、跨类同位去重并过滤固定 HUD 区域内的误检。"""
+        raw = [d for d in self.scene.detect(client_bgr) if not is_hud_point(d.cx, d.cy)]
+        return suppress_exclusive_overlaps(raw, SCENE_EXCLUSIVE_GROUPS)
 
 
 @lru_cache(maxsize=2)

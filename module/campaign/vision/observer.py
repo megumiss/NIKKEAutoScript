@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 from module.campaign.vision.camera import (
     ARROW_GROUND_OFFSET_PX,
@@ -29,10 +30,25 @@ from module.campaign.vision.frame import (
 )
 from module.campaign.vision.localizer import LocalizationResult, MinimapLocalizer
 from module.campaign.world.catalog import DEFAULT_CAMPAIGN_DATA_ROOT, load_chapter_world
-from module.campaign.world.schema import ChapterWorld
+from module.campaign.world.schema import ChapterWorld, StageNode
 
 # 小地图射线求交与已知 StageSpawner 关联的最大三维误差（世界单位）
 STAGE_MATCH_MAX_DIST = 5.0
+# 当射线未命中网格时，允许依赖小地图正向投影等距误差兜底关联的放宽 3D 上限
+STAGE_MATCH_OFFMESH_MAX_DIST = 6.5
+# 正向小地图投影折算成世界单位后的最大允许误差
+STAGE_MATCH_MAX_PROJ_WORLD = 6.5
+# 二分图匹配中虚拟未匹配槽位代价：高于该阈值宁可保持未匹配也不强行错绑远处/已清关卡
+STAGE_MATCH_UNMATCHED_COST = 6.2
+# 状态先验惩罚（世界单位等价）：解决 0.83u~2.55u 不同波次同位重叠时新旧波次错绑
+STAGE_STATUS_PENALTY: Dict[str, float] = {
+    'alive': 0.0,
+    'engaged': 0.0,
+    'unknown': 0.2,
+    'empty': 2.0,
+    'cleared': 3.4,
+    'dormant': 3.8,
+}
 # 主场景正向投屏与 scene.onnx 框中心配对的最大像素容差
 SCENE_MATCH_MAX_PX = 95.0
 # 面板边缘安全内缩（像素），用于判定哪些已知 StageNode 在本帧视野内可靠可见
@@ -124,6 +140,130 @@ def _enemy_kind_from_label(label: str) -> str:
     return 'normal'
 
 
+def _category_mismatch_penalty(det_kind: str, stage: StageNode) -> float:
+    """计算小地图检测类别与游戏关卡真值类别的一致性惩罚（兼容剧情图标常被检为 normal）。"""
+    cat = stage.category_name
+    if det_kind == cat or (det_kind == 'normal' and cat == 'scenario'):
+        return 0.0
+    if det_kind == 'ex' or cat == 'ex':
+        return 2.8
+    if det_kind == 'boss' or cat == 'boss':
+        return 2.4
+    return 2.6
+
+
+def match_enemies_to_stages(
+    world: ChapterWorld,
+    mm_cam: MiniMapCamera,
+    root_xyz: np.ndarray,
+    expanded: bool,
+    raw_enemies: Sequence[Tuple[Detection, str, np.ndarray, bool]],
+    *,
+    stage_statuses: Optional[Dict[int, str]] = None,
+    y_offset: float = 0.01,
+) -> List[ObservedEnemy]:
+    """用小地图正向投影与 3D 射线双域代价，对全部检出敌人执行状态感知的全局一对一匈牙利匹配。
+
+    设计要点：
+    - 同时融合 3D 射线距与正向投影透视折算距，消除斜坡/高台射线放大畸变；
+    - 引入 6 态波次先验惩罚与类别一致性惩罚，避免 Ch13/Ch47(0.83~0.88u) 同位波次错绑与 Ch18(2.55u) 普通/EX 混淆；
+    - 全局一对一分配保证 Ch43/Ch50(2.82~3.18u) 紧邻同波多怪绝不坍缩到同一 stage_id。
+    """
+    n_det = len(raw_enemies)
+    if n_det == 0:
+        return []
+    stages = world.stages
+    n_st = len(stages)
+    if n_st == 0:
+        return [
+            ObservedEnemy(
+                kind=kind,
+                confidence=det.confidence,
+                panel_px=(det.cx, det.cy),
+                world_xyz=(round(float(pt[0]), 3), round(float(pt[1]), 3), round(float(pt[2]), 3)),
+                on_mesh=on_m,
+            )
+            for det, kind, pt, on_m in raw_enemies
+        ]
+
+    focal, _, _, _, _ = mm_cam.intrinsics(expanded=expanded)
+    st_pts = np.asarray([st.pos for st in stages], dtype=np.float64)
+    st_pts_marker = st_pts.copy()
+    st_pts_marker[:, 1] += y_offset
+    st_uv, st_depth, st_valid = mm_cam.world_to_panel(st_pts_marker, root_xyz, expanded=expanded)
+    px_per_unit = np.where(st_valid & (st_depth > 0.5), focal / np.maximum(st_depth, 0.5), 1.0)
+
+    # 扩展列 [0..n_st-1] 为真实 StageNode，[n_st..n_st+n_det-1] 为每个检测的专属未匹配槽位
+    inf_cost = 1e6
+    cost = np.full((n_det, n_st + n_det), inf_cost, dtype=np.float64)
+    dist_3d_mat = np.full((n_det, n_st), np.inf, dtype=np.float64)
+
+    for i, (det, kind, pt, on_m) in enumerate(raw_enemies):
+        cost[i, n_st + i] = STAGE_MATCH_UNMATCHED_COST
+        det_uv = np.array([det.cx, det.cy], dtype=np.float64)
+        dists_3d = np.linalg.norm(st_pts - pt[None, :], axis=1)
+        dist_3d_mat[i] = dists_3d
+        px_errs_world = np.where(
+            st_valid,
+            np.linalg.norm(st_uv - det_uv[None, :], axis=1) / px_per_unit,
+            np.inf,
+        )
+        max_3d = STAGE_MATCH_MAX_DIST if on_m else STAGE_MATCH_OFFMESH_MAX_DIST
+        for j, st in enumerate(stages):
+            d3 = float(dists_3d[j])
+            dp = float(px_errs_world[j])
+            if not st_valid[j]:
+                continue
+            if d3 > max_3d or dp > STAGE_MATCH_MAX_PROJ_WORLD:
+                continue
+            if stage_statuses is not None and st.stage_id in stage_statuses:
+                status = stage_statuses[st.stage_id]
+            else:
+                status = 'unknown' if st.awake_load else 'dormant'
+            geom_cost = 0.55 * d3 + 0.45 * dp
+            status_pen = STAGE_STATUS_PENALTY.get(status, 0.2)
+            cat_pen = _category_mismatch_penalty(kind, st)
+            cost[i, j] = geom_cost + status_pen + cat_pen
+
+    row_ind, col_ind = linear_sum_assignment(cost)
+    assigned: Dict[int, Optional[int]] = {}
+    for r, c in zip(row_ind, col_ind):
+        if c < n_st and cost[r, c] < STAGE_MATCH_UNMATCHED_COST:
+            assigned[int(r)] = int(c)
+        else:
+            assigned[int(r)] = None
+
+    observed: List[ObservedEnemy] = []
+    for i, (det, kind, pt, on_m) in enumerate(raw_enemies):
+        j = assigned.get(i)
+        if j is not None:
+            st = stages[j]
+            resolved_kind = st.category_name if st.category_name in ('normal', 'ex', 'boss') else kind
+            observed.append(
+                ObservedEnemy(
+                    kind=resolved_kind,
+                    confidence=det.confidence,
+                    panel_px=(det.cx, det.cy),
+                    world_xyz=(round(float(pt[0]), 3), round(float(pt[1]), 3), round(float(pt[2]), 3)),
+                    on_mesh=on_m,
+                    stage_id=st.stage_id,
+                    stage_name=st.game_object,
+                    match_dist_3d=round(float(dist_3d_mat[i, j]), 2),
+                )
+            )
+        else:
+            observed.append(
+                ObservedEnemy(
+                    kind=kind,
+                    confidence=det.confidence,
+                    panel_px=(det.cx, det.cy),
+                    world_xyz=(round(float(pt[0]), 3), round(float(pt[1]), 3), round(float(pt[2]), 3)),
+                    on_mesh=on_m,
+                )
+            )
+    return observed
+
+
 def _point_in_quad_2d(point_xz: Tuple[float, float], quad: np.ndarray) -> bool:
     contour = quad.astype(np.float32).reshape(-1, 1, 2)
     return cv2.pointPolygonTest(contour, (float(point_xz[0]), float(point_xz[1])), False) >= 0
@@ -182,8 +322,14 @@ class CampaignObserver:
         use_warm_start: bool = True,
         encode_panel: bool = False,
         expected_root: Optional[Sequence[float]] = None,
+        stage_statuses: Optional[Dict[int, str]] = None,
+        expected_camera_xz: Optional[Tuple[float, float]] = None,
     ) -> FrameObservation:
-        """执行完整单帧 3D 观测与实体状态融合。"""
+        """执行完整单帧 3D 观测与实体状态融合。
+
+        - stage_statuses：可选的关卡 6 态字典，供小地图匈牙利匹配与主场景敌环锚点剔除 dormant/cleared；
+        - expected_camera_xz：拖屏后传入的镜头中心 XZ 先验，防止空白路段无锚点退化 zero_fit 时回弹至小队坐标。
+        """
         validate_client_frame(client_bgr)
         now = time.time() if captured_at is None else float(captured_at)
         chapter, difficulty = int(identity[0]), str(identity[1]).lower()
@@ -230,11 +376,12 @@ class CampaignObserver:
             else self.detectors.detect_compact(client_bgr)
         )
 
-        # 1. 小地图目标射线求交到 bg_navi，敌人直接关联游戏权威 StageNode
+        # 1. 小地图目标射线求交到 bg_navi，全部敌人经双域状态感知匈牙利匹配一对一绑定游戏 StageNode
         squad_xyz = None
         squad_on_mesh = False
         squad_px = None
-        enemies: List[ObservedEnemy] = []
+        squad_conf = -1.0
+        raw_enemies: List[Tuple[Detection, str, np.ndarray, bool]] = []
         y_sq = float(world.minimap.marker_offsets_y.get('squad_ring', 0.10))
         y_mon = float(world.minimap.marker_offsets_y.get('enemy_normal', 0.01))
 
@@ -242,28 +389,26 @@ class CampaignObserver:
             low = det.label.lower()
             if 'squad' in low or 'player' in low:
                 pt, on_m = self.mm_cam.panel_to_world(det.cx, det.cy, root_xyz, expanded=expanded, y_offset=y_sq)
-                if pt is not None and (squad_xyz is None or det.confidence > 0.5):
+                if pt is not None and det.confidence > squad_conf:
                     squad_xyz = (round(float(pt[0]), 3), round(float(pt[1]), 3), round(float(pt[2]), 3))
                     squad_on_mesh = on_m
                     squad_px = (det.cx, det.cy)
+                    squad_conf = det.confidence
             elif any(k in low for k in ('enemy', 'boss', 'ex')):
                 pt, on_m = self.mm_cam.panel_to_world(det.cx, det.cy, root_xyz, expanded=expanded, y_offset=y_mon)
                 if pt is None:
                     continue
-                kind = _enemy_kind_from_label(det.label)
-                matched = world.match_stage(pt, max_dist=STAGE_MATCH_MAX_DIST)
-                enemies.append(
-                    ObservedEnemy(
-                        kind=matched[0].category_name if matched and matched[0].category_name in ('normal', 'ex', 'boss') else kind,
-                        confidence=det.confidence,
-                        panel_px=(det.cx, det.cy),
-                        world_xyz=(round(float(pt[0]), 3), round(float(pt[1]), 3), round(float(pt[2]), 3)),
-                        on_mesh=on_m,
-                        stage_id=matched[0].stage_id if matched else None,
-                        stage_name=matched[0].game_object if matched else '',
-                        match_dist_3d=round(matched[1], 2) if matched else None,
-                    )
-                )
+                raw_enemies.append((det, _enemy_kind_from_label(det.label), pt, on_m))
+
+        enemies = match_enemies_to_stages(
+            world,
+            self.mm_cam,
+            root_xyz,
+            expanded,
+            raw_enemies,
+            stage_statuses=stage_statuses,
+            y_offset=y_mon,
+        )
 
         # 计算本帧小地图有效可视多边形及落在可视区内的已知 StageNode ID（用于阴性判定已清空关卡）
         footprint = self.mm_cam.panel_footprint_xz(root_xyz, expanded=expanded, margin_px=VIEW_FOOTPRINT_MARGIN_PX)
@@ -287,13 +432,18 @@ class CampaignObserver:
         # 2. 紧凑态主场景观测 + FieldCamera 位姿估计 + 真值正向投屏匹配
         scene_dets = self.detectors.detect_scene(client_bgr)
         anchor_xyz = np.asarray(squad_xyz if squad_xyz is not None else loc.root_xyz, dtype=np.float64)
-        pose0 = self.field_cam.pose_from_target((anchor_xyz[0], anchor_xyz[2]), float(anchor_xyz[1]))
+        init_cam_xz = (
+            (float(expected_camera_xz[0]), float(expected_camera_xz[1]))
+            if expected_camera_xz is not None
+            else (float(anchor_xyz[0]), float(anchor_xyz[2]))
+        )
+        pose0 = self.field_cam.pose_from_target(init_cam_xz, float(anchor_xyz[1]))
 
         anchors: List[Tuple[np.ndarray, np.ndarray]] = []
         squad_foot: Optional[Tuple[float, float]] = None
         pose_init = pose0
 
-        # 2a. 小队箭头脚点（优先修正镜头偏离小队时的初始平移，防止邻近关卡误关联）
+        # 2a. 小队箭头脚点（优先修正镜头偏离初值时的平移，防止邻近关卡误关联）
         if squad_xyz is not None:
             sq_uv0, _, sq_ok = self.field_cam.world_to_screen(anchor_xyz, pose0)
             if sq_ok[0]:
@@ -308,31 +458,44 @@ class CampaignObserver:
                                 j0 = self.field_cam.screen_jacobian(anchor_xyz, pose0)
                                 dcam = np.linalg.solve(j0, duv)
                                 pose_init = self.field_cam.pose_from_target(
-                                    (anchor_xyz[0] + float(dcam[0]), anchor_xyz[2] + float(dcam[1])),
+                                    (pose0.target_xz[0] + float(dcam[0]), pose0.target_xz[1] + float(dcam[1])),
                                     float(anchor_xyz[1]),
                                 )
                             break
 
-        # 2b. 主场景敌环（优先匹配小地图确认存活的 StageNode）
+        # 2b. 主场景敌环（优先匹配小地图确认存活的 StageNode；无阳性时仅限未清活跃关卡，防 cleared/dormant 污染）
         alive_ids = {e.stage_id for e in enemies if e.stage_id is not None}
-        cand_stages = [s for s in world.stages if s.stage_id in alive_ids] if alive_ids else list(world.stages)
+        if alive_ids:
+            cand_stages = [s for s in world.stages if s.stage_id in alive_ids]
+        elif stage_statuses is not None:
+            cand_stages = [
+                s for s in world.stages
+                if stage_statuses.get(s.stage_id, 'unknown' if s.awake_load else 'dormant') in ('alive', 'engaged', 'unknown')
+            ]
+        else:
+            awake_stages = [s for s in world.stages if s.awake_load]
+            cand_stages = awake_stages if awake_stages else list(world.stages)
         ring_dets = [d for d in scene_dets if d.label == 'scene_enemy_ring']
         if cand_stages and ring_dets:
             st_pts = np.asarray([s.pos for s in cand_stages], dtype=np.float64)
             st_uv, _, st_ok = self.field_cam.world_to_screen(st_pts, pose_init)
-            used = set()
-            for det in ring_dets:
+            pairs = []
+            for di, det in enumerate(ring_dets):
                 obs_uv = np.array([det.cx, det.cy], dtype=np.float64)
-                best_i, best_err = None, 130.0
-                for i in range(len(cand_stages)):
-                    if i in used or not st_ok[i]:
+                for si in range(len(cand_stages)):
+                    if not st_ok[si]:
                         continue
-                    err = float(np.linalg.norm(st_uv[i] - obs_uv))
-                    if err < best_err:
-                        best_err, best_i = err, i
-                if best_i is not None:
-                    used.add(best_i)
-                    anchors.append((st_pts[best_i], obs_uv))
+                    err = float(np.linalg.norm(st_uv[si] - obs_uv))
+                    if err < 130.0:
+                        pairs.append((err, di, si, obs_uv))
+            pairs.sort(key=lambda item: item[0])
+            used_d, used_s = set(), set()
+            for _, di, si, obs_uv in pairs:
+                if di in used_d or si in used_s:
+                    continue
+                used_d.add(di)
+                used_s.add(si)
+                anchors.append((st_pts[si], obs_uv))
 
         # 2c. 地面机关与传送门作为补充锚点（一对一匹配防邻近实体串扰）
         sw_dets = [d for d in scene_dets if d.label in ('scene_ground_mechanism_off', 'scene_ground_mechanism_on')]

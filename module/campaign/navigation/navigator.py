@@ -148,8 +148,12 @@ class Navigator:
         return 'timeout', last_obs
 
     def _bring_into_view(self, target_xyz: Sequence[float], obs: FrameObservation, max_pans: int = 3) -> Tuple[Optional[Tuple[float, float]], FrameObservation]:
-        """若目标 3D 坐标落在主画面安全点击区外，用 3D 解析雅可比安全拖屏将其拉入画面。"""
+        """若目标 3D 坐标落在主画面安全点击区外，用 3D 解析雅可比安全拖屏将其拉入画面。
+
+        拖屏后携带 expected_cam_xz 先验观测，避免拖过空白路面无锚点退化为 zero_fit 时镜头回弹至小队坐标而原地空拖。
+        """
         cur_obs = obs
+        expected_cam_xz: Optional[Tuple[float, float]] = None
         for _ in range(max_pans + 1):
             if cur_obs.field_camera is None:
                 return None, cur_obs
@@ -163,16 +167,25 @@ class Navigator:
                 cur_obs.field_camera, target_xyz, squad_foot=cur_obs.squad_screen_foot
             )
             prev_xz = np.asarray(cur_obs.field_camera.target_xz, dtype=np.float64)
+            next_xz = prev_xz + np.asarray(exp_dcam, dtype=np.float64)
+            expected_cam_xz = (float(next_xz[0]), float(next_xz[1]))
             self.session.drag_client(p1, p2, speed=1.2)
             self.session.pause(0.75)
             field = self.session.capture_field()
             self.session.raise_if_nonfield(field)
-            new_obs = self.session.observe(field, use_warm_start=True)
+            new_obs = self.session.observe(
+                field,
+                use_warm_start=True,
+                expected_camera_xz=expected_cam_xz,
+            )
             if new_obs.accepted:
                 self.session.merge_observation(new_obs)
                 if new_obs.field_camera is not None:
-                    act_dcam = np.asarray(new_obs.field_camera.target_xz, dtype=np.float64) - prev_xz
-                    self.pan.update_gain(exp_dcam, act_dcam)
+                    # 仅在真实锚点拟合成功时更新拖屏增益，避免 zero_fit 先验自喂把增益拉偏
+                    if new_obs.field_camera.method != 'zero_fit':
+                        act_dcam = np.asarray(new_obs.field_camera.target_xz, dtype=np.float64) - prev_xz
+                        self.pan.update_gain(exp_dcam, act_dcam)
+                        expected_cam_xz = new_obs.field_camera.target_xz
                 cur_obs = new_obs
         return None, cur_obs
 

@@ -179,6 +179,8 @@ class FieldCamera:
         self.cy = CLIENT_H * 0.5
         # 锁定后的本章实机视角距离；未锁定时使用解包默认值
         self.locked_dist: Optional[float] = None
+        # 锁定后若连续多帧多锚点残差超标（如过场后游戏视距变化），自动解锁重估
+        self._high_err_streak: int = 0
 
     @property
     def active_dist(self) -> float:
@@ -268,6 +270,7 @@ class FieldCamera:
             # 3 个及以上锚点且中位残差 <= 10px 时锁定本章实机焦距（不涉滚轮）
             if len(anchors) >= 3 and med_err <= 10.0:
                 self.locked_dist = float(lsq.x[2])
+                self._high_err_streak = 0
             return self.pose_from_target((lsq.x[0], lsq.x[1]), ty0, dist=lsq.x[2],
                                          method='huber_3dof', n_anchors=len(anchors), median_err_px=med_err)
 
@@ -291,5 +294,14 @@ class FieldCamera:
                                      method='anchor_2dof', n_anchors=len(anchors))
         uv_fit, _, _ = self.world_to_screen(pts_arr, pose)
         med_err = round(float(np.median(np.linalg.norm(uv_fit - uvs_arr, axis=1))), 1)
+        if self.locked_dist is not None and len(anchors) >= 3:
+            if med_err > 22.0:
+                self._high_err_streak += 1
+                if self._high_err_streak >= 3 and allow_dist_fit:
+                    self.locked_dist = None
+                    self._high_err_streak = 0
+                    return self.fit_pose(init_target_xyz, anchors, allow_dist_fit=True)
+            else:
+                self._high_err_streak = 0
         return self.pose_from_target((lsq.x[0], lsq.x[1]), ty0, dist=use_dist,
                                      method='anchor_2dof', n_anchors=len(anchors), median_err_px=med_err)
