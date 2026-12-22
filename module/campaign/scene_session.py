@@ -101,8 +101,8 @@ class CampaignBattleActions:
         self.record('battle_state', state=state)
         # 继续与跳过在输入前复核分数，其余判据由状态识别提供；日志缺项显示为「—」。
         kind, scores = state['state'], state.get('scores')
-        if kind in ('unknown', 'field', 'entry') and hasattr(self, 'reset_navigation'):
-            self.owner.scene_controller.raise_if_needed(field, known_only=True)
+        if kind in ('unknown', 'field', 'entry') and hasattr(self, 'raise_if_nonfield'):
+            self.raise_if_nonfield(field, known_only=True)
         quick = battle.value_text(state.get('quick_ratio'))
         if kind != 'battle':
             self.auto_off_frames = {key: 0 for key in battle.AUTO_CONTROLS}
@@ -136,8 +136,8 @@ class CampaignBattleActions:
         elif kind == 'story':
             controller = self.owner.scene_controller
             controller.handle_story(field)
-            if hasattr(self, 'reset_navigation'):
-                self.reset_navigation()
+            if hasattr(self, 'observer'):
+                self.observer.reset_tracking()
         elif (kind in ('victory', 'continue') and state.get('continue_point') is not None
               and (scores or {}).get('continue', 0.) >= battle.CONTINUE_THRESHOLD):
             point = tuple(state['continue_point'])
