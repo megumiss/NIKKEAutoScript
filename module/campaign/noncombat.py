@@ -34,6 +34,9 @@ DISABLED_BATTLE_NEUTRAL_RATIO = .9
 CHAPTER_OCR_THRESHOLD = .7
 CHAPTER_TAB_ROI = (640, 850, 1140, 900)
 CHAPTER_CARD_ROI = (630, 145, 1145, 844)
+# 章节列表左右两列章号中心 X 与对应卡片中心 X（客户区 1776×999）
+CHAPTER_NUM_COLUMNS = ((652.0, 734.0), (959.0, 1041.0))
+CHAPTER_NUM_COL_TOL = 20.0
 CHAPTER_NEXT_OFFSET = 35
 CHAPTER_ENTRY_POINT = (1635, 940)
 CHAPTER_CLOSE_POINT = (1098, 120)
@@ -165,10 +168,37 @@ def chapter_name_patterns():
             for n, name in names.items() if n.isdecimal()}
 
 
+def _unlocked_chapter_by_number(field, lines, templates, chapter):
+    """当 OCR 漏读金属灰卡片上的中文章节名时，按左右章号列位置与未上锁校验定位指定章节卡片。
+
+    仅接受落在左右两列章号中心（x=652/959 ±20）内的纯数字章号，并校验对应卡片中心未命中
+    chapter_locked 锁图标，避免把卡片右下角水印或进度数字误当作章节入口。
+    """
+    lock = templates['chapter_locked']
+    lock_thr = TEMPLATES['chapter_locked'][1]
+    matched = []
+    for text, (x, y) in lines:
+        if not text.isdecimal() or int(text) != chapter:
+            continue
+        card_x = next((cx for nx, cx in CHAPTER_NUM_COLUMNS if abs(x - nx) <= CHAPTER_NUM_COL_TOL), None)
+        if card_x is None:
+            continue
+        cy = round(y) + 4
+        cx = round(card_x)
+        if cy - 15 < CHAPTER_CARD_ROI[1] or cy + 15 > CHAPTER_CARD_ROI[3]:
+            continue
+        region = field[cy - 15:cy + 15, cx - 14:cx + 14]
+        if cv2.matchTemplate(region, lock, cv2.TM_CCOEFF_NORMED).max() >= lock_thr:
+            continue
+        matched.append([card_x, float(cy)])
+    return matched
+
+
 def chapter_next(field, reader, templates=None, chapter=None):
     """选择指定章或最新解锁章，返回卡片落点；若正执行该卡片则返回关闭点。
 
-    指定章只接受其名称。无指定章时先找 NEW CHAPTER，再找 MAIN QUEST 下方的具名卡片；
+    指定章优先匹配其中文名称；若 OCR 漏读未选中灰卡上的中文名称，则回退匹配左右章号列中的
+    精确章号并校验该卡未上锁。无指定章时先找 NEW CHAPTER，再找 MAIN QUEST 下方的具名卡片；
     两种标记都缺失时只接受下一行对侧已上锁的具名卡片（相邻行中心距约 94 客户区像素）。
     不按可见最大编号猜测，滚动截断、候选不唯一、剧情模式或标签未确认时不点击。
     """
@@ -185,6 +215,8 @@ def chapter_next(field, reader, templates=None, chapter=None):
     if chapter is not None:
         patterns = {chapter: patterns[chapter]} if chapter in patterns else {}
     cards = [p for text, p in lines if any(pattern.fullmatch(text) for pattern in patterns.values())]
+    if chapter is not None and not cards:
+        cards = _unlocked_chapter_by_number(field, lines, templates, chapter)
     if chapter is None:
         quests = [p for text, p in lines if text == 'MAINQUEST']
         if quests:
