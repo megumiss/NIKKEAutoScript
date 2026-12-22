@@ -83,8 +83,11 @@ def locate(field, templates, name):
     章节列表标题同时接受正反色相关匹配，兼容普通浅底黑字与困难深底白字，保持原阈值。
     灰色战斗按钮还要求匹配区域至少 90% 为低饱和暗色，避免蓝色按钮被交给此场景分支。
     UNLOCK 标题与继续提示只匹配亮色笔画，避免遮罩后的地图背景变化影响相关分数。
+    右上角引导箭头裁剪外圈 4px 暗底边框，避免前哨基地等亮背景导致相似度跌破 0.90 门限。
     """
     template = templates[name]
+    if name == 'guide_arrow' and template.shape[0] > 8 and template.shape[1] > 8:
+        template = template[4:-4, 4:-4]
     (x1, y1, x2, y2), threshold = TEMPLATES[name]
     region = field[y1:y2, x1:x2]
     if region.shape[0] < template.shape[0] or region.shape[1] < template.shape[1]:
