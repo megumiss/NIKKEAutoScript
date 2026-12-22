@@ -1,6 +1,6 @@
 """战斗接管的状态识别：准备弹窗、战斗中、胜负结算、剧情、附加继续页与野外地图。
 
-战斗模板取自 1776×999 实机客户区截图；准备弹窗沿用 controls 的进入战斗按钮模板。
+战斗与准备弹窗模板均取自 1776×999 实机客户区截图。
 附加页沿用半自动点击的继续提示资源，按横屏实测文字比例缩放，不将该提示作为胜利证据。
 胜利模板仅保留完整的 STAGE CLEAR COUNT 字样，并提取亮色细笔画，避免结算角色背景影响匹配。
 EX 关卡标题另取只含 "EX" 的窄模板：整条 "EX STAGE" 与普通关卡的 "38-20 STAGE" 共享 "STAGE"
@@ -14,7 +14,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from module.campaign.vision.frame import map_visible, minimap_control_visible
+from module.campaign.vision.frame import minimap_closed, minimap_state
 from module.simulation_room.assets import END_FIGHTING
 from module.ui.assets import SKIP
 
@@ -41,7 +41,7 @@ ENTRY_CLOSE_TPL = _load('battle_entry_close.png')
 EX_TITLE_TPL = _load('battle_ex_title.png')
 
 # 状态模板的接受阈值（CCOEFF_NORMED）。实测每个模板在自身画面上为 1.000、在其余实机画面上最高 0.66，
-# 所以 0.9 留了足够余量；进入战斗按钮沿用 controls 既有的 0.8 判据。
+# 所以 0.9 留了足够余量；进入战斗按钮因弹窗底色微变保留 0.8 判据。
 THRESHOLD = .9
 ENTRY_THRESHOLD = .8
 EX_THRESHOLD = .85
@@ -66,10 +66,6 @@ AUTO_ORANGE_RATIO = .5
 AUTO_NEUTRAL_RATIO = .9
 AUTO_HUD_ROI = (0, 0, 360, 180)
 AUTO_CONTROLS = ('shoot', 'burst')
-# 野外判据的两块 ROI 与观察器 minimap_mode_and_panel / minimap_closed 同源。
-COMPACT_PANEL_ROI = (27, 118, 207, 273)
-MINIMAP_CONTROL_ROI = (20, 76, 64, 120)
-CONTROL_DARK_VALUE = 130
 
 
 def orange_ratio(image, roi):
@@ -190,19 +186,11 @@ def ex_stage(image):
 
 
 def field_visible(image):
-    """画面是否回到野外地图：紧凑面板可见，或面板被关掉但左上角小地图控件仍在。
+    """画面是否回到野外地图：紧凑小地图可见，或处于手动关闭后的左上角控件态。
 
-    战斗、结算与准备弹窗都没有面板、也没有那个控件，所以不会把战斗画面当成野外。
-    关闭态判据与观察器 minimap_closed 一致（控件外框可见且偏暗）。
+    战斗、结算与准备弹窗都没有小地图面板与左上控件，统一复用 frame.py 的同源判据。
     """
-    x1, y1, x2, y2 = COMPACT_PANEL_ROI
-    if map_visible(image[y1:y2, x1:x2]):
-        return True
-    x1, y1, x2, y2 = MINIMAP_CONTROL_ROI
-    control = image[y1:y2, x1:x2]
-    if not minimap_control_visible(control):
-        return False
-    return bool((cv2.cvtColor(control, cv2.COLOR_BGR2HSV)[:, :, 2] < CONTROL_DARK_VALUE).mean() > .5)
+    return minimap_state(image) == 'compact' or minimap_closed(image)
 
 
 def classify(scores, field, quick, auto_on):

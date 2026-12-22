@@ -1,16 +1,6 @@
-"""3D 自动推图日志词表与坐标格式化工具。"""
+"""自动推图日志词表与坐标格式化工具。"""
 
 import numpy as np
-
-GOAL_KINDS = {
-    'enemy': '敌人',
-    'trigger': '地面机关',
-    'collectible': '收集品',
-    'scout': '定点侦察',
-    'advance': '沿路推进',
-    'done': '章节完成',
-    'none': '无目标',
-}
 
 GOAL_REASONS = {
     'reachable_main_enemy': '可达存活主线/普通敌人中路径最优',

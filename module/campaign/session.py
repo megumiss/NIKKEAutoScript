@@ -223,7 +223,6 @@ class CampaignSession(CampaignBattleActions):
         self.handler = CampaignInput(self, self.raw_handler) if self.raw_handler is not None else None
         self.win.handler = self.handler
         self.inputs = 0
-        self.target_inputs = 0
         self.gestures = 0
         self.tap_times: Dict[Tuple[float, float], float] = {}
         self.auto_taps: Dict[str, int] = {key: 0 for key in battle.AUTO_CONTROLS}
@@ -281,7 +280,6 @@ class CampaignSession(CampaignBattleActions):
 
     def count_input(self, scene: bool = True, moves_squad: bool = False):
         self.inputs += 1
-        self.target_inputs += 1
         if scene:
             self.gestures += 1
 

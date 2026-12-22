@@ -69,7 +69,6 @@ class CampaignInput:
                 raise WindowChanged(f'鼠标操作 {name} 发送失败。')
             self.session.count_input(scene=True, moves_squad=name != 'mouse_swipe' and not camera_only)
             self.session.trace.after_input(action=action, inputs=self.session.inputs,
-                                           target_inputs=self.session.target_inputs,
                                            gestures=self.session.gestures)
             return result
 
@@ -88,7 +87,7 @@ class CampaignBattleActions:
         每一拍只点一个按钮，认不出画面就什么都不点——加载与过场本来就没有按钮，硬猜只会点错。
         每个按钮有自己的最短点击间隔（ENTRY_TAP_INTERVAL / SETTLE_TAP_INTERVAL / AUTO_TAP_INTERVAL），
         一次点击没生效时后续几拍不再重复点同一个按钮。
-        战败不在这里点：重打还是返回要按重试次数决定，属于执行层的策略（见 CampaignExecutor.battle）。
+        战败不在这里点：重打还是返回要按重试次数决定，属于章节会话的策略（见 CampaignSession.run_battle_loop）。
         close_entry 用于战败返回之后：再看到准备弹窗只能关掉，不能又进一次战斗。
         胜利与升级附加页均只点击本帧已通过门限的 END_FIGHTING 提示；标题先出现而提示
         尚未可见时只返回胜利状态，不发送画面中央点击。
@@ -252,10 +251,8 @@ class CampaignSceneSession(CampaignBattleActions):
         self.win.stop_check = self.check_stop
         self.raw_handler = self.win.handler
         self.win.handler = CampaignInput(self, self.raw_handler) if self.raw_handler is not None else None
-        self.inputs = self.target_inputs = self.gestures = self.squad_inputs = 0
+        self.inputs = self.gestures = 0
         self.tap_times = {}
-        self.popup_handling = False
-        self.reuse_squad = False
         self.auto_taps = {key: 0 for key in battle.AUTO_CONTROLS}
         self.auto_off_frames = {key: 0 for key in battle.AUTO_CONTROLS}
         self.auto_skip_logged = set()
@@ -291,9 +288,7 @@ class CampaignSceneSession(CampaignBattleActions):
     def count_input(self, scene=False, moves_squad=False):
         """仅在驱动成功发送后累计操作，页面按钮不建立或沿用小队定位证据。"""
         self.inputs += 1
-        self.target_inputs += 1
         self.gestures += int(scene)
-        self.squad_inputs += int(moves_squad)
 
     def click_client(self, point, *, camera_only=False):
         """将有限客户区点换算成屏幕坐标发送，越界或非有限位置直接拒绝。"""
@@ -315,7 +310,7 @@ class CampaignSceneSession(CampaignBattleActions):
     def record(self, event, field=None, force=False, **details):
         """将已有页面帧与实际输入数写入独立场景留档，不访问章节状态或额外截图。"""
         self.trace.record(event, field=field, force=force, inputs=self.inputs,
-                          target_inputs=self.target_inputs, gestures=self.gestures, **details)
+                          gestures=self.gestures, **details)
 
     def popup(self, field):
         """启动时没有敌人归属，只关闭可靠识别的 EX 准备弹窗，不进入或猜测其地图位置。"""

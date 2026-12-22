@@ -352,7 +352,6 @@ class CampaignSceneController:
         self.active = False
         self.activate()
         self.returning_home = True
-        self.session.target_inputs = 0
         self.session.record('campaign_return_home_begin', force=True, reason=reason)
         try:
             while True:
@@ -434,18 +433,13 @@ class CampaignSceneController:
             if self.next_chapter is not None and self.session.expected_identity is not None:
                 self.transition_expected = (self.next_chapter, self.session.expected_identity[1])
             self.activate()
-            self.session.reuse_squad = False
             self.session.record('noncombat_begin', field=field, force=True, chapter=self.chapter,
                                 scores={'chapter_clear': round(score, 3)})
         return True
 
     def tap(self, point, label, interval=NONCOMBAT_TAP_INTERVAL):
         """通过场景会话发送页面点击；各按钮间隔默认两秒，剧情沿用一秒，停止及窗口闸门不关闭。"""
-        self.session.popup_handling = True
-        try:
-            clicked = self.session.tap(point, interval)
-        finally:
-            self.session.popup_handling = False
+        clicked = self.session.tap(point, interval)
         if clicked:
             logger.info(f'场景流程：已点击{label}，客户区落点 ({point[0]:.0f}, {point[1]:.0f})。')
         return clicked

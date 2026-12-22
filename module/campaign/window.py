@@ -1,11 +1,8 @@
-"""把生产 `Device` 包成移动闭环要的受控窗口。
+"""把生产 `Device` 封装为推图会话使用的受控窗口（校验句柄、客户区尺寸、原点与前台状态）。
 
-已验证的镜头与移动闭环（`campaign.navigation` 的 `plan_world_move_compact`、`manual_move.navigate`）
-是按采集器那套受控窗口写的：它要 `check` / `capture` / `focus` / `hwnd` / `gui` / `handler` /
-`reset_minimap` 这几样。这里用任务调度的 `Device` 把同一组接口补齐，于是那套闭环不用改一行就能
-跑在正式任务上，不必在生产侧重写第二份移动逻辑。
-坐标约定：`handler` 收的是屏幕像素（与采集器一致），`Device.click_xy` / `drag_xy` 收的是客户区像素，
-两者差一个客户区原点，换算只在这里做一次。
+提供 `focus` / `check` / `client` / `reset_minimap` / `close` 统一接口；
+坐标约定：`handler` 收屏幕像素，`Device.click_xy` / `drag_xy` 收客户区像素，
+两者之间的客户区原点换算集中在窗口与会话层完成。
 """
 
 import time
@@ -14,7 +11,6 @@ import numpy as np
 import win32gui
 
 from module.campaign.vision.chapter import CLIENT_SIZE
-from module.campaign.vision.frame import EXPANDED_ROI, map_visible
 from module.logger import logger
 
 
@@ -162,19 +158,6 @@ class CampaignWindow:
         if self.trace is not None:
             self.trace.capture(field)
         return field
-
-    def capture(self, require_map=True):
-        """展开小地图面板的 ROI 截图（BGR）。
-
-        require_map 为真时要求 ROI 看起来确实是地图面板，否则抛错：配准拿到一张不是地图的图
-        只会给出离谱的定位，不如当场失败。
-        """
-        image = self.client()
-        left, top, right, bottom = EXPANDED_ROI
-        panel = np.ascontiguousarray(image[top:bottom, left:right])
-        if require_map and not map_visible(panel):
-            raise WindowChanged('展开地图面板不可见，无法用于定位。')
-        return panel
 
     def reset_minimap(self, expanded=True, reset=True):
         """把小地图切到目标形态，委托给持有者已验证的开合流程。

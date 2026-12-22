@@ -21,14 +21,14 @@
   - `canvas.py`：`ChapterCanvas` 按 `-yaw_deg` 旋转并带高差着色的内存 PNG 正交投影渲染，为 WebUI `/api/{name}/campaign/map/{chapter}` 按需出图（LRU 缓存，无需静态 `map.png`）。
 - **`module/campaign/vision/`（3D 视觉层）**
   - `frame.py`：1776×999 逻辑坐标下的小地图区域常量、状态判定、蓝色道路提取（`B - R > 89.25`）与 HUD 遮罩。
-  - `detector.py`：三组 ONNX YOLO 检测器封装（`minimap` / `scene` / `scene_items`）。
+  - `detector.py`：三组 ONNX YOLO 检测器封装（`compact` / `expanded` / `scene`）。
   - `camera.py`：解析透视相机 `MiniMapCamera`（`fov=60°`, `pitch=55°`, `compact/expanded` 缩放）与 `FieldCamera`（`fov=40°`, `pitch=45°`, 固定相机距、三档鲁棒位姿拟合、解析 3D 屏幕雅可比拖拽映射）。
   - `localizer.py`：`MinimapLocalizer` 已知朝向单角度粗搜索 + 局部高程种子 + 均匀步长 Nelder-Mead 精配准 + 战争迷雾双准入 + Warm-Start 增量跟踪。
   - `observer.py`：`CampaignObserver` 将 YOLO 检测直接经 `MiniMapCamera` / `FieldCamera` 射线反投回 3D 真值实体 ID；`expanded` 模式下严格跳过 `scene.onnx` 以避免小地图蓝格误检光幕。
 - **`module/campaign/planning/`（状态与规划层）**
   - `state.py`：`WorldState` 以真值 ID 维护 `stage` / `door` / `trigger` / `item` 状态并接收每帧 `FrameObservation`。
-  - `planner.py`：`GoalPlanner` 综合主线推进（`story`）与全清（`clear_all`），通过 `NavMesh` 与 `Door -> bind_trigger_ids` 绑定关系自动生成打怪、踩机关、拾遗物、过传送门或探图动作。
-  - `scout.py`：基于 `parents_id` 拓扑前置与未探明前沿的 3D 探图选点。
+  - `planner.py`：`GoalPlanner` 结合 `routes.json` 静态路线顺序/分区与 `NavMesh` 动态寻路，支持主线推进（`story`）与收集品（`collectible`），通过 `Door -> bind_trigger_ids` 绑定关系自动生成打怪、踩机关、过传送门或探图动作。
+  - `scout.py`：基于静态路线顺序与当前已激活进度前沿的前向多集群侦察选点（排除尚未刷出的 `dormant` 关卡）。
 - **`module/campaign/navigation/`（执行与恢复层）**
   - `camera_pan.py`：`CameraPan` 基于 `FieldCamera` 解析雅可比的大地图平移与在线 `pan_gain` EMA 微调（不执行滚轮缩放）。
   - `navigator.py`：`Navigator` 沿 3D `NavPath` 分段行进、传送门穿越、卡阻检测与大地图直点。
