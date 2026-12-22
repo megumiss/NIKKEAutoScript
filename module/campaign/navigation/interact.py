@@ -128,7 +128,7 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
                 dist = float(np.linalg.norm(np.asarray(cur_obs.squad_xyz, dtype=np.float64) - trig_arr))
 
     if dist <= TRIGGER_CONFIRM_RADIUS:
-        session.pause(0.8)
+        session.pause(0.5)
         field = session.capture_field()
         session.raise_if_nonfield(field)
         new_obs = session.observe(field, use_warm_start=True)
@@ -165,20 +165,18 @@ def _reachable_combat_stages(session, squad_xyz) -> list:
     if not alive:
         return []
     boss_ok = session.state.boss_ready()
+    candidates = [st for st in alive if not st.is_boss or boss_ok]
+    if not candidates:
+        return []
     closed_doors = session.state.blocking_doors()
     active_portals = session.state.active_portal_sets()
-    out = []
-    for st in alive:
-        if st.is_boss and not boss_ok:
-            continue
-        if session.world.navmesh.find_path(
-            squad_xyz,
-            st.pos,
-            closed_doors=closed_doors,
-            portal_pairs=active_portals,
-        ) is not None:
-            out.append(st)
-    return out
+    reach_idx = session.world.navmesh.reachable_indices(
+        squad_xyz,
+        [st.pos for st in candidates],
+        closed_doors=closed_doors,
+        portal_pairs=active_portals,
+    )
+    return [candidates[i] for i in range(len(candidates)) if i in reach_idx]
 
 
 def _has_route_ready_combat_target(session, squad_xyz, cur_stage_id: Optional[int]) -> int:
@@ -264,7 +262,7 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
                     break
                 p1, p2 = pan.compute_expanded_pan(last_root, cur_xyz)
                 session.drag_client(p1, p2, speed=1.2)
-                session.pause(0.9)
+                session.pause(0.55)
                 cluster_pans += 1
                 total_pans += 1
 

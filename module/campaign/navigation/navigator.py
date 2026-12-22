@@ -161,32 +161,34 @@ class Navigator:
         timeout: float = 6.5,
         stop_on_battle: bool = True,
     ) -> Tuple[str, Optional[FrameObservation]]:
-        """等待小队停止移动并持续观测；支持跨屏直点后相机切回小队的重定位与长距离步行等待。"""
+        """等待小队停止移动并持续观测；移动轮询期间跳过 scene.onnx，停稳返回前补全主场景位姿。"""
         t0 = time.monotonic()
         last_sq: Optional[np.ndarray] = None
         stable = 0
         no_squad_polls = 0
         last_obs: Optional[FrameObservation] = None
+        last_field: Optional[np.ndarray] = None
         warm = expected_root
 
         while time.monotonic() - t0 < timeout:
-            self.session.pause(0.55)
+            self.session.pause(0.38)
             field = self.session.capture_field()
             if stop_on_battle and self.session.battle_popup_visible(field):
                 return 'triggered_battle', last_obs
             if stop_on_battle and not battle.field_visible(field):
                 # 战斗准备弹窗淡入约 0.3~0.4s，先短暂复核避免被 raise_if_nonfield 抢走接管
-                self.session.pause(0.45)
+                self.session.pause(0.35)
                 field = self.session.capture_field()
                 if self.session.battle_popup_visible(field):
                     return 'triggered_battle', last_obs
             self.session.raise_if_nonfield(field)
 
-            obs = self.session.observe(field, expected_root=warm)
+            obs = self.session.observe(field, expected_root=warm, skip_scene=True)
             if not obs.accepted:
                 # 跨屏点击后游戏镜头会从目标切回小队，warm-start 失配时立即全局定位跟上
-                obs = self.session.observe(field, use_warm_start=False)
+                obs = self.session.observe(field, use_warm_start=False, skip_scene=True)
             last_obs = obs
+            last_field = field
             if not obs.accepted:
                 continue
             self.session.merge_observation(obs)
@@ -194,7 +196,7 @@ class Navigator:
             if obs.squad_xyz is None:
                 no_squad_polls += 1
                 # 若镜头一直停在远端且超过 ~3.5s 未见小队进入或切回，提前退出交由调用方回正镜头
-                if no_squad_polls >= 6 and last_sq is None:
+                if no_squad_polls >= 8 and last_sq is None:
                     return 'offscreen', obs
                 continue
             no_squad_polls = 0
@@ -202,10 +204,13 @@ class Navigator:
             if last_sq is not None and float(np.linalg.norm(sq - last_sq)) <= SETTLE_DELTA_WORLD:
                 stable += 1
                 if stable >= 2:
-                    return 'settled', obs
+                    full_obs = self.session.enrich_scene(field, obs)
+                    return 'settled', full_obs
             else:
                 stable = 0
             last_sq = sq
+        if last_obs is not None and last_field is not None and last_obs.accepted and last_obs.field_camera is None:
+            last_obs = self.session.enrich_scene(last_field, last_obs)
         return 'timeout', last_obs
 
     def _bring_into_view(
@@ -246,7 +251,7 @@ class Navigator:
                 else None
             )
             self.session.drag_client(p1, p2, speed=1.2)
-            self.session.pause(0.75)
+            self.session.pause(0.45)
             field = self.session.capture_field()
             self.session.raise_if_nonfield(field)
             new_obs = self.session.observe(
@@ -564,8 +569,8 @@ class Navigator:
             self.session.click_client(click_uv[0], click_uv[1])
             self.observer.reset_tracking()
 
-            for _ in range(4):
-                self.session.pause(0.8)
+            for _ in range(6):
+                self.session.pause(0.5)
                 field = self.session.capture_field()
                 if stop_on_battle and self.session.battle_popup_visible(field):
                     return MoveOutcome(status='triggered_battle', observation=cur_obs)

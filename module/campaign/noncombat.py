@@ -318,6 +318,7 @@ class CampaignSceneController:
             previous = identity
             if stable >= 3:
                 self.bind_field(identity)
+                self.last_field_bgr = result['field']
                 self.session.record('scene_field_ready', field=result['field'], force=True, identity=identity)
                 logger.info(f'场景接管完成：已连续三帧确认 {identity[1].upper()} 第 {identity[0]} 章野外。')
                 return identity

@@ -16,7 +16,7 @@ from module.campaign.navigation.interact import (
     scout_target,
 )
 from module.campaign.navigation.navigator import Navigator
-from module.campaign.navigation.recovery import ensure_localized_frame, wait_minimap_settled
+from module.campaign.navigation.recovery import ensure_localized_frame
 from module.campaign.planning.planner import GoalPlanner, PlannedAction
 from module.campaign.planning.state import WorldState
 from module.campaign.report import GOAL_REASONS, LOCALIZATION, MINIMAP_MODES, label, points_text
@@ -40,8 +40,8 @@ from module.logger import logger
 # 调度器假死计时续期间隔（秒）：推图全程使用 3D 视觉循环，需定期续期防 GameStuckError。
 # 定时续期设备 stuck_timer 的间隔（秒）：必须明显小于设备默认 60s 卡死阈值，防止长战斗/重试误抛 Wait too long
 STUCK_REFRESH_SECONDS = 25.0
-# 战斗轮询间隔与最长等待（秒）。
-BATTLE_POLL_SECONDS = 0.6
+# 战斗轮询间隔与最长等待（秒）。battle_state 使用 ROI 后单帧 <20ms，缩短轮询间隔加快弹窗与结算响应。
+BATTLE_POLL_SECONDS = 0.35
 BATTLE_TIMEOUT_SECONDS = 600.0
 
 
@@ -292,7 +292,7 @@ class CampaignSession(CampaignBattleActions):
             controller.raise_if_needed(field_bgr, known_only=known_only)
 
     def battle_popup_visible(self, field_bgr: np.ndarray) -> bool:
-        return battle.score(battle.ENTER_BATTLE_TPL, field_bgr) >= battle.ENTRY_THRESHOLD
+        return battle.score(battle.ENTER_BATTLE_TPL, field_bgr, battle.ENTRY_ROI) >= battle.ENTRY_THRESHOLD
 
     def popup(self, field_bgr: np.ndarray):
         """关闭 EX 关卡准备弹窗，并将邻近 EX 关卡回写存活与强化避让半径，避免反复擦边弹窗。"""
@@ -340,19 +340,39 @@ class CampaignSession(CampaignBattleActions):
         use_warm_start: bool = True,
         expected_root: Optional[Sequence[float]] = None,
         expected_camera_xz: Optional[Tuple[float, float]] = None,
+        skip_scene: bool = False,
     ) -> FrameObservation:
         obs = self.observer.observe(
             field_bgr,
             (self.world.chapter, self.world.difficulty),
             time.time(),
             use_warm_start=use_warm_start,
-            encode_panel=True,
+            encode_panel=not skip_scene,
             expected_root=expected_root,
             stage_statuses=self.state.stage_status_map(),
             expected_camera_xz=expected_camera_xz,
+            skip_scene=skip_scene,
         )
         self.last_obs = obs
         return obs
+
+    def enrich_scene(
+        self,
+        field_bgr: np.ndarray,
+        obs: FrameObservation,
+        *,
+        expected_camera_xz: Optional[Tuple[float, float]] = None,
+    ) -> FrameObservation:
+        """在已有小地图定位结果的紧凑帧上补全 scene.onnx 与 FieldCamera 位姿。"""
+        enriched = self.observer.enrich_scene(
+            field_bgr,
+            obs,
+            stage_statuses=self.state.stage_status_map(),
+            expected_camera_xz=expected_camera_xz,
+            encode_panel=True,
+        )
+        self.last_obs = enriched
+        return enriched
 
     def merge_observation(self, obs: FrameObservation) -> Dict[str, object]:
         changes = self.state.update(obs)
@@ -365,8 +385,7 @@ class CampaignSession(CampaignBattleActions):
         publish_preview_frame(self.owner.device.image, interval=0, source=source)
 
     def relocalize_after_transition(self) -> FrameObservation:
-        wait_minimap_settled(self, timeout=3.0)
-        obs = ensure_localized_frame(self)
+        obs = ensure_localized_frame(self, settle_timeout=2.5)
         if obs is not None and obs.accepted:
             self.merge_observation(obs)
             return obs
@@ -439,12 +458,17 @@ class CampaignSession(CampaignBattleActions):
         logger.info(f'推图会话就绪：{describe_observation(obs)}')
 
         consecutive_lost = 0
+        obs_fresh = True
         for round_idx in range(1, max_rounds + 1):
             self.check()
-            field = self.capture_field()
-            self.raise_if_nonfield(field)
-
-            if round_idx > 1:
+            if obs_fresh and obs is not None and obs.accepted and obs.squad_xyz is not None and obs.minimap_mode == 'compact' and obs.field_camera is not None:
+                # 复用刚完成定位与 WorldState 合并的新鲜紧凑帧，避免战后/导航/连扫结束立即重复截图观测
+                if self.trace.last_field is not None:
+                    self.raise_if_nonfield(self.trace.last_field)
+                obs_fresh = False
+            else:
+                field = self.capture_field()
+                self.raise_if_nonfield(field)
                 obs = self.observe(field, use_warm_start=True)
                 if not obs.accepted or obs.squad_xyz is None:
                     obs = ensure_localized_frame(self)
@@ -469,6 +493,7 @@ class CampaignSession(CampaignBattleActions):
             if action.kind == 'none':
                 return 'stalled'
 
+            prev_obs = obs
             if action.kind == 'enemy':
                 obs = engage_enemy(self, self.navigator, action, obs)
             elif action.kind == 'trigger':
@@ -486,5 +511,15 @@ class CampaignSession(CampaignBattleActions):
                         raise BattleFailed('推进途中遇敌战败达到上限。')
                     self.observer.reset_tracking()
                     obs = self.relocalize_after_transition()
+
+            obs_fresh = (
+                obs is not None
+                and obs is not prev_obs
+                and obs.accepted
+                and obs.squad_xyz is not None
+                and obs.minimap_mode == 'compact'
+                and obs.field_camera is not None
+                and (time.time() - obs.captured_at) <= 3.0
+            )
 
         return 'stalled'

@@ -324,11 +324,14 @@ class CampaignObserver:
         expected_root: Optional[Sequence[float]] = None,
         stage_statuses: Optional[Dict[int, str]] = None,
         expected_camera_xz: Optional[Tuple[float, float]] = None,
+        skip_scene: bool = False,
     ) -> FrameObservation:
         """执行完整单帧 3D 观测与实体状态融合。
 
         - stage_statuses：可选的关卡 6 态字典，供小地图匈牙利匹配与主场景敌环锚点剔除 dormant/cleared；
-        - expected_camera_xz：拖屏后传入的镜头中心 XZ 先验，防止空白路段无锚点退化 zero_fit 时回弹至小队坐标。
+        - expected_camera_xz：拖屏后传入的镜头中心 XZ 先验，防止空白路段无锚点退化 zero_fit 时回弹至小队坐标；
+        - skip_scene：为 True 时仅执行小地图 3D 定位与小地图目标检测，跳过 scene.onnx 与主相机拟合，
+          供步行停稳轮询提速；停稳后可调用 enrich_scene() 零重复定位地补全主场景观测。
         """
         validate_client_frame(client_bgr)
         now = time.time() if captured_at is None else float(captured_at)
@@ -418,16 +421,52 @@ class CampaignObserver:
                 if _point_in_quad_2d((st.pos[0], st.pos[2]), footprint):
                     visible_stage_ids.append(st.stage_id)
 
-        # 展开小地图态会遮挡中央主场景且蓝色网格易误检为光幕，严格跳过 scene.onnx
-        if expanded:
-            return FrameObservation(
-                chapter=chapter, difficulty=difficulty, captured_at=now,
-                minimap_mode=mode, minimap_closed=False, localization=loc,
-                squad_xyz=squad_xyz, squad_on_mesh=squad_on_mesh, squad_panel_px=squad_px,
-                enemies=tuple(enemies), panel_footprint_xz=footprint,
-                panel_size=panel_size, panel_jpeg_b64=panel_b64,
-                visible_stage_ids=tuple(visible_stage_ids),
-            )
+        base_obs = FrameObservation(
+            chapter=chapter, difficulty=difficulty, captured_at=now,
+            minimap_mode=mode, minimap_closed=False, localization=loc,
+            squad_xyz=squad_xyz, squad_on_mesh=squad_on_mesh, squad_panel_px=squad_px,
+            enemies=tuple(enemies), panel_footprint_xz=footprint,
+            panel_size=panel_size, panel_jpeg_b64=panel_b64,
+            visible_stage_ids=tuple(visible_stage_ids),
+        )
+
+        # 展开小地图态会遮挡中央主场景且蓝色网格易误检为光幕，严格跳过 scene.onnx；停稳轮询同样按需跳过
+        if expanded or skip_scene:
+            return base_obs
+
+        return self.enrich_scene(
+            client_bgr,
+            base_obs,
+            stage_statuses=stage_statuses,
+            expected_camera_xz=expected_camera_xz,
+        )
+
+    def enrich_scene(
+        self,
+        client_bgr: np.ndarray,
+        obs: FrameObservation,
+        *,
+        stage_statuses: Optional[Dict[int, str]] = None,
+        expected_camera_xz: Optional[Tuple[float, float]] = None,
+        encode_panel: bool = False,
+    ) -> FrameObservation:
+        """在已有小地图定位结果的紧凑帧上补全 scene.onnx、FieldCamera 拟合与正向投屏实体状态。"""
+        if obs.minimap_mode != 'compact' or obs.localization is None or obs.localization.root_xyz is None:
+            return obs
+        if obs.field_camera is not None and (not encode_panel or obs.panel_jpeg_b64 is not None):
+            return obs
+
+        world = self.bind(obs.chapter, obs.difficulty)
+        loc = obs.localization
+        squad_xyz = obs.squad_xyz
+        enemies = obs.enemies
+
+        panel_b64 = obs.panel_jpeg_b64
+        if encode_panel and panel_b64 is None:
+            panel = crop_panel(client_bgr, expanded=False)
+            ok, buf = cv2.imencode('.jpg', panel, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            if ok:
+                panel_b64 = 'data:image/jpeg;base64,' + base64.b64encode(buf.tobytes()).decode('ascii')
 
         # 2. 紧凑态主场景观测 + FieldCamera 位姿估计 + 真值正向投屏匹配
         scene_dets = self.detectors.detect_scene(client_bgr)
@@ -555,15 +594,15 @@ class CampaignObserver:
         portals_obs = self._observe_portals(world, field_pose, pt_dets)
 
         return FrameObservation(
-            chapter=chapter, difficulty=difficulty, captured_at=now,
-            minimap_mode=mode, minimap_closed=False, localization=loc,
-            squad_xyz=squad_xyz, squad_on_mesh=squad_on_mesh, squad_panel_px=squad_px,
+            chapter=obs.chapter, difficulty=obs.difficulty, captured_at=obs.captured_at,
+            minimap_mode=obs.minimap_mode, minimap_closed=False, localization=loc,
+            squad_xyz=squad_xyz, squad_on_mesh=obs.squad_on_mesh, squad_panel_px=obs.squad_panel_px,
             squad_screen_foot=squad_foot,
-            enemies=tuple(enemies), doors=tuple(doors_obs), triggers=tuple(triggers_obs),
+            enemies=enemies, doors=tuple(doors_obs), triggers=tuple(triggers_obs),
             portals=tuple(portals_obs), scene_detections=tuple(scene_dets),
-            field_camera=field_pose, panel_footprint_xz=footprint,
-            panel_size=panel_size, panel_jpeg_b64=panel_b64,
-            visible_stage_ids=tuple(visible_stage_ids),
+            field_camera=field_pose, panel_footprint_xz=obs.panel_footprint_xz,
+            panel_size=obs.panel_size, panel_jpeg_b64=panel_b64,
+            visible_stage_ids=obs.visible_stage_ids,
         )
 
     def _observe_doors(self, world: ChapterWorld, pose: FieldCameraPose, scene_dets: List[Detection]) -> List[ObservedDoor]:

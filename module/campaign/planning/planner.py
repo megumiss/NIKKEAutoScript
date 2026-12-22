@@ -52,7 +52,14 @@ class GoalPlanner:
         self.navmesh = self.world.navmesh
         self.purpose = purpose  # 'story' | 'collectible'
 
-    def _route(self, squad_xyz: Sequence[float], target_xyz: Sequence[float], *, avoid_ex: bool = True) -> Optional[NavPath]:
+    def _route(
+        self,
+        squad_xyz: Sequence[float],
+        target_xyz: Sequence[float],
+        *,
+        avoid_ex: bool = True,
+        simplify: bool = True,
+    ) -> Optional[NavPath]:
         closed_doors = self.state.blocking_doors()
         active_portals = self.state.active_portal_sets()
         avoid_pts = self.state.alive_ex_positions() if avoid_ex else ()
@@ -64,11 +71,19 @@ class GoalPlanner:
             portal_pairs=active_portals,
             avoid_points=avoid_pts,
             avoid_radius=avoid_rad,
+            simplify=simplify,
         )
 
-    def _route_to_trigger(self, squad_xyz: Sequence[float], trig_pos: Sequence[float], related_door_ids: Sequence[str] = ()) -> Optional[NavPath]:
+    def _route_to_trigger(
+        self,
+        squad_xyz: Sequence[float],
+        trig_pos: Sequence[float],
+        related_door_ids: Sequence[str] = (),
+        *,
+        simplify: bool = True,
+    ) -> Optional[NavPath]:
         """计算到指定地面机关的路径，并保护小队紧贴门缝临界三角面时的寻路可达性。"""
-        path = self._route(squad_xyz, trig_pos)
+        path = self._route(squad_xyz, trig_pos, simplify=simplify)
         if path is not None or not related_door_ids:
             return path
         sq_arr = np.asarray(squad_xyz, dtype=np.float64)
@@ -87,9 +102,16 @@ class GoalPlanner:
             portal_pairs=self.state.active_portal_sets(),
             avoid_points=self.state.alive_ex_positions(),
             avoid_radius=self.state.ex_avoid_radius(EX_AVOID_RADIUS),
+            simplify=simplify,
         )
 
-    def _plan_unlock_for_blocked(self, squad_xyz: Sequence[float], goal_xyz: Sequence[float], reason_prefix: str) -> Optional[PlannedAction]:
+    def _plan_unlock_for_blocked(
+        self,
+        squad_xyz: Sequence[float],
+        goal_xyz: Sequence[float],
+        reason_prefix: str,
+        tried_triggers: Optional[set] = None,
+    ) -> Optional[PlannedAction]:
         """目标被关闭光幕门或未通电电梯阻断时，统一反查其绑定机关并规划直接去踩。"""
         closed_doors = self.state.blocking_doors()
         active_portals = self.state.active_portal_sets()
@@ -112,6 +134,8 @@ class GoalPlanner:
 
         for fac_id, fac_name, bind_tids, allow_repeat in facilities:
             for tid in bind_tids:
+                if tried_triggers is not None and tid in tried_triggers:
+                    continue
                 trig = self.world.trigger_by_id.get(tid)
                 trec = self.state.triggers.get(tid)
                 if trig is None or trec is None:
@@ -132,6 +156,8 @@ class GoalPlanner:
                         reason=f'{reason_prefix}_unlock_{fac_name}',
                         blocking_door_id=fac_id,
                     )
+                if tried_triggers is not None:
+                    tried_triggers.add(tid)
         return None
 
     def plan(self, squad_xyz: Sequence[float]) -> PlannedAction:
@@ -279,8 +305,18 @@ class GoalPlanner:
             candidates.append((s_zone, s_order, st))
 
         candidates.sort(key=lambda item: (item[0], item[1]))
-        for _, _, st in candidates:
-            if self._route(squad_xyz, st.pos) is not None:
+        if not candidates:
+            return None
+        closed_doors = self.state.blocking_doors()
+        active_portals = self.state.active_portal_sets()
+        reach_idx = self.navmesh.reachable_indices(
+            squad_xyz,
+            [st.pos for _, _, st in candidates],
+            closed_doors=closed_doors,
+            portal_pairs=active_portals,
+        )
+        for idx, (_, _, st) in enumerate(candidates):
+            if idx in reach_idx:
                 return PlannedAction(
                     kind='scout',
                     target_id=f'scout_{st.stage_id}',
@@ -301,12 +337,26 @@ class GoalPlanner:
         ]
 
         route = self.world.route
-        # 1. 结合静态路线分区与顺序评估全部可达存活敌人
-        reachable: List[Tuple[int, int, int, float, StageNode, NavPath]] = []
+        # 1. 先单源 BFS 批量区分可达与受阻，避免对关门后大量不可达目标逐个跑空 A*
+        closed_doors = self.state.blocking_doors()
+        active_portals = self.state.active_portal_sets()
+        reach_idx = self.navmesh.reachable_indices(
+            squad_xyz,
+            [st.pos for st in candidates],
+            closed_doors=closed_doors,
+            portal_pairs=active_portals,
+        )
+        reachable: List[Tuple[int, int, int, float, StageNode, Optional[NavPath]]] = []
         blocked: List[StageNode] = []
-        for st in candidates:
-            path = self._route(squad_xyz, st.pos)
+        for idx, st in enumerate(candidates):
+            if idx not in reach_idx:
+                blocked.append(st)
+                continue
+            path = self._route(squad_xyz, st.pos, simplify=False)
             if path is not None:
+                # 仅对未拉直距离接近极近门槛的候选做精确拉直，保证 near_bucket 判定严格一致
+                if path.distance <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0:
+                    path = self._route(squad_xyz, st.pos, simplify=True) or path
                 zone = route.stage_zone.get(st.stage_id, 0) if route is not None else 0
                 order = route.stage_order.get(st.stage_id, 10**6 + st.stage_id) if route is not None else st.stage_id
                 prio = 0 if st.stage_type_name == 'main' else 1
@@ -336,12 +386,14 @@ class GoalPlanner:
             trig_action = self._plan_route_trigger(squad_xyz, best_enemy, bool(blocked))
             if trig_action is not None:
                 return trig_action
+            # 仅对最终选中的执行目标执行完整路径拉直
+            final_path = path if best_dist <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0 else (self._route(squad_xyz, st.pos, simplify=True) or path)
             return PlannedAction(
                 kind='enemy',
                 target_id=str(st.stage_id),
                 label=st.game_object,
                 target_xyz=st.pos,
-                path=path,
+                path=final_path,
                 reason='reachable_boss' if st.is_boss else 'reachable_main_enemy',
                 enemy_kind=st.category_name,
                 stage_id=st.stage_id,
@@ -358,9 +410,10 @@ class GoalPlanner:
                 if earlier_scout is not None:
                     return earlier_scout
 
-            # 统一反查真正阻断该敌人的关闭门或未通电电梯并去踩绑定机关（不受 30u 限制）
+            # 统一反查真正阻断该敌人的关闭门或未通电电梯并去踩绑定机关（去重已失败/不可达机关）
+            tried_triggers: set = set()
             for st in blocked:
-                unlock = self._plan_unlock_for_blocked(squad_xyz, st.pos, 'enemy')
+                unlock = self._plan_unlock_for_blocked(squad_xyz, st.pos, 'enemy', tried_triggers=tried_triggers)
                 if unlock is not None:
                     return unlock
 
@@ -428,10 +481,19 @@ class GoalPlanner:
                 reason='all_collectibles_processed',
             )
 
+        reach_idx = self.navmesh.reachable_indices(
+            squad_xyz,
+            [it.pos for it in pending],
+            closed_doors=self.state.blocking_doors(),
+            portal_pairs=self.state.active_portal_sets(),
+        )
         reachable = []
         blocked = []
-        for it in pending:
-            path = self._route(squad_xyz, it.pos)
+        for idx, it in enumerate(pending):
+            if idx not in reach_idx:
+                blocked.append(it)
+                continue
+            path = self._route(squad_xyz, it.pos, simplify=False)
             if path is not None:
                 reachable.append((path.distance, it, path))
             else:
@@ -440,17 +502,19 @@ class GoalPlanner:
         if reachable:
             reachable.sort(key=lambda item: item[0])
             _, it, path = reachable[0]
+            final_path = self._route(squad_xyz, it.pos, simplify=True) or path
             return PlannedAction(
                 kind='collectible',
                 target_id=it.id,
                 label=it.game_object,
                 target_xyz=it.pos,
-                path=path,
+                path=final_path,
                 reason='nearest_collectible',
             )
 
+        tried_triggers: set = set()
         for it in blocked:
-            unlock = self._plan_unlock_for_blocked(squad_xyz, it.pos, 'collectible')
+            unlock = self._plan_unlock_for_blocked(squad_xyz, it.pos, 'collectible', tried_triggers=tried_triggers)
             if unlock is not None:
                 return unlock
 

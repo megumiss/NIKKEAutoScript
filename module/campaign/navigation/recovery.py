@@ -136,7 +136,7 @@ def _recenter_camera_to_squad(
             f'{p1} -> {p2}'
         )
         session.drag_client(p1, p2, speed=1.2)
-        session.pause(0.75)
+        session.pause(0.45)
         field = session.capture_field()
         session.raise_if_nonfield(field)
         new_obs = session.observe(
@@ -175,15 +175,17 @@ def _recenter_camera_to_squad(
     return cur_obs
 
 
-def wait_minimap_settled(session, timeout: float = 3.5) -> None:
-    """切章或战后等待紧凑小地图蓝路像素稳定，避免在相机 lerp 过渡帧强行定位。"""
+def wait_minimap_settled(session, timeout: float = 3.5) -> Optional[np.ndarray]:
+    """切章或战后等待紧凑小地图蓝路像素稳定，返回最后一帧已稳定的客户区画面供复用。"""
     t0 = time.monotonic()
     prev_pixels: Optional[int] = None
     stable = 0
+    last_field: Optional[np.ndarray] = None
     while time.monotonic() - t0 < timeout:
         field = session.capture_field()
+        last_field = field
         if minimap_state(field) != 'compact':
-            session.pause(0.4)
+            session.pause(0.25)
             continue
         panel = crop_panel(field, expanded=False)
         road, valid, _ = extract_road_and_valid(panel, expanded=False)
@@ -191,19 +193,25 @@ def wait_minimap_settled(session, timeout: float = 3.5) -> None:
         if pixels >= COMPACT_MIN_ROAD_PIXELS and prev_pixels is not None and abs(pixels - prev_pixels) <= max(180, int(pixels * 0.06)):
             stable += 1
             if stable >= 2:
-                return
+                return field
         else:
             stable = 0
         prev_pixels = pixels
-        session.pause(0.4)
+        session.pause(0.25)
+    return last_field
 
 
-def ensure_localized_frame(session, initial_obs: Optional[FrameObservation] = None) -> Optional[FrameObservation]:
+def ensure_localized_frame(
+    session,
+    initial_obs: Optional[FrameObservation] = None,
+    *,
+    settle_timeout: float = 2.5,
+) -> Optional[FrameObservation]:
     """确保获得一帧 accepted 且包含小队 3D 坐标的紧凑态观测。
 
     顺序：
     1. 复用已通过且包含小队的紧凑帧；
-    2. 紧凑态等待稳态并全局定位；
+    2. 紧凑态等待稳态并全局定位（复用稳态末帧，避免重复截图与二次停稳等待）；
     3. 若定位成功但小队不在视野内（如 EX/开门/Boss 刷新触发游戏视角自动聚焦），直接拖回主镜头找回小队；
     4. 若定位未通过或拖回仍未找到小队，展开大地图获取 5× 视野定位/搜寻小队坐标后再收起并拖回。
     """
@@ -211,10 +219,11 @@ def ensure_localized_frame(session, initial_obs: Optional[FrameObservation] = No
         return initial_obs
 
     session.observer.reset_tracking()
-    session.win.reset_minimap(expanded=False, reset=False)
-    wait_minimap_settled(session, timeout=2.5)
-
-    field = session.capture_field()
+    if session.owner.minimap_state() != 'compact':
+        session.win.reset_minimap(expanded=False, reset=False)
+    field = wait_minimap_settled(session, timeout=settle_timeout)
+    if field is None:
+        field = session.capture_field()
     obs = session.observe(field, use_warm_start=False)
     if obs.accepted and obs.squad_xyz is not None:
         return obs
@@ -237,8 +246,9 @@ def ensure_localized_frame(session, initial_obs: Optional[FrameObservation] = No
     finally:
         session.win.reset_minimap(expanded=False, reset=False)
 
-    wait_minimap_settled(session, timeout=2.0)
-    field_c = session.capture_field()
+    field_c = wait_minimap_settled(session, timeout=2.0)
+    if field_c is None:
+        field_c = session.capture_field()
     obs_c = session.observe(field_c, use_warm_start=False)
     if obs_c.accepted and obs_c.squad_xyz is not None:
         return obs_c

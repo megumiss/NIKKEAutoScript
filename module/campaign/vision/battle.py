@@ -68,6 +68,19 @@ AUTO_HUD_ROI = (0, 0, 360, 180)
 AUTO_CONTROLS = ('shoot', 'burst')
 
 
+# 四个固定位置模板的裁剪搜索 ROI（1776×999 客户区像素，四周保留充足边距防 UI 微漂移）
+PAUSE_ROI = (1680, 0, 1776, 100)
+VICTORY_ROI = (760, 500, 1220, 680)
+DEFEAT_ROI = (520, 120, 1256, 660)
+ENTRY_ROI = (840, 840, 1240, 999)
+_VICTORY_KERNEL = np.ones((5, 5), np.uint8)
+_VICTORY_TOPHAT_TPL = cv2.morphologyEx(
+    cv2.cvtColor(VICTORY_TPL, cv2.COLOR_BGR2GRAY),
+    cv2.MORPH_TOPHAT,
+    _VICTORY_KERNEL,
+)
+
+
 def orange_ratio(image, roi):
     """一块 ROI 里橙色像素的占比；两处「橙色判可用」共用同一段 HSV。"""
     x1, y1, x2, y2 = roi
@@ -75,24 +88,30 @@ def orange_ratio(image, roi):
     return float(cv2.inRange(hsv, ORANGE_LOW, ORANGE_HIGH).mean()) / 255
 
 
-def score(template, image):
-    """模板在整幅客户区里的最高归一化相关分数；模板比画面大时返回 0。"""
-    if template.shape[0] > image.shape[0] or template.shape[1] > image.shape[1]:
+def score(template, image, roi=None):
+    """模板在指定 ROI（缺省整幅客户区）里的最高归一化相关分数；模板比区域大时返回 0。"""
+    region = image
+    if roi is not None:
+        x1, y1, x2, y2 = roi
+        region = image[y1:y2, x1:x2]
+    if template.shape[0] > region.shape[0] or template.shape[1] > region.shape[1]:
         return 0.
-    return float(cv2.minMaxLoc(cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED))[1])
+    return float(cv2.minMaxLoc(cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED))[1])
 
 
 def victory_score(image):
     """匹配胜利结算的完整标题笔画，抑制随角色变化的背景颜色与明暗。
 
-    输入为 1776×999 BGR 客户区。模板和画面都转灰度后做 5×5 白顶帽，保留标题的细亮笔画，
-    不依赖角色立绘、关卡编号或通关次数；匹配仍须达到统一的 0.9 阈值，不能仅凭底部继续提示
-    判断胜利。只处理胜利模板，其余状态沿用原有彩色匹配。
+    输入为 1776×999 BGR 客户区。仅在胜利标题所在 ROI 内转灰度并做 5×5 白顶帽，
+    与预计算的模板顶帽图匹配，不依赖角色立绘、关卡编号或通关次数；匹配仍须达到统一的 0.9 阈值。
     """
-    kernel = np.ones((5, 5), np.uint8)
-    template = cv2.morphologyEx(cv2.cvtColor(VICTORY_TPL, cv2.COLOR_BGR2GRAY), cv2.MORPH_TOPHAT, kernel)
-    foreground = cv2.morphologyEx(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), cv2.MORPH_TOPHAT, kernel)
-    return score(template, foreground)
+    x1, y1, x2, y2 = VICTORY_ROI
+    foreground = cv2.morphologyEx(
+        cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY),
+        cv2.MORPH_TOPHAT,
+        _VICTORY_KERNEL,
+    )
+    return score(_VICTORY_TOPHAT_TPL, foreground)
 
 
 def continue_prompt(image):
@@ -240,9 +259,9 @@ def battle_state(image):
     auto_box, auto_score, auto_ratio = burst['box'], burst['score'], burst['orange_ratio']
     continue_score, continue_point = continue_prompt(image)
     skip_score, skip_point = story_skip(image)
-    scores = {'auto_tpl': max(item['score'] for item in controls.values()), 'pause': score(PAUSE_TPL, image),
-              'victory': victory_score(image), 'defeat': score(DEFEAT_TPL, image),
-              'entry': score(ENTER_BATTLE_TPL, image), 'continue': continue_score, 'story_skip': skip_score}
+    scores = {'auto_tpl': max(item['score'] for item in controls.values()), 'pause': score(PAUSE_TPL, image, PAUSE_ROI),
+              'victory': victory_score(image), 'defeat': score(DEFEAT_TPL, image, DEFEAT_ROI),
+              'entry': score(ENTER_BATTLE_TPL, image, ENTRY_ROI), 'continue': continue_score, 'story_skip': skip_score}
     quick_ratio = orange_ratio(image, QUICK_BATTLE_ROI)
     quick = bool(scores['entry'] >= ENTRY_THRESHOLD and quick_battle_available(image))
     return dict(classify(scores, field_visible(image), quick, auto), scores=scores,
