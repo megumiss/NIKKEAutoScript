@@ -1,8 +1,10 @@
 """纯 3D 自动推图章节会话：串联观测、状态机、NavMesh 规划、交互执行与 WebUI 快照推送。"""
 
+from functools import lru_cache
+import math
 from pathlib import Path
 import time
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -17,7 +19,7 @@ from module.campaign.navigation.interact import (
 )
 from module.campaign.navigation.navigator import Navigator
 from module.campaign.navigation.recovery import ensure_localized_frame
-from module.campaign.planning.planner import GoalPlanner, PlannedAction
+from module.campaign.planning.planner import EX_AVOID_RADIUS, GoalPlanner, PlannedAction
 from module.campaign.planning.state import WorldState
 from module.campaign.report import GOAL_REASONS, LOCALIZATION, MINIMAP_MODES, label, points_text
 from module.campaign.scene_session import (
@@ -33,6 +35,8 @@ from module.campaign.vision import battle
 from module.campaign.vision.observer import CampaignObserver, FrameObservation
 from module.campaign.window import CampaignWindow, WindowChanged
 from module.campaign.world.canvas import get_chapter_canvas
+from module.campaign.world.catalog import load_chapter_world
+from module.campaign.world.navmesh import NavPath, NavSegment
 from module.campaign.world.schema import ChapterWorld
 from module.config.config import TaskEnd
 from module.logger import logger
@@ -70,11 +74,338 @@ def describe_observation(obs: FrameObservation) -> str:
     return '，'.join(parts)
 
 
+def _trim_nav_path_to_squad(
+    path: NavPath,
+    squad_xyz: Optional[Sequence[float]],
+) -> Tuple[List[NavSegment], float]:
+    """按小队当前 3D 位置裁剪 NavPath 已走过的前缀分段，并返回实时剩余分段与步行距离。
+
+    使用高程加权距离定位最近步行段，防止立体交叉高架桥误匹配到不同楼层，且穿过传送门后
+    会自动丢弃门前旧段；若小队偏离路径超过 15 世界单位则保留完整规划分段避免误截。
+    """
+    if squad_xyz is None or not path.segments:
+        return list(path.segments), float(path.distance)
+
+    sq = np.asarray(squad_xyz, dtype=np.float64)
+    best_dist2 = float('inf')
+    best_seg_i = -1
+    best_pt_i = 0
+    best_proj = sq
+
+    for seg_i, seg in enumerate(path.segments):
+        if seg.kind != 'walk' or len(seg.points) < 2:
+            continue
+        pts = [np.asarray(p, dtype=np.float64) for p in seg.points]
+        for i in range(len(pts) - 1):
+            a, b = pts[i], pts[i + 1]
+            ab = b - a
+            ab2 = float(np.dot(ab, ab))
+            t = 0.0 if ab2 < 1e-9 else float(np.clip(np.dot(sq - a, ab) / ab2, 0.0, 1.0))
+            proj = a + ab * t
+            diff = sq - proj
+            # 垂直高程加权，避免上下层立交桥错误吸附到异层路段
+            weighted_d2 = float(diff[0] * diff[0] + diff[2] * diff[2] + 6.25 * diff[1] * diff[1])
+            if weighted_d2 < best_dist2:
+                best_dist2 = weighted_d2
+                best_seg_i = seg_i
+                best_pt_i = i
+                best_proj = proj
+
+    if best_seg_i < 0 or math.sqrt(best_dist2) > 15.0:
+        return list(path.segments), float(path.distance)
+
+    matched = path.segments[best_seg_i]
+    sq_tuple = (float(sq[0]), float(sq[1]), float(sq[2]))
+    proj_tuple = (float(best_proj[0]), float(best_proj[1]), float(best_proj[2]))
+
+    walk_pts: List[Tuple[float, float, float]] = [sq_tuple]
+    next_wp = np.asarray(matched.points[best_pt_i + 1], dtype=np.float64)
+    if float(np.linalg.norm(sq - best_proj)) >= 0.7 and float(np.linalg.norm(best_proj - next_wp)) >= 0.4:
+        walk_pts.append(proj_tuple)
+    for pt in matched.points[best_pt_i + 1:]:
+        if float(np.linalg.norm(np.asarray(pt, dtype=np.float64) - np.asarray(walk_pts[-1], dtype=np.float64))) >= 0.25:
+            walk_pts.append(pt)
+    if len(walk_pts) == 1:
+        end_pt = matched.points[-1]
+        if float(np.linalg.norm(np.asarray(end_pt, dtype=np.float64) - sq)) >= 0.3:
+            walk_pts.append(end_pt)
+
+    trimmed: List[NavSegment] = []
+    if len(walk_pts) >= 2:
+        trimmed.append(NavSegment(kind='walk', points=tuple(walk_pts)))
+    trimmed.extend(path.segments[best_seg_i + 1:])
+
+    rem_dist = 0.0
+    for seg in trimmed:
+        if seg.kind == 'walk' and len(seg.points) >= 2:
+            for i in range(len(seg.points) - 1):
+                rem_dist += float(
+                    np.linalg.norm(
+                        np.asarray(seg.points[i + 1], dtype=np.float64)
+                        - np.asarray(seg.points[i], dtype=np.float64)
+                    )
+                )
+    return trimmed, round(rem_dist, 1)
+
+
+def _project_walk_points_2d(w2c, points_3d: Sequence[Sequence[float]]) -> List[List[float]]:
+    """将 3D 步行路点投影为 2D 画布像素并折叠亚像素抖动点，始终保留起止端点。"""
+    if len(points_3d) < 2:
+        return []
+    projected = [list(w2c(p)) for p in points_3d]
+    out = [projected[0]]
+    for pt in projected[1:-1]:
+        if math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) >= 0.8:
+            out.append(pt)
+    last = projected[-1]
+    if math.hypot(last[0] - out[-1][0], last[1] - out[-1][1]) >= 0.25 or len(out) == 1:
+        out.append(last)
+    return out
+
+
+def _serialize_route_segments(
+    w2c,
+    target_id: str,
+    segments: Sequence[NavSegment],
+    distance: float,
+) -> Optional[dict]:
+    """将结构化 3D NavSegment 序列投影为前端路线载荷（保留 walk/portal 分段并兼容旧 points）。"""
+    out_segs: List[dict] = []
+    flat_pts: List[List[float]] = []
+    uses_portal = False
+
+    for seg in segments:
+        if seg.kind == 'portal' and seg.enter_pos is not None and seg.exit_pos is not None:
+            pts_2d = [list(w2c(seg.enter_pos)), list(w2c(seg.exit_pos))]
+            seg_dict: Dict[str, object] = {'kind': 'portal', 'points': pts_2d}
+            if seg.portal_id:
+                seg_dict['portal_id'] = seg.portal_id
+            out_segs.append(seg_dict)
+            uses_portal = True
+        else:
+            pts_2d = _project_walk_points_2d(w2c, seg.points)
+            if len(pts_2d) < 2:
+                continue
+            out_segs.append({'kind': 'walk', 'points': pts_2d})
+        for pt in pts_2d:
+            if not flat_pts or flat_pts[-1] != pt:
+                flat_pts.append(pt)
+
+    if not out_segs or len(flat_pts) < 2:
+        return None
+    return {
+        'target_id': target_id,
+        'points': flat_pts,
+        'segments': out_segs,
+        'distance': round(float(distance), 1),
+        'uses_portal': uses_portal,
+    }
+
+
+@lru_cache(maxsize=8)
+def _cached_chapter_route_base(chapter: int, difficulty: str) -> Optional[dict]:
+    """按章节静态路线步骤顺序一次性计算贴合 3D NavMesh 的全章参考路线并缓存。
+
+    模拟开局门锁与沿途机关解锁顺序，逐段区分步行与传送门跳转并投影到 2D 画布像素，
+    供 WebUI 低开销叠加显示全章规划骨架，避免快照轮询时重复寻路。
+    """
+    world = load_chapter_world(int(chapter), str(difficulty))
+    route = world.route
+    if route is None or not route.steps:
+        return None
+    canvas = get_chapter_canvas(world.chapter)
+    w2c = canvas.world_to_canvas
+
+    open_door_ids = {d.id for d in world.doors if d.start_state == 1}
+    active_portal_ids = {ps.id for ps in world.portal_sets if not ps.bind_trigger_ids}
+    cur_pos = world.squad_spawners[0] if world.squad_spawners else route.steps[0].pos
+
+    steps_out: List[dict] = []
+    for step in route.steps:
+        closed_doors = [d for d in world.doors if d.id not in open_door_ids]
+        active_portals = [ps for ps in world.portal_sets if ps.id in active_portal_ids]
+        nav_path = world.navmesh.find_path(
+            cur_pos,
+            step.pos,
+            closed_doors=closed_doors,
+            portal_pairs=active_portals,
+            simplify=True,
+        )
+        if nav_path is None:
+            # 兜底（如互斥可重复双光幕或返程刷新步骤）：放开拓扑约束仍保持严格贴合路网
+            nav_path = world.navmesh.find_path(
+                cur_pos,
+                step.pos,
+                closed_doors=(),
+                portal_pairs=world.portal_sets,
+                simplify=True,
+            )
+        segs_2d: List[dict] = []
+        if nav_path is not None:
+            for seg in nav_path.segments:
+                if seg.kind == 'portal' and seg.enter_pos is not None and seg.exit_pos is not None:
+                    segs_2d.append({
+                        'kind': 'portal',
+                        'points': [list(w2c(seg.enter_pos)), list(w2c(seg.exit_pos))],
+                    })
+                else:
+                    pts_2d = _project_walk_points_2d(w2c, seg.points)
+                    if len(pts_2d) >= 2:
+                        segs_2d.append({'kind': 'walk', 'points': pts_2d})
+
+        steps_out.append({
+            'order': step.order,
+            'zone': step.zone,
+            'kind': step.kind,
+            'id': step.id,
+            'stage_id': step.stage_id,
+            'label': step.label,
+            'category': step.category,
+            'position': list(w2c(step.pos)),
+            'via_portal': step.via_portal,
+            'segments': segs_2d,
+        })
+        cur_pos = step.pos
+
+        if step.kind == 'trigger':
+            for uid in step.unlocks_doors:
+                if uid in world.door_by_id:
+                    open_door_ids.add(uid)
+                elif uid in world.portal_set_by_id:
+                    active_portal_ids.add(uid)
+            for did in world.doors_by_trigger.get(step.id, ()):
+                open_door_ids.add(did)
+            for pid in world.portals_by_trigger.get(step.id, ()):
+                active_portal_ids.add(pid)
+
+    return {'zone_count': route.zone_count, 'steps': steps_out}
+
+
+def _build_chapter_route_snapshot(
+    world: ChapterWorld,
+    state: Optional[WorldState],
+    action: Optional[PlannedAction],
+) -> Optional[dict]:
+    """将缓存的全章静态路线标注上当前运行进度（done / current / pending），供地图底图叠加。"""
+    base = _cached_chapter_route_base(world.chapter, world.difficulty)
+    if base is None:
+        return None
+    steps = []
+    for item in base['steps']:
+        is_current = False
+        if action is not None and action.kind not in ('done', 'none'):
+            if item['stage_id'] is not None and action.stage_id == item['stage_id']:
+                is_current = True
+            elif item['kind'] == 'trigger' and action.kind == 'trigger' and action.target_id == item['id']:
+                is_current = True
+        if is_current:
+            status = 'current'
+        elif state is not None:
+            if item['kind'] == 'stage' and item['stage_id'] in state.stages:
+                rec_st = state.stages[item['stage_id']].status
+                status = 'done' if rec_st in ('cleared', 'empty') else 'pending'
+            elif item['kind'] == 'trigger' and item['id'] in state.triggers:
+                trec = state.triggers[item['id']]
+                bound_doors = world.doors_by_trigger.get(item['id'], ())
+                bound_portals = world.portals_by_trigger.get(item['id'], ())
+                all_unlocked = bool(bound_doors or bound_portals) and (
+                    all(state.doors[did].status == 'open' for did in bound_doors if did in state.doors)
+                    and all(state.portal_sets[pid].status == 'active' for pid in bound_portals if pid in state.portal_sets)
+                )
+                status = 'done' if (trec.status == 'on' or all_unlocked) else 'pending'
+            else:
+                status = 'pending'
+        else:
+            status = 'pending'
+        steps.append({
+            'order': item['order'],
+            'zone': item['zone'],
+            'kind': item['kind'],
+            'id': item['id'],
+            'label': item['label'],
+            'category': item['category'],
+            'position': item['position'],
+            'status': status,
+            'segments': item['segments'],
+        })
+    return {'zone_count': base['zone_count'], 'steps': steps}
+
+
+def compute_destination_preview_path(
+    world: ChapterWorld,
+    state: Optional[WorldState],
+    obs: FrameObservation,
+    action: Optional[PlannedAction],
+) -> Optional[NavPath]:
+    """为绕行解封动作或定点侦察动作计算后续目的地预览路径（模拟对应机关已解封）。"""
+    if action is None or state is None or action.kind in ('done', 'none'):
+        return None
+    avoid_pts = state.alive_ex_positions()
+    avoid_rad = state.ex_avoid_radius(EX_AVOID_RADIUS)
+
+    # 1. 绕行踩机关：从机关位置出发，模拟该机关解封光幕/电梯后前往受阻目的地
+    if action.destination_xyz is not None and action.target_xyz is not None and action.destination_label != action.label:
+        unlock_doors = set(world.doors_by_trigger.get(action.target_id, ()))
+        unlock_portals = set(world.portals_by_trigger.get(action.target_id, ()))
+        if action.blocking_door_id:
+            if action.blocking_door_id in world.door_by_id:
+                unlock_doors.add(action.blocking_door_id)
+            elif action.blocking_door_id in world.portal_set_by_id:
+                unlock_portals.add(action.blocking_door_id)
+        sim_closed = [d for d in state.blocking_doors() if d.id not in unlock_doors]
+        sim_portals = list(state.active_portal_sets())
+        active_ids = {ps.id for ps in sim_portals}
+        for pid in unlock_portals:
+            if pid not in active_ids and pid in world.portal_set_by_id:
+                sim_portals.append(world.portal_set_by_id[pid])
+        path = world.navmesh.find_path(
+            action.target_xyz,
+            action.destination_xyz,
+            closed_doors=sim_closed,
+            portal_pairs=sim_portals,
+            avoid_points=avoid_pts,
+            avoid_radius=avoid_rad,
+            simplify=True,
+        )
+        if path is None:
+            path = world.navmesh.find_path(
+                action.target_xyz,
+                action.destination_xyz,
+                closed_doors=(),
+                portal_pairs=state.all_effective_portal_sets(),
+                simplify=True,
+            )
+        return path
+
+    # 2. 定点侦察（仅展开小地图扫描，小队尚未出发）：展示从当前小队通往侦察目标的道路预览
+    if action.kind == 'scout' and action.target_xyz is not None and obs.squad_xyz is not None:
+        path = world.navmesh.find_path(
+            obs.squad_xyz,
+            action.target_xyz,
+            closed_doors=state.blocking_doors(),
+            portal_pairs=state.active_portal_sets(),
+            avoid_points=avoid_pts,
+            avoid_radius=avoid_rad,
+            simplify=True,
+        )
+        if path is None:
+            path = world.navmesh.find_path(
+                obs.squad_xyz,
+                action.target_xyz,
+                closed_doors=(),
+                portal_pairs=state.all_effective_portal_sets(),
+                simplify=True,
+            )
+        return path
+    return None
+
+
 def build_webui_snapshot(
     world: ChapterWorld,
     obs: FrameObservation,
     state: Optional[WorldState] = None,
     action: Optional[PlannedAction] = None,
+    destination_path: Optional[NavPath] = None,
 ) -> dict:
     """将 3D 观测、状态机与规划路径投影到本章正射画布，生成 WebUI 监控快照。"""
     canvas = get_chapter_canvas(world.chapter)
@@ -103,7 +434,7 @@ def build_webui_snapshot(
             'mode': obs.minimap_mode,
         }
 
-    # 静态真值设施（机关与传送门直接从游戏解包数据投影）
+    # 静态真值设施（机关与传送门直接从游戏解包数据投影；若存在运行态则同步动态翻转方向与锁定态）
     ann_points = [
         {'id': t.id, 'label': t.game_object, 'category': 'ground_mechanism', 'position': list(w2c(t.pos))}
         for t in world.triggers
@@ -111,15 +442,19 @@ def build_webui_snapshot(
         {'id': p.id, 'label': p.game_object, 'category': 'ground_elevator', 'position': list(w2c(p.pos))}
         for p in world.portals
     ]
-    ann_transfers = [
-        {
+    ann_transfers = []
+    for ps in world.portal_sets:
+        rec = state.portal_sets.get(ps.id) if state is not None else None
+        eff = ps.flipped() if (rec is not None and rec.reversed) else ps
+        ann_transfers.append({
             'id': ps.game_object,
-            'entry': list(w2c(ps.enter_pos)),
-            'exit': list(w2c(ps.exit_pos)),
-            'directed': ps.directed,
-        }
-        for ps in world.portal_sets
-    ]
+            'entry': list(w2c(eff.enter_pos)),
+            'exit': list(w2c(eff.exit_pos)),
+            'directed': eff.directed,
+            'status': rec.status if rec is not None else 'active',
+        })
+
+    chapter_route = _build_chapter_route_snapshot(world, state, action)
 
     snapshot = {
         'chapter': world.chapter,
@@ -131,6 +466,7 @@ def build_webui_snapshot(
         'squad': squad_2d,
         'enemies': enemies_2d,
         'annotations': {'points': ann_points, 'transfers': ann_transfers},
+        'chapter_route': chapter_route,
     }
 
     if state is not None:
@@ -180,16 +516,46 @@ def build_webui_snapshot(
                 'position': list(w2c(action.target_xyz)),
             }
             memory['goal'] = goal_dict
-            memory['route_goal'] = goal_dict
-            if action.path is not None and len(action.path.points) >= 2:
-                pts_2d = [list(w2c(p)) for p in action.path.points]
-                memory['routes'] = {
-                    'execution': {
-                        'target_id': action.label,
-                        'points': pts_2d,
-                        'distance': action.path.distance,
-                    }
+
+            has_separate_dest = (
+                action.destination_xyz is not None
+                and action.destination_label is not None
+                and action.destination_label != action.label
+            )
+            if has_separate_dest:
+                dest_goal = {
+                    'kind': action.destination_kind or 'enemy',
+                    'id': action.destination_label,
+                    'enemy_kind': action.destination_enemy_kind,
+                    'reason_text': label(GOAL_REASONS, action.reason),
+                    'position': list(w2c(action.destination_xyz)),
                 }
+                memory['route_goal'] = dest_goal
+            else:
+                memory['route_goal'] = goal_dict
+
+            routes_payload: Dict[str, object] = {}
+            if action.path is not None and len(action.path.points) >= 2:
+                trimmed_segs, rem_dist = _trim_nav_path_to_squad(action.path, obs.squad_xyz)
+                exec_route = _serialize_route_segments(w2c, action.label, trimmed_segs, rem_dist)
+                if exec_route is not None:
+                    routes_payload['execution'] = exec_route
+
+            dest_nav = destination_path
+            if dest_nav is None and (has_separate_dest or action.kind == 'scout'):
+                dest_nav = compute_destination_preview_path(world, state, obs, action)
+            if dest_nav is not None and len(dest_nav.points) >= 2:
+                dest_tid = action.destination_label if has_separate_dest else action.label
+                if action.kind == 'scout' and not has_separate_dest:
+                    dest_segs, dest_dist = _trim_nav_path_to_squad(dest_nav, obs.squad_xyz)
+                else:
+                    dest_segs, dest_dist = list(dest_nav.segments), float(dest_nav.distance)
+                dest_route = _serialize_route_segments(w2c, str(dest_tid), dest_segs, dest_dist)
+                if dest_route is not None:
+                    routes_payload['destination'] = dest_route
+
+            if routes_payload:
+                memory['routes'] = routes_payload
         snapshot['memory'] = memory
     return {'campaign': snapshot}
 
@@ -232,6 +598,8 @@ class CampaignSession(CampaignBattleActions):
         self._stuck_clear_at = time.monotonic() + STUCK_REFRESH_SECONDS
         self.last_obs: Optional[FrameObservation] = None
         self.last_action: Optional[PlannedAction] = None
+        self._last_dest_action_id: Optional[int] = None
+        self._last_dest_path: Optional[NavPath] = None
         self.navigator = Navigator(self)
         self.planner = GoalPlanner(state, purpose=purpose)
 
@@ -380,11 +748,25 @@ class CampaignSession(CampaignBattleActions):
             self.publish_webui(obs, self.last_action)
         return changes
 
+    def clear_active_action(self):
+        """清空已完成或失效的当前动作与目的地预览缓存，防止转场/战后界面闪回旧路线。"""
+        self.last_action = None
+        self._last_dest_action_id = None
+        self._last_dest_path = None
+
     def publish_webui(self, obs: FrameObservation, action: Optional[PlannedAction] = None):
-        source = build_webui_snapshot(self.world, obs, self.state, action)
+        dest_path = None
+        if action is not None:
+            aid = id(action)
+            if self._last_dest_action_id != aid:
+                self._last_dest_action_id = aid
+                self._last_dest_path = compute_destination_preview_path(self.world, self.state, obs, action)
+            dest_path = self._last_dest_path
+        source = build_webui_snapshot(self.world, obs, self.state, action, destination_path=dest_path)
         publish_preview_frame(self.owner.device.image, interval=0, source=source)
 
     def relocalize_after_transition(self) -> FrameObservation:
+        self.clear_active_action()
         obs = ensure_localized_frame(self, settle_timeout=2.5)
         if obs is not None and obs.accepted:
             self.merge_observation(obs)
@@ -521,5 +903,6 @@ class CampaignSession(CampaignBattleActions):
                 and obs.field_camera is not None
                 and (time.time() - obs.captured_at) <= 3.0
             )
+            self.clear_active_action()
 
         return 'stalled'

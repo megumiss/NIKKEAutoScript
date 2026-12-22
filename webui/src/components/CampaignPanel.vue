@@ -4,7 +4,7 @@ import { api } from '../api/client'
 import { t, uiLanguage } from '../i18n'
 import { useInstancesStore } from '../stores/instances'
 import CampaignMarker from './CampaignMarker.vue'
-import CampaignMap, { type Block, type Enemy, type Goal, type MapAnnotations, type MechanismState, type Point, type PlannedRoutes, type RememberedEnemy } from './CampaignMap.vue'
+import CampaignMap, { type Block, type ChapterRouteData, type Enemy, type Goal, type MapAnnotations, type MechanismState, type Point, type PlannedRoutes, type RememberedEnemy } from './CampaignMap.vue'
 
 const props = defineProps<{ name: string }>()
 type Snapshot = {
@@ -14,6 +14,7 @@ type Snapshot = {
   localization: string; squad: Point | null; enemies: Enemy[]
   barriers?: { state: string; map: Point }[]; blocks?: Block[]
   annotations?: MapAnnotations | null
+  chapter_route?: ChapterRouteData | null
   memory?: { tick: number; enemy_confirmation?: string; enemies: RememberedEnemy[]; blocks: Block[]; goal?: Goal; route_goal?: Goal | null; routes?: PlannedRoutes;
     mechanisms?: { id: string; state: string; completed: boolean }[] }
 }
@@ -32,6 +33,15 @@ const mapBlocks = computed(() => snapshot.value?.memory?.blocks ?? snapshot.valu
 const goal = computed(() => snapshot.value?.memory?.goal ?? null)
 const routes = computed(() => snapshot.value?.memory?.routes ?? {})
 const routeGoal = computed(() => snapshot.value?.memory?.route_goal ?? null)
+const chapterRoute = computed(() => snapshot.value?.chapter_route ?? null)
+const hasDistinctRouteGoal = computed(() => Boolean(routeGoal.value && (!goal.value || routeGoal.value.id !== goal.value.id)))
+const targetEntries = computed(() => {
+  const entries: Array<{ title: string; value: Goal | null }> = [{ title: '执行目标', value: goal.value }]
+  if (hasDistinctRouteGoal.value) {
+    entries.unshift({ title: '路程目标', value: routeGoal.value })
+  }
+  return entries
+})
 const mechanismStates = computed<Record<string, MechanismState>>(() => Object.fromEntries(
   (snapshot.value?.memory?.mechanisms ?? []).map(item => [item.id, item.completed || item.state === 'on' ? 'on' : item.state === 'off' ? 'off' : 'unknown']),
 ))
@@ -75,10 +85,10 @@ onBeforeUnmount(() => { generation++ })
     <div v-else class="campaign-content">
       <section class="chapter-map-section">
         <div class="section-heading"><b>{{ t('章节地图') }}</b><span>{{ mapBlocks.length ? `${mapBlocks.length} ${t('处道路封锁')}` : t('普通 / 困难共用底图') }}</span></div>
-        <CampaignMap v-if="snapshot.map && !mapError" :image="mapUrl" :size="snapshot.map.size" :squad="snapshot.squad" :enemies="snapshot.enemies" :remembered="remembered" :confirmation-aware="snapshot.memory?.enemy_confirmation === 'current_turn'" :blocks="mapBlocks" :goal="goal" :route-goal="routeGoal" :routes="routes" :annotations="annotations" :mechanism-states="mechanismStates" :label="t('章节地图')" @error="mapError = true" />
+        <CampaignMap v-if="snapshot.map && !mapError" :image="mapUrl" :size="snapshot.map.size" :squad="snapshot.squad" :enemies="snapshot.enemies" :remembered="remembered" :confirmation-aware="snapshot.memory?.enemy_confirmation === 'current_turn'" :blocks="mapBlocks" :goal="goal" :route-goal="routeGoal" :routes="routes" :chapter-route="chapterRoute" :annotations="annotations" :mechanism-states="mechanismStates" :interactive="true" :label="t('章节地图')" @error="mapError = true" />
         <div v-else class="campaign-empty">{{ t('章节底图不可用') }}</div>
         <div v-if="snapshot.memory" class="target-details">
-          <div v-for="entry in [{ title: '路程目标', value: routeGoal }, { title: '执行目标', value: goal }]" :key="entry.title" class="target-row">
+          <div v-for="entry in targetEntries" :key="entry.title" class="target-row">
             <b>{{ t(entry.title) }}</b>
             <template v-if="entry.value"><span>{{ entry.value.enemy_kind === 'boss' ? 'Boss' : t(goalKinds[entry.value.kind] || entry.value.kind) }} · {{ entry.value.id }} · {{ format(entry.value.position) }}</span><small v-if="entry.value.reason_text">{{ t(entry.value.reason_text) }}</small></template>
             <span v-else>—</span>
@@ -91,13 +101,14 @@ onBeforeUnmount(() => { generation++ })
             <span><CampaignMarker kind="ex" :size="16" />EX</span>
             <span><CampaignMarker kind="boss" :size="16" />Boss</span>
             <span v-if="enemyHints.length"><CampaignMarker kind="hint" :size="16" />{{ t('历史敌人线索') }} {{ enemyHints.length }}</span>
-            <span v-if="goal"><CampaignMarker kind="execution" :size="16" />{{ t('执行目标') }}</span>
-            <span v-if="routeGoal"><CampaignMarker kind="destination" :size="16" />{{ t('路程目标') }}</span>
+            <span v-if="goal"><CampaignMarker :kind="goal.kind === 'scout' ? 'scout' : 'execution'" :size="16" />{{ t(goal.kind === 'scout' ? '定点侦察' : '执行目标') }}</span>
+            <span v-if="hasDistinctRouteGoal"><CampaignMarker kind="destination" :size="16" />{{ t('路程目标') }}</span>
             <span v-if="mapBlocks.length"><CampaignMarker kind="barrier" :size="16" />{{ t('道路封锁') }}</span>
           </div>
-          <div v-if="routes.execution || routes.destination" class="legend route-legend">
-            <span v-if="routes.execution" class="gold">━ {{ t('本段路线') }} · {{ routes.execution.distance.toFixed(1) }} {{ t('世界单位') }}</span>
-            <span v-if="routes.destination" class="purple">┄ {{ t('目的地路线') }} · {{ routes.destination.distance.toFixed(1) }} {{ t('世界单位') }}</span>
+          <div v-if="routes.execution || routes.destination || chapterRoute?.steps?.length" class="legend route-legend">
+            <span v-if="routes.execution" class="gold">━ {{ t('本段路线') }} · {{ routes.execution.distance.toFixed(1) }} {{ t('世界单位') }}<template v-if="routes.execution.uses_portal"> · {{ t('经传送门') }}</template></span>
+            <span v-if="routes.destination" class="purple">┄ {{ t('目的地路线') }} · {{ routes.destination.distance.toFixed(1) }} {{ t('世界单位') }}<template v-if="routes.destination.uses_portal"> · {{ t('经传送门') }}</template></span>
+            <span v-if="chapterRoute?.steps?.length" class="cyan">┈ {{ t('全章路线') }} ({{ chapterRoute.steps.length }})</span>
           </div>
           <div v-if="annotations" class="legend annotation-legend marker-legend">
             <span v-if="mechanisms.length"><CampaignMarker kind="mechanism" state="off" :size="16" />{{ t('未开启') }}</span>
@@ -162,7 +173,7 @@ h3 { margin:0 0 5px; font-size:16px; }
 .chapter-map-section,.observations { padding:18px; min-width:0; }
 .chapter-map-section { border-right:1px solid var(--border); }
 .section-heading { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px; font-size:13px; }
-.minimap { max-height:240px; }
+.minimap { --map-max-height:240px; max-height:240px; }
 .marker-legend > span { display:inline-flex; align-items:center; gap:6px; }
 .map-legend { border:1px solid var(--border); border-radius:8px; padding:10px 14px; margin-top:12px; display:flex; flex-direction:column; gap:9px; }
 .map-legend .map-note { margin:0; }

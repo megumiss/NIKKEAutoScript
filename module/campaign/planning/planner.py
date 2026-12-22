@@ -30,7 +30,11 @@ NEARBY_ENEMY_OVERRIDE_DIST = 12.0
 
 @dataclass(frozen=True)
 class PlannedAction:
-    """规划器输出的下一可执行 3D 动作目标。"""
+    """规划器输出的下一可执行 3D 动作目标。
+
+    当本次动作属于绕行解封（如先踩地面机关再前往受阻关卡/收集品）时，destination_* 字段记录
+    解封后的最终路程目的地，供 WebUI 区分绘制本段执行路线与后续目的地路线。
+    """
 
     kind: str                       # 'enemy' | 'trigger' | 'collectible' | 'scout' | 'advance' | 'done' | 'none'
     target_id: str
@@ -41,6 +45,11 @@ class PlannedAction:
     enemy_kind: Optional[str] = None
     blocking_door_id: Optional[str] = None
     stage_id: Optional[int] = None
+    destination_kind: Optional[str] = None
+    destination_id: Optional[str] = None
+    destination_label: Optional[str] = None
+    destination_xyz: Optional[Tuple[float, float, float]] = None
+    destination_enemy_kind: Optional[str] = None
 
 
 class GoalPlanner:
@@ -111,6 +120,11 @@ class GoalPlanner:
         goal_xyz: Sequence[float],
         reason_prefix: str,
         tried_triggers: Optional[set] = None,
+        *,
+        dest_kind: Optional[str] = None,
+        dest_id: Optional[str] = None,
+        dest_label: Optional[str] = None,
+        dest_enemy_kind: Optional[str] = None,
     ) -> Optional[PlannedAction]:
         """目标被关闭光幕门或未通电电梯阻断时，统一反查其绑定机关并规划直接去踩。"""
         closed_doors = self.state.blocking_doors()
@@ -132,6 +146,7 @@ class GoalPlanner:
             for ps in culprit_portals
         ]
 
+        dest_xyz = tuple(float(v) for v in goal_xyz) if dest_label is not None else None
         for fac_id, fac_name, bind_tids, allow_repeat in facilities:
             for tid in bind_tids:
                 if tried_triggers is not None and tid in tried_triggers:
@@ -155,6 +170,11 @@ class GoalPlanner:
                         path=path,
                         reason=f'{reason_prefix}_unlock_{fac_name}',
                         blocking_door_id=fac_id,
+                        destination_kind=dest_kind,
+                        destination_id=dest_id,
+                        destination_label=dest_label,
+                        destination_xyz=dest_xyz,
+                        destination_enemy_kind=dest_enemy_kind,
                     )
                 if tried_triggers is not None:
                     tried_triggers.add(tid)
@@ -221,6 +241,18 @@ class GoalPlanner:
                 continue
 
             primary_fac = (door_ids[0] if door_ids else (portal_ids[0] if portal_ids else None))
+            dest_stage = best_enemy[4] if best_enemy is not None else None
+            dest_kwargs = (
+                dict(
+                    destination_kind='enemy',
+                    destination_id=str(dest_stage.stage_id),
+                    destination_label=dest_stage.game_object,
+                    destination_xyz=dest_stage.pos,
+                    destination_enemy_kind=dest_stage.category_name,
+                )
+                if dest_stage is not None
+                else {}
+            )
 
             # 条件 1：下一敌人处于该机关解锁后的更高分区，且该机关的门或电梯仍未解锁 -> 必须先踩
             if step.blocks_main and best_enemy is not None and best_zone > step.zone:
@@ -232,6 +264,7 @@ class GoalPlanner:
                     path=tpath,
                     reason='route_unlock_blocked_zone',
                     blocking_door_id=primary_fac,
+                    **dest_kwargs,
                 )
 
             # 条件 2：严格按静态路线顺序在下一敌人之前踩踏本分区机关（不靠硬编码距离阈值过滤）
@@ -263,6 +296,7 @@ class GoalPlanner:
                     path=tpath,
                     reason='route_scheduled_trigger',
                     blocking_door_id=primary_fac,
+                    **dest_kwargs,
                 )
 
             # 条件 3：无可达敌人且精确反查失败时的兜底，踩下当前分区对应主线解封机关
@@ -275,6 +309,7 @@ class GoalPlanner:
                     path=tpath,
                     reason='route_unlock_blocked_zone',
                     blocking_door_id=primary_fac,
+                    **dest_kwargs,
                 )
         return None
 
@@ -413,7 +448,16 @@ class GoalPlanner:
             # 统一反查真正阻断该敌人的关闭门或未通电电梯并去踩绑定机关（去重已失败/不可达机关）
             tried_triggers: set = set()
             for st in blocked:
-                unlock = self._plan_unlock_for_blocked(squad_xyz, st.pos, 'enemy', tried_triggers=tried_triggers)
+                unlock = self._plan_unlock_for_blocked(
+                    squad_xyz,
+                    st.pos,
+                    'enemy',
+                    tried_triggers=tried_triggers,
+                    dest_kind='enemy',
+                    dest_id=str(st.stage_id),
+                    dest_label=st.game_object,
+                    dest_enemy_kind=st.category_name,
+                )
                 if unlock is not None:
                     return unlock
 
@@ -452,7 +496,14 @@ class GoalPlanner:
                     reason='advance_toward_unobserved_stage',
                     stage_id=scout.stage_id,
                 )
-            unlock = self._plan_unlock_for_blocked(squad_xyz, scout.world_xyz, 'advance')
+            unlock = self._plan_unlock_for_blocked(
+                squad_xyz,
+                scout.world_xyz,
+                'advance',
+                dest_kind='advance',
+                dest_id=f'advance_{scout.stage_id}',
+                dest_label=scout.label,
+            )
             if unlock is not None:
                 return unlock
 
@@ -514,7 +565,15 @@ class GoalPlanner:
 
         tried_triggers: set = set()
         for it in blocked:
-            unlock = self._plan_unlock_for_blocked(squad_xyz, it.pos, 'collectible', tried_triggers=tried_triggers)
+            unlock = self._plan_unlock_for_blocked(
+                squad_xyz,
+                it.pos,
+                'collectible',
+                tried_triggers=tried_triggers,
+                dest_kind='collectible',
+                dest_id=it.id,
+                dest_label=it.game_object,
+            )
             if unlock is not None:
                 return unlock
 

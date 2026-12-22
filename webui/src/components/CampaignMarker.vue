@@ -1,5 +1,5 @@
 <script setup lang="ts">
-export type MarkerKind = 'enemy' | 'boss' | 'ex' | 'mechanism' | 'elevator' | 'execution' | 'destination' | 'squad' | 'barrier' | 'hint'
+export type MarkerKind = 'enemy' | 'boss' | 'ex' | 'mechanism' | 'elevator' | 'execution' | 'destination' | 'scout' | 'squad' | 'barrier' | 'hint'
 withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(), { state: 'visible', size: 22 })
 </script>
 
@@ -32,8 +32,19 @@ withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(),
       <path class="body-line" d="M -12 -5 L 0 -13 L 12 -5 V 5 L 0 13 L -12 5 Z" />
       <path class="body-line" d="M -4 7 V -7 M -8 -3 L -4 -7 L 0 -3 M 4 -7 V 7 M 0 3 L 4 7 L 8 3" />
     </template>
-    <circle v-else-if="kind === 'execution'" class="target-ring" r="12" />
-    <circle v-else-if="kind === 'destination'" class="target-ring" r="12" />
+    <template v-else-if="kind === 'execution'">
+      <circle class="target-ring execution-ring" r="11.5" />
+      <path class="target-ticks" d="M 0 -15 V -10.5 M 0 10.5 V 15 M -15 0 H -10.5 M 10.5 0 H 15" />
+    </template>
+    <template v-else-if="kind === 'destination'">
+      <circle class="target-ring destination-ring" r="12" />
+      <path class="target-ticks" d="M -9 -9 L -6 -6 M 9 -9 L 6 -6 M -9 9 L -6 6 M 9 9 L 6 6" />
+    </template>
+    <template v-else-if="kind === 'scout'">
+      <circle class="target-ring scout-ring" r="11" />
+      <circle class="body-fill" r="2.2" />
+      <path class="target-ticks" d="M 0 -14.5 V -9 M 0 9 V 14.5 M -14.5 0 H -9 M 9 0 H 14.5" />
+    </template>
     <path v-else-if="kind === 'squad'" class="body-fill" d="M 0 -11 L 9 9 L 0 4.5 L -9 9 Z" />
     <template v-else>
       <path class="barrier-line" d="M -11 0 H 11" />
@@ -43,15 +54,19 @@ withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(),
 </template>
 
 <style scoped>
-.campaign-marker { display:inline-block; flex:none; vertical-align:middle; overflow:visible; color:#ff718e; filter:drop-shadow(0 0 1.2px rgba(8,14,20,.85)); }
+.campaign-marker { display:inline-block; flex:none; vertical-align:middle; overflow:visible; color:#ff718e; filter:drop-shadow(0 0 1.4px rgba(8,14,20,.9)); }
 .campaign-marker.destination { color:#c998ff; }
+.campaign-marker.scout { color:#64e5ff; }
 .campaign-marker.mechanism { color:#a6b5c4; }.campaign-marker.mechanism.off { color:#ffd166; }
 .campaign-marker.mechanism.on { color:#64df9b; }.campaign-marker.elevator { color:#64e5ff; }
 .campaign-marker.squad { color:#eaf6ff; }.campaign-marker.execution { color:#ffd166; }
 .body-fill { fill:currentColor; stroke:none; }
 .body-hole { fill:#101b27; stroke:none; }
-.body-line,.status-glyph,.target-ring { fill:none; stroke:currentColor; stroke-width:1.8px; stroke-linejoin:round; stroke-linecap:round; vector-effect:non-scaling-stroke; }
-.target-ring { stroke-width:2.2px; }
+.body-line,.status-glyph,.target-ring,.target-ticks { fill:none; stroke:currentColor; stroke-width:1.8px; stroke-linejoin:round; stroke-linecap:round; vector-effect:non-scaling-stroke; }
+.target-ring { stroke-width:2.1px; }
+.destination-ring { stroke-dasharray:4.5 3.5; }
+.scout-ring { stroke-dasharray:3 3; }
+.target-ticks { stroke-width:1.6px; opacity:.9; }
 .barrier-line { fill:none; stroke:currentColor; stroke-width:3.5px; stroke-linecap:round; vector-effect:non-scaling-stroke; }
 .status-badge { fill:#1e2c39; stroke:currentColor; stroke-width:1px; vector-effect:non-scaling-stroke; }
 .status-glyph { stroke-width:1.3px; }
