@@ -6,12 +6,119 @@
 """
 
 import time
-from typing import Optional
+from typing import Optional, Sequence, Tuple
 
-from module.campaign.vision.frame import crop_panel, extract_road_and_valid, minimap_state
+import numpy as np
+
+from module.campaign.navigation.camera_pan import _choose_pan_endpoints
+from module.campaign.vision.camera import ARROW_GROUND_OFFSET_PX
+from module.campaign.vision.frame import CLIENT_H, CLIENT_W, crop_panel, extract_road_and_valid, minimap_state
 from module.campaign.vision.localizer import COMPACT_MIN_ROAD_PIXELS
 from module.campaign.vision.observer import FrameObservation
 from module.logger import logger
+
+# 镜头因过场（EX 开启、开门、Boss 刷新等）偏离小队时，单轮恢复允许的最大拖回次数
+MAX_RECENTER_PANS = 5
+# 拖回主镜头时，镜头中心已接近预期小队坐标却仍未见小队时的提前停止半径（世界单位）
+RECENTER_TARGET_TOL = 5.0
+
+
+def _squad_arrow_center(obs: FrameObservation) -> Optional[Tuple[float, float]]:
+    """从主场景检测结果中提取置信度最高的小队头顶箭头中心像素坐标。"""
+    best = None
+    for det in obs.scene_detections:
+        if 'squad_arrow' in det.label and (best is None or det.confidence > best.confidence):
+            best = det
+    return (float(best.cx), float(best.cy)) if best is not None else None
+
+
+def _recenter_camera_to_squad(
+    session,
+    obs: FrameObservation,
+    target_xyz: Optional[Sequence[float]] = None,
+    max_pans: int = MAX_RECENTER_PANS,
+) -> FrameObservation:
+    """当紧凑小地图定位已通过但小队落在视野外（如 EX/开门过场自动聚焦）时，拖回主镜头找回小队。
+
+    优先按已知 3D 小队坐标 target_xyz 用 3D 解析雅可比拖屏回正；若尚无历史小队坐标但主画面
+    可见小队头顶箭头，则按屏幕方向把箭头拖回画面中央。NIKKE 拖动主场景会同步带动小地图回正，
+    且不触发小队移动。
+    """
+    cur_obs = obs
+    pan = getattr(getattr(session, 'navigator', None), 'pan', None)
+    if pan is None:
+        return cur_obs
+
+    for step in range(1, max_pans + 1):
+        if cur_obs.accepted and cur_obs.squad_xyz is not None:
+            return cur_obs
+        if not cur_obs.accepted or cur_obs.field_camera is None or cur_obs.localization is None:
+            return cur_obs
+
+        arrow_uv = _squad_arrow_center(cur_obs)
+        squad_foot = (
+            cur_obs.squad_screen_foot
+            if cur_obs.squad_screen_foot is not None
+            else ((arrow_uv[0], arrow_uv[1] + ARROW_GROUND_OFFSET_PX) if arrow_uv is not None else None)
+        )
+        cur_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
+        cur_cam_xz = np.asarray(cur_obs.field_camera.target_xz, dtype=np.float64)
+
+        use_target = target_xyz is not None and float(
+            np.hypot(float(target_xyz[0]) - cur_cam_xz[0], float(target_xyz[2]) - cur_cam_xz[1])
+        ) > RECENTER_TARGET_TOL
+
+        if use_target:
+            p1, p2, exp_dcam = pan.compute_scene_drag(
+                cur_obs.field_camera, target_xyz, squad_foot=squad_foot
+            )
+            expected_root = (
+                float(cur_root[0] + exp_dcam[0]),
+                float(cur_root[1]),
+                float(cur_root[2] + exp_dcam[1]),
+            )
+            expected_cam_xz = (float(cur_cam_xz[0] + exp_dcam[0]), float(cur_cam_xz[1] + exp_dcam[1]))
+            hint_desc = f'目标小队 3D {np.round(target_xyz, 1).tolist()}'
+        elif arrow_uv is not None:
+            drag_px = np.array(
+                [CLIENT_W * 0.5 - arrow_uv[0], CLIENT_H * 0.5 - arrow_uv[1]],
+                dtype=np.float64,
+            ) / max(float(pan.pan_gain), 0.25)
+            p1, p2 = _choose_pan_endpoints(drag_px, squad_foot=squad_foot)
+            expected_root = None
+            expected_cam_xz = None
+            hint_desc = f'主场景小队箭头 ({arrow_uv[0]:.0f}, {arrow_uv[1]:.0f})'
+        else:
+            return cur_obs
+
+        logger.info(
+            f'小地图定位成功但小队不在视野内，执行镜头回正拖屏（第 {step}/{max_pans} 次，依据 {hint_desc}）：'
+            f'{p1} -> {p2}'
+        )
+        session.drag_client(p1, p2, speed=1.2)
+        session.pause(0.75)
+        field = session.capture_field()
+        session.raise_if_nonfield(field)
+        new_obs = session.observe(
+            field,
+            use_warm_start=True,
+            expected_root=expected_root,
+            expected_camera_xz=expected_cam_xz,
+        )
+        if not new_obs.accepted:
+            # 预期平移可能被地图边界截断，丢弃 warm-start 再做一次全局定位
+            new_obs = session.observe(field, use_warm_start=False)
+        if new_obs.accepted:
+            session.merge_observation(new_obs)
+            cur_obs = new_obs
+            if cur_obs.squad_xyz is not None:
+                logger.info(f'镜头回正成功，已重新找回小队 3D {np.round(cur_obs.squad_xyz, 1).tolist()}。')
+                return cur_obs
+            # 若拖屏几乎未产生位移（仍在播聚焦过场或抵边），稍等片刻再试下一次
+            new_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
+            if float(np.linalg.norm(new_root[[0, 2]] - cur_root[[0, 2]])) < 1.0:
+                session.pause(0.6)
+    return cur_obs
 
 
 def wait_minimap_settled(session, timeout: float = 3.5) -> None:
@@ -40,7 +147,11 @@ def wait_minimap_settled(session, timeout: float = 3.5) -> None:
 def ensure_localized_frame(session, initial_obs: Optional[FrameObservation] = None) -> Optional[FrameObservation]:
     """确保获得一帧 accepted 且包含小队 3D 坐标的紧凑态观测。
 
-    顺序：复用已通过帧 -> 紧凑态等待稳态并全局定位 -> 展开大地图回正定位再收起复测。
+    顺序：
+    1. 复用已通过且包含小队的紧凑帧；
+    2. 紧凑态等待稳态并全局定位；
+    3. 若定位成功但小队不在视野内（如 EX/开门/Boss 刷新触发游戏视角自动聚焦），直接拖回主镜头找回小队；
+    4. 若定位未通过或拖回仍未找到小队，展开大地图获取 5× 视野定位/搜寻小队坐标后再收起并拖回。
     """
     if initial_obs is not None and initial_obs.accepted and initial_obs.squad_xyz is not None and initial_obs.minimap_mode == 'compact':
         return initial_obs
@@ -54,9 +165,16 @@ def ensure_localized_frame(session, initial_obs: Optional[FrameObservation] = No
     if obs.accepted and obs.squad_xyz is not None:
         return obs
 
-    # 紧凑面板视野不足或仍在边缘时，展开大地图获取 5× 面积道路证据确认位置后再收起
-    logger.info('紧凑小地图首帧未通过接受线，展开大地图回正并执行 3D 重定位。')
+    last_squad = getattr(getattr(session, 'state', None), 'last_squad_xyz', None)
+    if obs.accepted and obs.squad_xyz is None:
+        obs = _recenter_camera_to_squad(session, obs, target_xyz=last_squad)
+        if obs.accepted and obs.squad_xyz is not None:
+            return obs
+
+    # 紧凑面板视野不足或拖回仍未见小队时，展开大地图获取 5× 面积道路证据并搜索小队位置后再收起
+    logger.info('紧凑小地图未能确认小队位置，展开大地图执行 3D 重定位与视野排查。')
     session.win.reset_minimap(expanded=True, reset=True)
+    obs_exp: Optional[FrameObservation] = None
     try:
         field_exp = session.capture_field()
         obs_exp = session.observe(field_exp, use_warm_start=False)
@@ -68,6 +186,19 @@ def ensure_localized_frame(session, initial_obs: Optional[FrameObservation] = No
     wait_minimap_settled(session, timeout=2.0)
     field_c = session.capture_field()
     obs_c = session.observe(field_c, use_warm_start=False)
+    if obs_c.accepted and obs_c.squad_xyz is not None:
+        return obs_c
+
+    squad_hint = (
+        obs_exp.squad_xyz
+        if (obs_exp is not None and obs_exp.squad_xyz is not None)
+        else last_squad
+    )
+    if obs_c.accepted and obs_c.squad_xyz is None:
+        obs_c = _recenter_camera_to_squad(session, obs_c, target_xyz=squad_hint)
+        if obs_c.accepted and obs_c.squad_xyz is not None:
+            return obs_c
+
     if obs_c.accepted:
         return obs_c
-    return obs_exp if obs_exp.accepted else obs_c
+    return obs_exp if (obs_exp is not None and obs_exp.accepted) else obs_c
