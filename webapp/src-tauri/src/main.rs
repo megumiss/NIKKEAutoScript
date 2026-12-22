@@ -458,6 +458,13 @@ fn start_application_inner(
     let output_reporter = reporter.clone();
     let output: backend::LogSink = Arc::new(move |message| output_reporter.output(message));
     let backend = backend::start_and_wait(config, log, output)?;
+    if backend.started_by_shell() {
+        show_native_message(
+            "建议使用无头启动脚本",
+            "当前后端由 nkas.exe 启动，建议使用项目目录下的 start_nkas.bat 启动避免检测（可能没卵用）。",
+            false,
+        );
+    }
     store_backend(app, backend)?;
     desktop_update::cleanup_after_success(&config.root, cleanup_helper);
 

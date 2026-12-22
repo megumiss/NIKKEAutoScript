@@ -53,6 +53,10 @@ impl Backend {
         }
     }
 
+    pub fn started_by_shell(&self) -> bool {
+        self.child.is_some()
+    }
+
     pub fn shutdown(&mut self) {
         #[cfg(windows)]
         if let Some(job) = self.job.take() {

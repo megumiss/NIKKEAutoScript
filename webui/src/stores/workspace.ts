@@ -420,7 +420,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } catch (exception: any) { toast.error = exception.message } finally { serialDevicesBusy.value = false }
   }
   async function startTool() {
-    try { await api.post(`/api/${selectedName.value}/tool/${selectedTask.value}/start`) } catch (exception: any) { toast.error = exception.message }
+    try {
+      await api.post(`/api/${selectedName.value}/tool/${selectedTask.value}/start`)
+      useInstancesStore().recommendHeadlessLauncher()
+    } catch (exception: any) { toast.error = exception.message }
   }
 
   return {

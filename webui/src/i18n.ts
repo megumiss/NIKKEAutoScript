@@ -166,6 +166,8 @@ export const staticLabels: Record<string, Record<string, string>> = {
   '已保存': { 'en-US': 'Saved', 'ja-JP': '保存しました' },
   '知道了': { 'en-US': 'Got it', 'ja-JP': '了解' }, '系统通知': { 'en-US': 'System notice', 'ja-JP': 'システム通知' },
   '管理员权限不足': { 'en-US': 'Administrator privileges required', 'ja-JP': '管理者権限が必要です' },
+  '建议使用无头启动脚本': { 'en-US': 'Headless launcher recommended', 'ja-JP': 'ヘッドレス起動スクリプトを推奨' },
+  '当前后端由 nkas.exe 启动，建议使用项目目录下的 start_nkas.bat 启动避免检测（可能没卵用）。': { 'en-US': 'The backend was started by nkas.exe. Use start_nkas.bat in the project directory instead to avoid detection (it may not help).', 'ja-JP': 'バックエンドは nkas.exe から起動されました。検出を避けるため、プロジェクトフォルダーの start_nkas.bat を使用してください（効果はない可能性があります）。' },
   'PC 客户端需要脚本以管理员权限运行。请退出程序，右键启动程序或快捷方式，在「属性 → 兼容性」中勾选「以管理员身份运行此程序」，然后重新启动。': { 'en-US': 'The PC client requires the script to run with administrator privileges. Exit the program, right-click the launcher or shortcut, tick "Run this program as an administrator" under Properties → Compatibility, then start it again.', 'ja-JP': 'PCクライアントの利用には管理者権限が必要です。プログラムを終了し、起動プログラムまたはショートカットを右クリックして、「プロパティ → 互換性」で「管理者としてこのプログラムを実行する」にチェックを入れてから再起動してください。' },
   '公告中心': { 'en-US': 'Announcements', 'ja-JP': 'お知らせ' }, '暂无公告': { 'en-US': 'No announcements', 'ja-JP': 'お知らせはありません' }, '未读': { 'en-US': 'Unread', 'ja-JP': '未読' }, '置顶': { 'en-US': 'Pinned', 'ja-JP': 'ピン留め' }, '我知道了': { 'en-US': 'Got it', 'ja-JP': 'わかりました' },
   '已读': { 'en-US': 'Read', 'ja-JP': '既読' },
