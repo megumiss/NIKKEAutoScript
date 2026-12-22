@@ -432,11 +432,13 @@ class CampaignObserver:
         # 2. 紧凑态主场景观测 + FieldCamera 位姿估计 + 真值正向投屏匹配
         scene_dets = self.detectors.detect_scene(client_bgr)
         anchor_xyz = np.asarray(squad_xyz if squad_xyz is not None else loc.root_xyz, dtype=np.float64)
-        init_cam_xz = (
-            (float(expected_camera_xz[0]), float(expected_camera_xz[1]))
-            if expected_camera_xz is not None
-            else (float(anchor_xyz[0]), float(anchor_xyz[2]))
-        )
+        # 跨屏拖离小队后（squad_xyz 为 None），已确认的 loc.root_xyz 即真实镜头中心，优于纯推算先验防累积漂移
+        if squad_xyz is None and loc.status == 'accepted':
+            init_cam_xz = (float(loc.root_xyz[0]), float(loc.root_xyz[2]))
+        elif expected_camera_xz is not None:
+            init_cam_xz = (float(expected_camera_xz[0]), float(expected_camera_xz[1]))
+        else:
+            init_cam_xz = (float(anchor_xyz[0]), float(anchor_xyz[2]))
         pose0 = self.field_cam.pose_from_target(init_cam_xz, float(anchor_xyz[1]))
 
         anchors: List[Tuple[np.ndarray, np.ndarray]] = []

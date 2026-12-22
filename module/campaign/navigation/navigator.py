@@ -7,13 +7,16 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 from module.campaign.navigation.camera_pan import CameraPan, FIELD_SAFE_BOUNDS, inside_bounds
+from module.campaign.navigation.recovery import ensure_localized_frame
+from module.campaign.planning.planner import EX_AVOID_RADIUS
 from module.campaign.vision import battle
+from module.campaign.vision.frame import is_hud_point
 from module.campaign.vision.observer import FrameObservation
 from module.campaign.world.navmesh import NavPath
 from module.logger import logger
 
-# 单步点击前进的目标距离区间（世界单位）：实测 8~14 世界单位一点击即可稳定直达
-STEP_MAX_WORLD = 14.0
+# 远距直点未产生位移时回退使用的近距中间步长（世界单位）
+STEP_FALLBACK_WORLD = 18.0
 # 到达目标点的 3D 判定半径（世界单位）
 ARRIVAL_TOL_WORLD = 2.6
 # 步进途经普通中间路点的通过半径
@@ -26,6 +29,10 @@ SETTLE_DELTA_WORLD = 0.45
 MIN_CLICK_FROM_SQUAD_PX = 18.0
 # 最多连续无位移步数，超出判定受阻/卡死
 MAX_STALL_STEPS = 3
+# 跨屏拖屏把远距目标拉入视野的最大单次拖屏次数（约可覆盖 120u+）
+MAX_BRING_INTO_VIEW_PANS = 8
+# 镜头抵边无法继续拖屏时允许接受的宽松非 HUD 屏幕边界
+FIELD_CLAMPED_BOUNDS = (60.0, 90.0, 1716.0, 910.0)
 # 步行卡阻时用于判定“是否撞上误以为已开的门”的 3D 搜索半径（世界单位）
 DOOR_STALL_HEAL_RADIUS = 4.5
 
@@ -97,8 +104,51 @@ def _remaining_points(points: Sequence[Tuple[float, float, float]], squad_xyz: n
     return [tuple(float(v) for v in sq)] + list(points[best_seg + 1:])
 
 
+def _segment_clear_of_points(
+    p_start: Sequence[float],
+    p_end: Sequence[float],
+    avoid_points: Sequence[Sequence[float]],
+    clear_radius: float,
+) -> bool:
+    """判断 3D 直线段 p_start -> p_end 是否远离所有避让点（用于决定能否跨屏直点终点而不擦碰 EX）。"""
+    if not avoid_points or clear_radius <= 0.0:
+        return True
+    a = np.asarray(p_start, dtype=np.float64)
+    b = np.asarray(p_end, dtype=np.float64)
+    ab = b - a
+    ab2 = float(np.dot(ab, ab))
+    for ap in avoid_points:
+        p = np.asarray(ap, dtype=np.float64)
+        t = 0.0 if ab2 < 1e-9 else float(np.clip(np.dot(p - a, ab) / ab2, 0.0, 1.0))
+        proj = a + ab * t
+        if float(np.linalg.norm(p - proj)) < clear_radius:
+            return False
+    return True
+
+
+def _pick_direct_target(
+    points: Sequence[Tuple[float, float, float]],
+    squad_xyz: np.ndarray,
+    avoid_points: Sequence[Sequence[float]] = (),
+    avoid_radius: float = 0.0,
+) -> Tuple[float, float, float]:
+    """跨屏直点选点：优先直接以本段终点为点击目标；若直线经过 EX 避让区则沿绕行折线取最远安全拐点。"""
+    if len(points) <= 1:
+        return points[0]
+    goal = points[-1]
+    ex_clear = avoid_radius + 2.5 if avoid_radius > 0.0 else 0.0
+    if _segment_clear_of_points(squad_xyz, goal, avoid_points, ex_clear):
+        return goal
+    # 存在 EX 拦在直连弦线上时，从剩余前方路点由远及近挑选不穿过 EX 避让区的最远绕行点
+    rem_pts = _remaining_points(points, squad_xyz)
+    for cand in reversed(rem_pts[1:]):
+        if _segment_clear_of_points(squad_xyz, cand, avoid_points, ex_clear):
+            return cand
+    return rem_pts[1] if len(rem_pts) > 1 else goal
+
+
 class Navigator:
-    """执行 3D NavPath（含步行段与传送门段）的闭环移动引擎。"""
+    """执行 3D NavPath（先拖屏移动视角再直接点击目标 + 传送门跳转）的闭环移动引擎。"""
 
     def __init__(self, session):
         self.session = session
@@ -111,10 +161,11 @@ class Navigator:
         timeout: float = 6.5,
         stop_on_battle: bool = True,
     ) -> Tuple[str, Optional[FrameObservation]]:
-        """等待小队停止移动并持续观测；若中途触发战斗弹窗或离开野外立即返回。"""
+        """等待小队停止移动并持续观测；支持跨屏直点后相机切回小队的重定位与长距离步行等待。"""
         t0 = time.monotonic()
         last_sq: Optional[np.ndarray] = None
         stable = 0
+        no_squad_polls = 0
         last_obs: Optional[FrameObservation] = None
         warm = expected_root
 
@@ -132,11 +183,21 @@ class Navigator:
             self.session.raise_if_nonfield(field)
 
             obs = self.session.observe(field, expected_root=warm)
+            if not obs.accepted:
+                # 跨屏点击后游戏镜头会从目标切回小队，warm-start 失配时立即全局定位跟上
+                obs = self.session.observe(field, use_warm_start=False)
             last_obs = obs
-            if not obs.accepted or obs.squad_xyz is None:
+            if not obs.accepted:
                 continue
             self.session.merge_observation(obs)
             warm = obs.localization.root_xyz
+            if obs.squad_xyz is None:
+                no_squad_polls += 1
+                # 若镜头一直停在远端且超过 ~3.5s 未见小队进入或切回，提前退出交由调用方回正镜头
+                if no_squad_polls >= 6 and last_sq is None:
+                    return 'offscreen', obs
+                continue
+            no_squad_polls = 0
             sq = np.asarray(obs.squad_xyz, dtype=np.float64)
             if last_sq is not None and float(np.linalg.norm(sq - last_sq)) <= SETTLE_DELTA_WORLD:
                 stable += 1
@@ -147,13 +208,18 @@ class Navigator:
             last_sq = sq
         return 'timeout', last_obs
 
-    def _bring_into_view(self, target_xyz: Sequence[float], obs: FrameObservation, max_pans: int = 3) -> Tuple[Optional[Tuple[float, float]], FrameObservation]:
-        """若目标 3D 坐标落在主画面安全点击区外，用 3D 解析雅可比安全拖屏将其拉入画面。
+    def _bring_into_view(
+        self,
+        target_xyz: Sequence[float],
+        obs: FrameObservation,
+        max_pans: int = MAX_BRING_INTO_VIEW_PANS,
+    ) -> Tuple[Optional[Tuple[float, float]], FrameObservation]:
+        """将目标 3D 坐标通过 3D 解析雅可比安全拖屏移入主画面安全点击区（支持多屏连续拖屏）。
 
-        拖屏后携带 expected_cam_xz 先验观测，避免拖过空白路面无锚点退化为 zero_fit 时镜头回弹至小队坐标而原地空拖。
+        拖屏后透传 expected_root 与 expected_camera_xz，跨屏拖离小队时优先用小地图实测 root_xyz
+        闭环校正镜头位置；若镜头抵达地图边界无法继续移动且目标已落入非 HUD 画面内，直接放行点击。
         """
         cur_obs = obs
-        expected_cam_xz: Optional[Tuple[float, float]] = None
         for _ in range(max_pans + 1):
             if cur_obs.field_camera is None:
                 return None, cur_obs
@@ -167,8 +233,18 @@ class Navigator:
                 cur_obs.field_camera, target_xyz, squad_foot=cur_obs.squad_screen_foot
             )
             prev_xz = np.asarray(cur_obs.field_camera.target_xz, dtype=np.float64)
+            prev_root = (
+                np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
+                if cur_obs.localization is not None and cur_obs.localization.root_xyz is not None
+                else None
+            )
             next_xz = prev_xz + np.asarray(exp_dcam, dtype=np.float64)
             expected_cam_xz = (float(next_xz[0]), float(next_xz[1]))
+            expected_root = (
+                (float(prev_root[0] + exp_dcam[0]), float(prev_root[1]), float(prev_root[2] + exp_dcam[1]))
+                if prev_root is not None
+                else None
+            )
             self.session.drag_client(p1, p2, speed=1.2)
             self.session.pause(0.75)
             field = self.session.capture_field()
@@ -176,17 +252,42 @@ class Navigator:
             new_obs = self.session.observe(
                 field,
                 use_warm_start=True,
+                expected_root=expected_root,
                 expected_camera_xz=expected_cam_xz,
             )
+            if not new_obs.accepted:
+                new_obs = self.session.observe(
+                    field,
+                    use_warm_start=False,
+                    expected_camera_xz=expected_cam_xz,
+                )
             if new_obs.accepted:
                 self.session.merge_observation(new_obs)
+                cam_moved = float('inf')
                 if new_obs.field_camera is not None:
-                    # 仅在真实锚点拟合成功时更新拖屏增益，避免 zero_fit 先验自喂把增益拉偏
                     if new_obs.field_camera.method != 'zero_fit':
                         act_dcam = np.asarray(new_obs.field_camera.target_xz, dtype=np.float64) - prev_xz
                         self.pan.update_gain(exp_dcam, act_dcam)
-                        expected_cam_xz = new_obs.field_camera.target_xz
+                        cam_moved = float(np.linalg.norm(act_dcam))
+                    elif prev_root is not None and new_obs.localization is not None and new_obs.localization.root_xyz is not None:
+                        new_root = np.asarray(new_obs.localization.root_xyz, dtype=np.float64)
+                        act_dcam = new_root[[0, 2]] - prev_root[[0, 2]]
+                        if new_obs.squad_xyz is None:
+                            self.pan.update_gain(exp_dcam, act_dcam)
+                        cam_moved = float(np.linalg.norm(act_dcam))
                 cur_obs = new_obs
+                # 镜头已抵地图边界无法继续拖动时，若目标已在非 HUD 可点击画面内直接放行
+                if cam_moved < 1.0 and cur_obs.field_camera is not None:
+                    uv_c, _, ok_c = self.observer.field_cam.world_to_screen(
+                        np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
+                        cur_obs.field_camera,
+                    )
+                    if (
+                        ok_c[0]
+                        and inside_bounds(uv_c[0], FIELD_CLAMPED_BOUNDS)
+                        and not is_hud_point(float(uv_c[0, 0]), float(uv_c[0, 1]))
+                    ):
+                        return (float(uv_c[0, 0]), float(uv_c[0, 1])), cur_obs
         return None, cur_obs
 
     def _try_heal_stalled_door(self, squad_xyz: np.ndarray, step_target: Tuple[float, float, float]) -> Optional[str]:
@@ -271,7 +372,14 @@ class Navigator:
                             steps_taken=steps, reason='blocked_by_closed_door',
                         )
 
-                step_target = _pick_step_point(seg.points, sq, STEP_MAX_WORLD)
+                # 优先先拖屏移动视角直点本段终点（若直连经过 EX 避让区则取绕行拐点）；仅在远距直点未移动时回退近距步进
+                if stalls > 0 and rem > STEP_FALLBACK_WORLD:
+                    step_target = _pick_step_point(seg.points, sq, STEP_FALLBACK_WORLD)
+                else:
+                    avoid_pts = self.session.state.alive_ex_positions()
+                    avoid_rad = self.session.state.ex_avoid_radius(EX_AVOID_RADIUS)
+                    step_target = _pick_direct_target(seg.points, sq, avoid_pts, avoid_rad)
+
                 click_uv, obs = self._bring_into_view(step_target, obs)
                 if click_uv is None:
                     return MoveOutcome(status='stalled', observation=obs, distance_remaining=rem,
@@ -283,17 +391,26 @@ class Navigator:
                         break
 
                 steps += 1
+                step_dist = float(np.linalg.norm(np.asarray(step_target, dtype=np.float64) - sq))
+                wait_timeout = max(6.5, min(30.0, step_dist / 3.2 + 5.5))
                 logger.info(
                     f'导航第 {steps} 步：小队 {np.round(sq, 1).tolist()} → '
-                    f'路点 {np.round(step_target, 1).tolist()}（余 {rem:.1f}），点击 ({click_uv[0]:.0f}, {click_uv[1]:.0f})'
+                    f'目标 {np.round(step_target, 1).tolist()}（距目标 {step_dist:.1f}，段余 {rem:.1f}），'
+                    f'点击 ({click_uv[0]:.0f}, {click_uv[1]:.0f})'
                 )
                 self.session.click_client(click_uv[0], click_uv[1])
                 wait_state, new_obs = self._wait_settled(
                     expected_root=obs.localization.root_xyz if obs.localization else None,
+                    timeout=wait_timeout,
                     stop_on_battle=stop_on_battle,
                 )
                 if wait_state == 'triggered_battle':
                     return MoveOutcome(status='triggered_battle', observation=new_obs or obs, steps_taken=steps)
+                if wait_state == 'offscreen' or (new_obs is not None and new_obs.accepted and new_obs.squad_xyz is None):
+                    # 跨屏直点后若镜头未自动切回小队，主动把视角拉回小队再判定实际位移
+                    recentered = ensure_localized_frame(self.session)
+                    if recentered is not None and recentered.accepted and recentered.squad_xyz is not None:
+                        new_obs = recentered
                 if new_obs is None or not new_obs.accepted or new_obs.squad_xyz is None:
                     self.observer.reset_tracking()
                     return MoveOutcome(status='lost', observation=new_obs or obs, steps_taken=steps, reason='lost_after_click')
