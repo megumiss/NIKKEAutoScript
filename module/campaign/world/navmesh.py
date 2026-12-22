@@ -279,31 +279,53 @@ class NavMesh:
         return straddling
 
     def blocked_edges_for_doors(self, closed_doors: Iterable[DoorObj], margin: float = DOOR_CUT_MARGIN) -> Set[Tuple[int, int]]:
-        """计算关闭状态光幕门在 3D NavMesh 上切断的三角邻接边集合。"""
+        """计算关闭状态光幕门在 3D NavMesh 上切断的三角邻接边集合。
+
+        对被某扇门横穿的跨门三角形（straddling），仅切断真正与门相交或紧贴门体的共享边，
+        不对其套用粗粒度的质心连线断边——避免像 Ch24 Normal 出生点三角形那样把门同侧的安全通行边一并封死，
+        跨门三角形内部的穿门隔离交由状态增广 (tri_idx, side_key) 精确处理。
+        """
         blocked: Set[Tuple[int, int]] = set()
         door_segs = self._door_segments(closed_doors, margin=margin)
         if not door_segs:
             return blocked
 
+        strad_by_door: List[Set[int]] = [set() for _ in door_segs]
         for ti in range(self.num_tris):
-            ci = self.centers[ti]
-            ci_2d = ci[[0, 2]]
+            ty = float(self.centers[ti, 1])
+            pts2 = self.tris[ti][:, [0, 2]]
+            for di, (b1, b2, door_y) in enumerate(door_segs):
+                if abs(ty - door_y) > DOOR_VERTICAL_TOL:
+                    continue
+                if (
+                    _segments_intersect_2d(pts2[0], pts2[1], b1, b2)
+                    or _segments_intersect_2d(pts2[1], pts2[2], b1, b2)
+                    or _segments_intersect_2d(pts2[2], pts2[0], b1, b2)
+                ):
+                    strad_by_door[di].add(ti)
+
+        for ti in range(self.num_tris):
+            ci_2d = self.centers[ti][[0, 2]]
             for tj, _, pu, pv, mid in self.adj[ti]:
                 if tj <= ti:
                     continue
-                cj = self.centers[tj]
-                cj_2d = cj[[0, 2]]
+                cj_2d = self.centers[tj][[0, 2]]
                 mid_y = float(mid[1])
                 pu_2d = pu[[0, 2]]
                 pv_2d = pv[[0, 2]]
-                for b1, b2, door_y in door_segs:
+                for di, (b1, b2, door_y) in enumerate(door_segs):
                     if abs(mid_y - door_y) > DOOR_VERTICAL_TOL:
                         continue
-                    if (
-                        _segments_intersect_2d(ci_2d, cj_2d, b1, b2)
-                        or _segments_intersect_2d(pu_2d, pv_2d, b1, b2)
+                    edge_cut = (
+                        _segments_intersect_2d(pu_2d, pv_2d, b1, b2)
                         or _point_to_segment_dist_2d(mid[[0, 2]], b1, b2) <= 0.6
-                    ):
+                    )
+                    centroid_cut = (
+                        ti not in strad_by_door[di]
+                        and tj not in strad_by_door[di]
+                        and _segments_intersect_2d(ci_2d, cj_2d, b1, b2)
+                    )
+                    if edge_cut or centroid_cut:
                         blocked.add((ti, tj))
                         blocked.add((tj, ti))
                         break
@@ -551,8 +573,8 @@ class NavMesh:
         StateKey = Tuple[int, Tuple[int, ...]]
         g_score: Dict[StateKey, float] = {start_state: 0.0}
         state_pt: Dict[StateKey, np.ndarray] = {start_state: start_2d}
-        # parent[st] = (prev_st, portal_info_or_None)
-        parent: Dict[StateKey, Tuple[StateKey, Optional[Tuple[PortalPair, bool]]]] = {}
+        # parent[st] = (prev_st, portal_info_or_None, transition_pt_3d)
+        parent: Dict[StateKey, Tuple[StateKey, Optional[Tuple[PortalPair, bool]], np.ndarray]] = {}
         heap: List[Tuple[float, StateKey]] = [
             (float(np.linalg.norm(self.centers[t_start] - goal_c)) if use_h else 0.0, start_state)
         ]
@@ -587,7 +609,7 @@ class NavMesh:
                 if ng < g_score.get(nxt_state, math.inf):
                     g_score[nxt_state] = ng
                     state_pt[nxt_state] = mid_2d
-                    parent[nxt_state] = (cur_state, None)
+                    parent[nxt_state] = (cur_state, None, mid)
                     h = float(np.linalg.norm(self.centers[nxt] - goal_c)) if use_h else 0.0
                     heapq.heappush(heap, (ng + h, nxt_state))
 
@@ -595,7 +617,8 @@ class NavMesh:
                 enter_2d = np.asarray(pair.exit_pos if reverse else pair.enter_pos, dtype=np.float64)[[0, 2]]
                 if cur_strad and any(_segments_intersect_2d(cur_pt, enter_2d, b1, b2) for b1, b2, _ in cur_strad):
                     continue
-                exit_2d = np.asarray(pair.enter_pos if reverse else pair.exit_pos, dtype=np.float64)[[0, 2]]
+                exit_3d = np.asarray(pair.enter_pos if reverse else pair.exit_pos, dtype=np.float64)
+                exit_2d = exit_3d[[0, 2]]
                 nxt_state = (nxt, _side_key(nxt, exit_2d))
                 if nxt_state in closed_set:
                     continue
@@ -603,20 +626,20 @@ class NavMesh:
                 if ng < g_score.get(nxt_state, math.inf):
                     g_score[nxt_state] = ng
                     state_pt[nxt_state] = exit_2d
-                    parent[nxt_state] = (cur_state, (pair, reverse))
+                    parent[nxt_state] = (cur_state, (pair, reverse), exit_3d)
                     heapq.heappush(heap, (ng, nxt_state))
 
         if reached_goal is None:
             return None
 
-        # 回溯三角链与传送步骤
-        chain: List[Tuple[int, Optional[Tuple[PortalPair, bool]]]] = []
+        # 回溯三角链与传送步骤：步行过渡优先使用跨边中点而非跨门三角形质心，防止路点跳到门对侧
+        chain: List[Tuple[int, Optional[Tuple[PortalPair, bool]], np.ndarray]] = []
         cur_s = reached_goal
         while cur_s != start_state:
-            prev_s, pinfo = parent[cur_s]
-            chain.append((cur_s[0], pinfo))
+            prev_s, pinfo, trans_pt = parent[cur_s]
+            chain.append((cur_s[0], pinfo, trans_pt))
             cur_s = prev_s
-        chain.append((t_start, None))
+        chain.append((t_start, None, start))
         chain.reverse()
 
         blocked_door_segs = door_segs
@@ -626,9 +649,9 @@ class NavMesh:
         uses_portal = False
 
         for idx in range(1, len(chain)):
-            ti, pinfo = chain[idx]
+            ti, pinfo, trans_pt = chain[idx]
             if pinfo is None:
-                walk_buf.append(self.centers[ti])
+                walk_buf.append(trans_pt)
             else:
                 pair, reverse = pinfo
                 uses_portal = True
