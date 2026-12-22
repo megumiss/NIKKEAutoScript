@@ -141,7 +141,13 @@ class PortalObj:
 
 @dataclass(frozen=True)
 class PortalPair:
-    """成对传送门拓扑连接（PortalSet）。"""
+    """成对传送门拓扑连接（PortalSet）。
+
+    portal_type 遵循游戏原生定义：
+    - 0：双向传送门（Enter ⇄ Exit）；
+    - 1：单向翻转电梯（初始 Enter -> Exit，每次乘坐后方向翻转，原入口闭合）；
+    - 2：固定单向传送门（永久仅 Enter -> Exit）。
+    """
 
     id: str
     game_object: str
@@ -151,6 +157,21 @@ class PortalPair:
     exit_pos: Vec3
     directed: bool = False
     bind_trigger_ids: Tuple[str, ...] = ()
+    portal_type: int = 0
+
+    def flipped(self) -> 'PortalPair':
+        """返回入口与出口互换后的配对副本，供 portal_type=1 电梯在乘坐翻转后构建有效导航边。"""
+        return PortalPair(
+            id=self.id,
+            game_object=self.game_object,
+            enter_id=self.exit_id,
+            exit_id=self.enter_id,
+            enter_pos=self.exit_pos,
+            exit_pos=self.enter_pos,
+            directed=self.directed,
+            bind_trigger_ids=self.bind_trigger_ids,
+            portal_type=self.portal_type,
+        )
 
 
 @dataclass(frozen=True)

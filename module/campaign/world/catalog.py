@@ -301,8 +301,9 @@ def load_chapter_world(
             exit_id=str(ps['exit_id']),
             enter_pos=tuple(float(v) for v in ps['enter_pos']),
             exit_pos=tuple(float(v) for v in ps['exit_pos']),
-            directed=False,
+            directed=(int(ps.get('portal_type', 0) or 0) != 0),
             bind_trigger_ids=tuple(str(tid) for tid in ps.get('bind_trigger_ids', ())),
+            portal_type=int(ps.get('portal_type', 0) or 0),
         )
         for ps in diff_data.get('portal_sets', [])
         if ps.get('enter_pos') and ps.get('exit_pos')

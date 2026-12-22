@@ -363,9 +363,22 @@ class Navigator:
         goal_xyz = np.asarray(path.points[-1], dtype=np.float64)
         steps = 0
         stalls = 0
+        skip_next_portal = False
+
+        def _teleported_to_portal_exit(sq_arr: np.ndarray, portal_seg) -> Optional[float]:
+            if portal_seg.enter_pos is None or portal_seg.exit_pos is None:
+                return None
+            d_exit = float(np.linalg.norm(sq_arr - np.asarray(portal_seg.exit_pos, dtype=np.float64)))
+            d_enter = float(np.linalg.norm(sq_arr - np.asarray(portal_seg.enter_pos, dtype=np.float64)))
+            if d_exit <= 15.0 and d_enter > 8.0 and d_exit < d_enter * 0.5:
+                return d_exit
+            return None
 
         for seg_idx, seg in enumerate(path.segments):
             if seg.kind == 'portal' and seg.enter_pos is not None and seg.exit_pos is not None:
+                if skip_next_portal:
+                    skip_next_portal = False
+                    continue
                 outcome = self._cross_portal(
                     seg.portal_id, seg.enter_pos, seg.exit_pos, obs, stop_on_battle=stop_on_battle
                 )
@@ -377,7 +390,8 @@ class Navigator:
             # 步行段：若下一段是传送门，收紧靠近容差至 2.2u 确保可直接点击入口
             seg_goal = np.asarray(seg.points[-1], dtype=np.float64)
             is_final_seg = (seg_idx == len(path.segments) - 1)
-            next_is_portal = (seg_idx + 1 < len(path.segments) and path.segments[seg_idx + 1].kind == 'portal')
+            next_seg = path.segments[seg_idx + 1] if seg_idx + 1 < len(path.segments) else None
+            next_is_portal = next_seg is not None and next_seg.kind == 'portal'
             if is_final_seg:
                 seg_tol = arrival_tol
             elif next_is_portal:
@@ -389,6 +403,17 @@ class Navigator:
                 if not obs.accepted or obs.squad_xyz is None:
                     return MoveOutcome(status='lost', observation=obs, steps_taken=steps, reason='lost_localization')
                 sq = np.asarray(obs.squad_xyz, dtype=np.float64)
+                if next_is_portal and next_seg is not None:
+                    d_exit = _teleported_to_portal_exit(sq, next_seg)
+                    if d_exit is not None:
+                        logger.info(
+                            f'步行直抵传送门已自动完成跃迁：小队位于出口附近 {np.round(sq, 1).tolist()}'
+                            f'（距出口 {d_exit:.1f}），跳过后续传送段。'
+                        )
+                        if next_seg.portal_id is not None:
+                            self.session.state.mark_portal_used(next_seg.portal_id)
+                        skip_next_portal = True
+                        break
                 rem = float(np.linalg.norm(seg_goal - sq))
                 if rem <= seg_tol:
                     break
@@ -451,15 +476,31 @@ class Navigator:
                 if moved < 0.8:
                     stalls += 1
                     if stalls >= MAX_STALL_STEPS:
-                        healed = self._try_heal_stalled_door(np.asarray(obs.squad_xyz, dtype=np.float64), step_target)
+                        sq_now = np.asarray(obs.squad_xyz, dtype=np.float64)
+                        if next_is_portal and next_seg is not None and next_seg.portal_id is not None and rem <= 8.0:
+                            if self.session.state.mark_portal_locked(next_seg.portal_id):
+                                logger.warning(f'小队在电梯 {next_seg.portal_id} 入口旁连续停滞，已标回未通电状态并重算先踩机关。')
+                                return MoveOutcome(
+                                    status='blocked', observation=obs,
+                                    distance_remaining=float(np.linalg.norm(goal_xyz - sq_now)),
+                                    steps_taken=steps, reason='portal_locked_recheck',
+                                )
+                            if self.session.state.mark_portal_stalled_flip(next_seg.portal_id):
+                                logger.warning(f'小队在单向翻转电梯 {next_seg.portal_id} 入口旁连续停滞（入口可能已闭合），已翻转其方向重新规划。')
+                                return MoveOutcome(
+                                    status='blocked', observation=obs,
+                                    distance_remaining=float(np.linalg.norm(goal_xyz - sq_now)),
+                                    steps_taken=steps, reason='portal_direction_flipped',
+                                )
+                        healed = self._try_heal_stalled_door(sq_now, step_target)
                         if healed is not None:
                             return MoveOutcome(
                                 status='blocked', observation=obs,
-                                distance_remaining=float(np.linalg.norm(goal_xyz - np.asarray(obs.squad_xyz))),
+                                distance_remaining=float(np.linalg.norm(goal_xyz - sq_now)),
                                 steps_taken=steps, reason=f'stalled_at_door_{healed}',
                             )
                         return MoveOutcome(status='stalled', observation=obs,
-                                           distance_remaining=float(np.linalg.norm(goal_xyz - np.asarray(obs.squad_xyz))),
+                                           distance_remaining=float(np.linalg.norm(goal_xyz - sq_now)),
                                            steps_taken=steps, reason='squad_stalled')
                 else:
                     stalls = 0
@@ -536,12 +577,17 @@ class Navigator:
                     sq = np.asarray(new_obs.squad_xyz, dtype=np.float64)
                     dist_exit = float(np.linalg.norm(sq - exit_arr))
                     dist_enter = float(np.linalg.norm(sq - enter_arr))
-                    if dist_exit <= 10.0 and (dist_enter > 4.0 or dist_exit < dist_enter):
+                    if dist_exit <= 15.0 and (dist_enter > 4.0 or dist_exit < dist_enter):
                         logger.info(f'传送门跃迁完成：小队已抵达出口附近 {np.round(sq, 1).tolist()}（距出口 {dist_exit:.1f}）。')
+                        if portal_set_id is not None:
+                            self.session.state.mark_portal_used(portal_set_id)
                         return MoveOutcome(status='arrived', observation=new_obs)
 
-        # 若两次点击均未传送且该电梯绑定了地面机关，自动标回 locked 让规划器先去踩绑定机关
+        # 若两次点击均未传送：优先对机关绑定电梯标回 locked，否则对 portal_type=1 单向翻转电梯翻转朝向
         if portal_set_id is not None and self.session.state.mark_portal_locked(portal_set_id):
             logger.warning(f'传送门 {portal_set_id} 两次点击未触发跃迁，已标回未通电状态并重算先踩绑定机关。')
             return MoveOutcome(status='blocked', observation=cur_obs, reason='portal_locked_recheck')
+        if portal_set_id is not None and self.session.state.mark_portal_stalled_flip(portal_set_id):
+            logger.warning(f'单向翻转电梯 {portal_set_id} 两次点击未触发跃迁，已翻转有效方向并重新规划。')
+            return MoveOutcome(status='blocked', observation=cur_obs, reason='portal_direction_flipped')
         return MoveOutcome(status='stalled', observation=cur_obs, reason='portal_transfer_timeout')

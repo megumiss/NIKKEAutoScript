@@ -55,10 +55,15 @@ class DoorRecord:
 
 @dataclass
 class PortalSetRecord:
-    """单组成对传送门/电梯的解锁状态记录。"""
+    """单组成对传送门/电梯的解锁与当前朝向状态记录。
+
+    reversed 仅对 portal_type=1（单向翻转电梯）生效：False 表示初始 Enter->Exit，
+    乘坐一次后翻转为 True（Exit->Enter），原入口处于闭合态不可再次进入。
+    """
 
     portal_set_id: str
     status: str = 'active'          # 'active' | 'locked'
+    reversed: bool = False
 
 
 @dataclass
@@ -373,6 +378,15 @@ class WorldState:
                 trec.failures = 0
         return True
 
+    def mark_portal_used(self, portal_set_id: str) -> bool:
+        """确认通过传送门后更新状态：portal_type=1 单向翻转电梯翻转当前有效通行方向。"""
+        pobj = self.world.portal_set_by_id.get(portal_set_id)
+        prec = self.portal_sets.get(portal_set_id)
+        if pobj is None or prec is None or pobj.portal_type != 1:
+            return False
+        prec.reversed = not prec.reversed
+        return True
+
     def mark_portal_locked(self, portal_set_id: str) -> bool:
         """电梯点击无传送自愈：对带绑定机关的电梯标回 locked 并允许重踩其绑定机关。"""
         pobj = self.world.portal_set_by_id.get(portal_set_id)
@@ -385,6 +399,15 @@ class WorldState:
             if trec is not None:
                 trec.status = 'unknown'
                 trec.failures = 0
+        return True
+
+    def mark_portal_stalled_flip(self, portal_set_id: str) -> bool:
+        """单向翻转电梯入口受阻自愈：若当前入口已闭合无法乘坐，翻转朝向避免死磕闭合底座。"""
+        pobj = self.world.portal_set_by_id.get(portal_set_id)
+        prec = self.portal_sets.get(portal_set_id)
+        if pobj is None or prec is None or pobj.portal_type != 1:
+            return False
+        prec.reversed = not prec.reversed
         return True
 
     def mark_trigger_failed(self, trigger_id: str):
@@ -412,18 +435,29 @@ class WorldState:
             if rec.status == 'closed'
         ]
 
+    def effective_portal_pair(self, pair: PortalPair) -> PortalPair:
+        """结合运行时翻转态返回当前有效方向的 PortalPair（portal_type=1 翻转时互换出入口）。"""
+        rec = self.portal_sets.get(pair.id)
+        if pair.portal_type == 1 and rec is not None and rec.reversed:
+            return pair.flipped()
+        return pair
+
+    def all_effective_portal_sets(self) -> List[PortalPair]:
+        """返回全部传送门按当前运行时方向生效的 PortalPair 列表，供阻断设施反查使用。"""
+        return [self.effective_portal_pair(ps) for ps in self.world.portal_sets]
+
     def active_portal_sets(self) -> List[PortalPair]:
-        """返回当前已解锁可通行的电梯/传送门列表。"""
+        """返回当前已解锁可通行的电梯/传送门列表（按当前有效方向输出）。"""
         return [
-            self.world.portal_set_by_id[pid]
+            self.effective_portal_pair(self.world.portal_set_by_id[pid])
             for pid, rec in self.portal_sets.items()
             if rec.status == 'active'
         ]
 
     def locked_portal_sets(self) -> List[PortalPair]:
-        """返回当前绑定机关尚未激活的电梯/传送门列表。"""
+        """返回当前绑定机关尚未激活的电梯/传送门列表（按当前有效方向输出）。"""
         return [
-            self.world.portal_set_by_id[pid]
+            self.effective_portal_pair(self.world.portal_set_by_id[pid])
             for pid, rec in self.portal_sets.items()
             if rec.status == 'locked'
         ]

@@ -240,6 +240,11 @@ class Campaign(ModuleBase):
                         if purpose == 'collectible':
                             logger.info('本章收集品已全部处理完毕，结束任务。')
                             return
+                        remaining_alive = state.alive_combat_stages()
+                        if remaining_alive:
+                            raise RuntimeError(
+                                f'第 {chapter} 章仍有 {len(remaining_alive)} 个存活目标无法到达或机关失败耗尽，终止空转循环'
+                            )
                         # 普通/困难主线清空后交由场景控制器检查 MISSION CLEAR / 换章
                         self.scene_controller.activate()
                         continue

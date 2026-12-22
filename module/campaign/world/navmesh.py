@@ -369,7 +369,24 @@ class NavMesh:
         if t_start < 0:
             return {}, 1
         trig_tris: Dict[str, int] = {tr.id: self.locate_triangle(tr.pos) for tr in triggers}
-        open_door_ids: Set[str] = {d.id for d in doors if d.start_state == 1}
+        # 同机关互斥可重复双光幕（一扇 start_state=0、一扇 start_state=1）暂缓初始开门至次轮释放，与静态路线同源
+        doors_by_trig: Dict[str, List[DoorObj]] = defaultdict(list)
+        for d in doors:
+            for tid in d.bind_trigger_ids:
+                doors_by_trig[tid].append(d)
+        deferred_toggle_doors: Dict[str, List[str]] = {}
+        toggle_closed_doors: Dict[str, List[str]] = {}
+        for tid, dlist in doors_by_trig.items():
+            closed_rep = [d.id for d in dlist if d.repeatable and d.start_state == 0]
+            open_rep = [d.id for d in dlist if d.repeatable and d.start_state == 1]
+            if closed_rep and open_rep:
+                deferred_toggle_doors[tid] = open_rep
+                toggle_closed_doors[tid] = closed_rep
+        deferred_open_ids: Set[str] = {did for dids in deferred_toggle_doors.values() for did in dids}
+
+        open_door_ids: Set[str] = {
+            d.id for d in doors if d.start_state == 1 and d.id not in deferred_open_ids
+        }
         unlocked_portal_ids: Set[str] = {ps.id for ps in portal_sets if not ps.bind_trigger_ids}
         tri_zone: Dict[int, int] = {}
         start_2d = np.asarray(start_xyz, dtype=np.float64)[[0, 2]]
@@ -438,15 +455,29 @@ class NavMesh:
                     or (trig_tris[tr.id], _side_key(trig_tris[tr.id], np.asarray(tr.pos, dtype=np.float64)[[0, 2]])) in vis_states
                 )
             }
-            new_doors = [d for d in cur_closed if any(tid in reach_tids for tid in d.bind_trigger_ids)]
+            new_doors = [
+                d for d in cur_closed
+                if d.id not in deferred_open_ids and any(tid in reach_tids for tid in d.bind_trigger_ids)
+            ]
+            ready_deferred: List[Tuple[str, List[str]]] = []
+            for tid, dids in list(deferred_toggle_doors.items()):
+                if tid in reach_tids and all(cid in open_door_ids for cid in toggle_closed_doors.get(tid, ())):
+                    still_closed = [did for did in dids if did not in open_door_ids]
+                    if still_closed:
+                        ready_deferred.append((tid, still_closed))
             new_portals = [
                 ps for ps in portal_sets
                 if ps.id not in unlocked_portal_ids and any(tid in reach_tids for tid in ps.bind_trigger_ids)
             ]
-            if not new_doors and not new_portals:
+            if not new_doors and not new_portals and not ready_deferred:
                 break
             for d in new_doors:
                 open_door_ids.add(d.id)
+            for tid, dids in ready_deferred:
+                for did in dids:
+                    open_door_ids.add(did)
+                    deferred_open_ids.discard(did)
+                deferred_toggle_doors.pop(tid, None)
             for ps in new_portals:
                 unlocked_portal_ids.add(ps.id)
             zone_idx += 1

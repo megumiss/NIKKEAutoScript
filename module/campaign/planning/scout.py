@@ -35,7 +35,7 @@ def _stage_rank(state: WorldState, stage_id: int) -> int:
     return stage_id
 
 
-def _estimate_frontier_rank(state: WorldState, squad_xyz: np.ndarray) -> int:
+def estimate_frontier_rank(state: WorldState, squad_xyz: np.ndarray) -> int:
     """估算当前推图进度前沿顺序号：取已清/已过最高顺序与小队身旁最近已激活主线关卡顺序的较大值。"""
     frontier = -1
     for sid, rec in state.stages.items():
@@ -77,7 +77,7 @@ def choose_scout_target(
         return None
     sq = np.asarray(squad_xyz, dtype=np.float64)
     ref = np.asarray(view_xyz, dtype=np.float64) if view_xyz is not None else sq
-    frontier_rank = _estimate_frontier_rank(state, sq)
+    frontier_rank = estimate_frontier_rank(state, sq)
 
     scored = []
     for st in candidates:

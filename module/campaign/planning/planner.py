@@ -17,15 +17,13 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from module.campaign.planning.scout import choose_scout_target
+from module.campaign.planning.scout import choose_scout_target, estimate_frontier_rank
 from module.campaign.planning.state import MAX_TARGET_FAILURES, WorldState
 from module.campaign.world.navmesh import NavPath
 from module.campaign.world.schema import StageNode
 
 # 避让 EX 关的 3D 安全半径（世界单位）
 EX_AVOID_RADIUS = 5.5
-# 按静态推算路线在本区内顺路提前踩解封机关的最大 NavMesh 距离（世界单位）
-ROUTE_TRIGGER_LEAD_DIST = 30.0
 # 同分区内优先就近清理极近敌人的距离门槛（世界单位）
 NEARBY_ENEMY_OVERRIDE_DIST = 12.0
 
@@ -99,7 +97,7 @@ class GoalPlanner:
             squad_xyz,
             goal_xyz,
             closed_doors,
-            all_portal_sets=self.world.portal_sets,
+            all_portal_sets=self.state.all_effective_portal_sets(),
             active_portal_sets=active_portals,
         )
 
@@ -156,21 +154,28 @@ class GoalPlanner:
         best_zone = best_enemy[0] if best_enemy is not None else 10**9
         best_order = best_enemy[2] if best_enemy is not None else 10**9
         squad_zone = self.state.squad_zone(squad_xyz)
+        frontier_rank = estimate_frontier_rank(self.state, np.asarray(squad_xyz, dtype=np.float64))
 
         for step in route.trigger_steps():
             trig = self.world.trigger_by_id.get(step.id)
             trec = self.state.triggers.get(step.id)
             if trig is None or trec is None:
                 continue
-            if trec.status == 'on' or trec.failures >= MAX_TARGET_FAILURES:
-                continue
 
-            # 统一收集该机关解锁的门与机关电梯，判断其中是否仍有未解锁设施
+            # 统一收集该机关本步解锁的门与机关电梯，判断其中是否仍有未解锁设施
             door_ids = [uid for uid in step.unlocks_doors if uid in self.state.doors]
             portal_ids = [uid for uid in step.unlocks_doors if uid in self.state.portal_sets]
             if not door_ids and not portal_ids:
                 door_ids = list(self.world.doors_by_trigger.get(trig.id, ()))
                 portal_ids = list(self.world.portals_by_trigger.get(trig.id, ()))
+
+            has_repeatable = any(
+                self.world.door_by_id[did].repeatable
+                for did in door_ids
+                if did in self.world.door_by_id
+            )
+            if (trec.status == 'on' and not has_repeatable) or trec.failures >= MAX_TARGET_FAILURES:
+                continue
 
             any_locked = (
                 any(self.state.doors[did].status == 'closed' for did in door_ids)
@@ -179,8 +184,10 @@ class GoalPlanner:
             if not any_locked:
                 continue
 
-            # 小队已身处更高分区时，绝不倒退回踩旧分区的机关
+            # 小队已身处更高分区时，绝不倒退回踩旧分区的机关；互斥可重复机关亦绝不回踩已推进过的历史分区
             if step.zone < squad_zone:
+                continue
+            if has_repeatable and step.zone < self.state._highest_squad_zone:
                 continue
 
             tpath = self._route_to_trigger(squad_xyz, trig.pos, related_door_ids=door_ids)
@@ -201,14 +208,10 @@ class GoalPlanner:
                     blocking_door_id=primary_fac,
                 )
 
-            # 条件 2：当前分区的静态路线机关排在下一敌人之前、守门关已非 alive 且距离不远 -> 顺路先踩
-            # 支线/捷径机关（blocks_main=False，如 Ch13 LevelTrigger_C）同样按静态路线顺路踩踏，
-            # 但若同分区更靠后的关卡已清则不再回头补踩
-            after_ok = (
-                step.after_stage_id is None
-                or self.state.stages.get(step.after_stage_id) is None
-                or self.state.stages[step.after_stage_id].status != 'alive'
-            )
+            # 条件 2：严格按静态路线顺序在下一敌人之前踩踏本分区机关（不靠硬编码距离阈值过滤）
+            # 由「前置锚点关已清 + 未落后于进度前沿 + 未越过同分区后序关卡」共同保证只顺路按序踩、绝不回头补踩
+            after_rec = self.state.stages.get(step.after_stage_id) if step.after_stage_id is not None else None
+            after_done = after_rec is not None and after_rec.status in ('cleared', 'empty')
             passed_non_main = (
                 not step.blocks_main
                 and any(
@@ -221,10 +224,10 @@ class GoalPlanner:
             if (
                 not passed_non_main
                 and step.zone == squad_zone
-                and after_ok
+                and step.order >= frontier_rank
+                and (after_done or step.after_stage_id is None)
                 and best_enemy is not None
                 and step.order < best_order
-                and tpath.distance <= ROUTE_TRIGGER_LEAD_DIST
             ):
                 return PlannedAction(
                     kind='trigger',
@@ -252,35 +255,42 @@ class GoalPlanner:
     def _plan_earlier_reachable_scout(
         self,
         squad_xyz: Sequence[float],
-        blocked: Sequence[StageNode],
+        ref_zone: int,
+        ref_order: int,
     ) -> Optional[PlannedAction]:
-        """受阻活怪位于静态路线更靠后位置且前方仍有未侦察的可达主线时，先侦察前序主线而非抢跑远端机关。"""
+        """当待执行/受阻目标位于静态路线更靠后位置，且当前进度前沿前方仍有未侦察的可达主线时，先按路线顺序侦察。"""
         route = self.world.route
-        if route is None or not blocked:
+        if route is None:
             return None
-        min_blocked_order = min(
-            route.stage_order.get(st.stage_id, 10**9) for st in blocked
-        )
-        scout = choose_scout_target(self.state, squad_xyz)
-        if scout is None or scout.cluster_id in self.state.scouted_clusters:
-            return None
-        st = self.world.stage_by_id.get(scout.stage_id)
-        if st is None or st.stage_type_name != 'main':
-            return None
-        scout_order = route.stage_order.get(st.stage_id, 10**9)
-        if scout_order >= min_blocked_order:
-            return None
-        if self._route(squad_xyz, scout.world_xyz) is None:
-            return None
-        return PlannedAction(
-            kind='scout',
-            target_id=f'scout_{scout.stage_id}',
-            label=scout.label,
-            target_xyz=scout.world_xyz,
-            path=None,
-            reason='scout_unobserved_stage',
-            stage_id=scout.stage_id,
-        )
+        sq = np.asarray(squad_xyz, dtype=np.float64)
+        frontier_rank = estimate_frontier_rank(self.state, sq)
+        ref_key = (ref_zone, ref_order)
+
+        candidates: List[Tuple[int, int, StageNode]] = []
+        for st in self.state.unobserved_combat_stages():
+            if st.stage_type_name != 'main' or st.stage_id in self.state.scouted_clusters:
+                continue
+            s_order = route.stage_order.get(st.stage_id, 10**9)
+            s_zone = route.stage_zone.get(st.stage_id, 0)
+            if s_order < frontier_rank:
+                continue
+            if (s_zone, s_order) >= ref_key:
+                continue
+            candidates.append((s_zone, s_order, st))
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _, _, st in candidates:
+            if self._route(squad_xyz, st.pos) is not None:
+                return PlannedAction(
+                    kind='scout',
+                    target_id=f'scout_{st.stage_id}',
+                    label=st.game_object,
+                    target_xyz=st.pos,
+                    path=None,
+                    reason='scout_unobserved_stage',
+                    stage_id=st.stage_id,
+                )
+        return None
 
     def _plan_story(self, squad_xyz: Sequence[float]) -> PlannedAction:
         alive = self.state.alive_combat_stages()
@@ -316,12 +326,16 @@ class GoalPlanner:
             reachable.sort(key=_enemy_sort_key)
             best_enemy = reachable[0]
 
-        # 2. 有可达敌人时：先检查按静态路线排在下一敌人之前的未解锁机关（含顺路支线机关），否则直接迎战
+        # 2. 有可达敌人时：先检查静态路线中是否跳过了更前序的未侦察主线或未解锁机关，否则直接迎战
         if best_enemy is not None:
+            best_zone, _, best_order, best_dist, st, path = best_enemy
+            if best_dist > NEARBY_ENEMY_OVERRIDE_DIST:
+                earlier_scout = self._plan_earlier_reachable_scout(squad_xyz, best_zone, best_order)
+                if earlier_scout is not None:
+                    return earlier_scout
             trig_action = self._plan_route_trigger(squad_xyz, best_enemy, bool(blocked))
             if trig_action is not None:
                 return trig_action
-            _, _, _, _, st, path = best_enemy
             return PlannedAction(
                 kind='enemy',
                 target_id=str(st.stage_id),
@@ -335,9 +349,14 @@ class GoalPlanner:
 
         # 3. 仅有受阻活怪时：若静态路线中更靠前的位置仍有未侦察的可达主线，优先侦察而非跳过主线去踩远端机关
         if blocked:
-            earlier_scout = self._plan_earlier_reachable_scout(squad_xyz, blocked)
-            if earlier_scout is not None:
-                return earlier_scout
+            if route is not None:
+                min_zone, min_order = min(
+                    (route.stage_zone.get(st.stage_id, 0), route.stage_order.get(st.stage_id, 10**9))
+                    for st in blocked
+                )
+                earlier_scout = self._plan_earlier_reachable_scout(squad_xyz, min_zone, min_order)
+                if earlier_scout is not None:
+                    return earlier_scout
 
             # 统一反查真正阻断该敌人的关闭门或未通电电梯并去踩绑定机关（不受 30u 限制）
             for st in blocked:

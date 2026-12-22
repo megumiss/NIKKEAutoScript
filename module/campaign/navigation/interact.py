@@ -159,15 +159,15 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
     return cur_obs
 
 
-def _count_reachable_combat_stages(session, squad_xyz) -> int:
-    """统计当前已开放门与已通电电梯下、可直接交战的存活目标数量，避免门后高分区活怪打断侦察。"""
+def _reachable_combat_stages(session, squad_xyz) -> list:
+    """返回当前已开放门与已通电电梯下、可直接交战的存活目标列表，避免门后高分区活怪打断侦察。"""
     alive = session.state.alive_combat_stages()
     if not alive:
-        return 0
+        return []
     boss_ok = session.state.boss_ready()
     closed_doors = session.state.blocking_doors()
     active_portals = session.state.active_portal_sets()
-    count = 0
+    out = []
     for st in alive:
         if st.is_boss and not boss_ok:
             continue
@@ -177,12 +177,33 @@ def _count_reachable_combat_stages(session, squad_xyz) -> int:
             closed_doors=closed_doors,
             portal_pairs=active_portals,
         ) is not None:
-            count += 1
-    return count
+            out.append(st)
+    return out
+
+
+def _has_route_ready_combat_target(session, squad_xyz, cur_stage_id: Optional[int]) -> int:
+    """判断当前是否已发现足以提前结束本站侦察的可达存活目标数量。
+
+    若本次侦察定点指向静态路线中的某一前序主线关卡（cur_stage_id），只有发现路线序不晚于
+    该目标的可达活怪（或该目标自身已确认存活）时才提前中止本站拖屏，防止远处后序活怪打断前序侦察。
+    """
+    reachable = _reachable_combat_stages(session, squad_xyz)
+    if not reachable:
+        return 0
+    route = session.world.route
+    if cur_stage_id is None or route is None or cur_stage_id not in route.stage_order:
+        return len(reachable)
+    cur_key = (route.stage_zone.get(cur_stage_id, 0), route.stage_order[cur_stage_id])
+    matched = [
+        st for st in reachable
+        if st.stage_id == cur_stage_id
+        or (route.stage_zone.get(st.stage_id, 0), route.stage_order.get(st.stage_id, 10**9)) <= cur_key
+    ]
+    return len(matched)
 
 
 def scout_target(session, action: PlannedAction, obs: FrameObservation) -> FrameObservation:
-    """单次展开小地图连续侦察多个未观测关卡（前向优先），一旦发现当前可达的存活目标立即收起执行。"""
+    """单次展开小地图连续侦察多个未观测关卡（前向优先），发现符合路线序的可达存活目标立即收起执行。"""
     assert action.target_xyz is not None
     squad_xyz = (
         obs.squad_xyz
@@ -220,11 +241,11 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
                 session.merge_observation(exp_obs)
                 last_root = exp_obs.localization.root_xyz
 
-                # 仅在发现当前可达且可打的存活目标时才提前结束连扫，避免门后未解锁分区活怪打断侦察
-                reachable_count = _count_reachable_combat_stages(session, squad_xyz)
-                if reachable_count > 0:
+                # 仅在发现不晚于本站路线序的可达活怪时提前结束本站拖屏，避免后序活怪打断前序侦察
+                ready_count = _has_route_ready_combat_target(session, squad_xyz, cur_stage_id)
+                if ready_count > 0:
                     logger.info(
-                        f'展开连扫已发现 {reachable_count} 个可达存活目标，立即收起小地图前往执行。'
+                        f'展开连扫已发现 {ready_count} 个路线序匹配的可达存活目标，立即收起小地图前往执行。'
                     )
                     covered = True
                     break
@@ -254,7 +275,7 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
                 visited_ids.add(cur_stage_id)
             clusters_done += 1
 
-            if _count_reachable_combat_stages(session, squad_xyz) > 0 or not covered or last_root is None:
+            if _reachable_combat_stages(session, squad_xyz) or not covered or last_root is None:
                 break
 
             next_target = choose_scout_target(
