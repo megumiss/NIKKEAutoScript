@@ -7,7 +7,7 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 from module.campaign.navigation.camera_pan import CameraPan, FIELD_SAFE_BOUNDS, inside_bounds
-from module.campaign.navigation.recovery import ensure_localized_frame
+from module.campaign.navigation.recovery import ensure_localized_frame, pan_usable_observation
 from module.campaign.planning.planner import EX_AVOID_RADIUS
 from module.campaign.vision import battle
 from module.campaign.vision.frame import is_hud_point
@@ -29,8 +29,8 @@ SETTLE_DELTA_WORLD = 0.45
 MIN_CLICK_FROM_SQUAD_PX = 18.0
 # 最多连续无位移步数，超出判定受阻/卡死
 MAX_STALL_STEPS = 3
-# 跨屏拖屏把远距目标拉入视野的最大单次拖屏次数（约可覆盖 120u+）
-MAX_BRING_INTO_VIEW_PANS = 8
+# 跨屏拖屏把远距目标拉入视野的最大单次拖屏次数（配合 720px 拖幅可覆盖全图对角 200u+）
+MAX_BRING_INTO_VIEW_PANS = 14
 # 镜头抵边无法继续拖屏时允许接受的宽松非 HUD 屏幕边界
 FIELD_CLAMPED_BOUNDS = (60.0, 90.0, 1716.0, 910.0)
 # 步行卡阻时用于判定“是否撞上误以为已开的门”的 3D 搜索半径（世界单位）
@@ -288,6 +288,37 @@ class Navigator:
                         and not is_hud_point(float(uv_c[0, 0]), float(uv_c[0, 1]))
                     ):
                         return (float(uv_c[0, 0]), float(uv_c[0, 1])), cur_obs
+            elif pan_usable_observation(new_obs):
+                # 跨屏经过低特征空白路段出现高精度 needs_review 时，不写入 WorldState，但推进位姿避免原地踏步
+                cam_moved = float('inf')
+                if prev_root is not None and new_obs.localization is not None and new_obs.localization.root_xyz is not None:
+                    new_root = np.asarray(new_obs.localization.root_xyz, dtype=np.float64)
+                    cam_moved = float(np.linalg.norm(new_root[[0, 2]] - prev_root[[0, 2]]))
+                cur_obs = new_obs
+                if cam_moved < 1.0 and cur_obs.field_camera is not None:
+                    uv_c, _, ok_c = self.observer.field_cam.world_to_screen(
+                        np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
+                        cur_obs.field_camera,
+                    )
+                    if (
+                        ok_c[0]
+                        and inside_bounds(uv_c[0], FIELD_CLAMPED_BOUNDS)
+                        and not is_hud_point(float(uv_c[0, 0]), float(uv_c[0, 1]))
+                    ):
+                        return (float(uv_c[0, 0]), float(uv_c[0, 1])), cur_obs
+
+        # 拖屏次数耗尽时，若目标已落入非 HUD 宽松画面区直接点击，避免白白回正再重拖
+        if pan_usable_observation(cur_obs) and cur_obs.field_camera is not None:
+            uv_f, _, ok_f = self.observer.field_cam.world_to_screen(
+                np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
+                cur_obs.field_camera,
+            )
+            if (
+                ok_f[0]
+                and inside_bounds(uv_f[0], FIELD_CLAMPED_BOUNDS)
+                and not is_hud_point(float(uv_f[0, 0]), float(uv_f[0, 1]))
+            ):
+                return (float(uv_f[0, 0]), float(uv_f[0, 1])), cur_obs
         return None, cur_obs
 
     def _try_heal_stalled_door(self, squad_xyz: np.ndarray, step_target: Tuple[float, float, float]) -> Optional[str]:

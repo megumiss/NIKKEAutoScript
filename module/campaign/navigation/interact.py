@@ -159,10 +159,36 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
     return cur_obs
 
 
+def _count_reachable_combat_stages(session, squad_xyz) -> int:
+    """统计当前已开放门与已通电电梯下、可直接交战的存活目标数量，避免门后高分区活怪打断侦察。"""
+    alive = session.state.alive_combat_stages()
+    if not alive:
+        return 0
+    boss_ok = session.state.boss_ready()
+    closed_doors = session.state.blocking_doors()
+    active_portals = session.state.active_portal_sets()
+    count = 0
+    for st in alive:
+        if st.is_boss and not boss_ok:
+            continue
+        if session.world.navmesh.find_path(
+            squad_xyz,
+            st.pos,
+            closed_doors=closed_doors,
+            portal_pairs=active_portals,
+        ) is not None:
+            count += 1
+    return count
+
+
 def scout_target(session, action: PlannedAction, obs: FrameObservation) -> FrameObservation:
-    """单次展开小地图连续侦察多个未观测关卡（前向优先），一旦发现存活目标立即收起执行。"""
+    """单次展开小地图连续侦察多个未观测关卡（前向优先），一旦发现当前可达的存活目标立即收起执行。"""
     assert action.target_xyz is not None
-    squad_xyz = obs.squad_xyz if obs.squad_xyz is not None else action.target_xyz
+    squad_xyz = (
+        obs.squad_xyz
+        if obs.squad_xyz is not None
+        else (session.state.last_squad_xyz or action.target_xyz)
+    )
     pan = CameraPan(session.observer.field_cam, session.observer.mm_cam)
     session.win.reset_minimap(expanded=True, reset=True)
     session.observer.reset_tracking()
@@ -194,10 +220,11 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
                 session.merge_observation(exp_obs)
                 last_root = exp_obs.localization.root_xyz
 
-                # 一旦发现任何可打存活目标，立即结束连扫去推进战斗
-                if session.state.alive_combat_stages():
+                # 仅在发现当前可达且可打的存活目标时才提前结束连扫，避免门后未解锁分区活怪打断侦察
+                reachable_count = _count_reachable_combat_stages(session, squad_xyz)
+                if reachable_count > 0:
                     logger.info(
-                        f'展开连扫已发现 {len(session.state.alive_combat_stages())} 个存活目标，立即收起小地图前往执行。'
+                        f'展开连扫已发现 {reachable_count} 个可达存活目标，立即收起小地图前往执行。'
                     )
                     covered = True
                     break
@@ -227,7 +254,7 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
                 visited_ids.add(cur_stage_id)
             clusters_done += 1
 
-            if session.state.alive_combat_stages() or not covered or last_root is None:
+            if _count_reachable_combat_stages(session, squad_xyz) > 0 or not covered or last_root is None:
                 break
 
             next_target = choose_scout_target(

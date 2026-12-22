@@ -18,9 +18,32 @@ from module.campaign.vision.observer import FrameObservation
 from module.logger import logger
 
 # 镜头因过场（EX 开启、开门、Boss 刷新等）偏离小队时，单轮恢复允许的最大拖回次数
-MAX_RECENTER_PANS = 5
+MAX_RECENTER_PANS = 10
 # 拖回主镜头时，镜头中心已接近预期小队坐标却仍未见小队时的提前停止半径（世界单位）
 RECENTER_TARGET_TOL = 5.0
+# 跨屏拖移/回正经过低特征空白路段时，放行 needs_review 位姿继续推镜头的最低门限
+PAN_REVIEW_MIN_IOU = 0.55
+PAN_REVIEW_MIN_PRECISION = 0.90
+
+
+def pan_usable_observation(obs: Optional[FrameObservation]) -> bool:
+    """判断观测帧是否足以提供跨屏拖移或镜头回正所需的 3D 镜头位姿。
+
+    仅用于计算拖屏方向与步长，绝不据此写入 WorldState 或返回为已确认的小队定位帧。
+    低特征空白路段上紧凑小地图可能出现 precision>=0.90 但 IoU 略低于 0.72 的 needs_review，
+    放行此类位姿可避免镜头在半路停摆。
+    """
+    if obs is None or obs.field_camera is None or obs.localization is None:
+        return False
+    if obs.localization.root_xyz is None:
+        return False
+    if obs.accepted:
+        return True
+    return (
+        obs.localization.status == 'needs_review'
+        and obs.localization.iou >= PAN_REVIEW_MIN_IOU
+        and obs.localization.precision >= PAN_REVIEW_MIN_PRECISION
+    )
 
 
 def _squad_arrow_center(obs: FrameObservation) -> Optional[Tuple[float, float]]:
@@ -37,14 +60,17 @@ def _recenter_camera_to_squad(
     obs: FrameObservation,
     target_xyz: Optional[Sequence[float]] = None,
     max_pans: int = MAX_RECENTER_PANS,
+    fallback_root_xyz: Optional[Sequence[float]] = None,
 ) -> FrameObservation:
-    """当紧凑小地图定位已通过但小队落在视野外（如 EX/开门过场自动聚焦）时，拖回主镜头找回小队。
+    """当镜头偏离小队（如 EX/开门过场自动聚焦或长距离拖屏后）时，拖回主镜头找回小队。
 
-    优先按已知 3D 小队坐标 target_xyz 用 3D 解析雅可比拖屏回正；若尚无历史小队坐标但主画面
-    可见小队头顶箭头，则按屏幕方向把箭头拖回画面中央。NIKKE 拖动主场景会同步带动小地图回正，
-    且不触发小队移动。
+    优先按已知 3D 小队坐标 target_xyz 用 3D 解析雅可比拖屏回正；途中若经过低特征空白带导致
+    紧凑态出现高精度 needs_review 或暂缺紧凑位姿，可沿用高精度 needs_review 位姿或展开大地图
+    确认的 fallback_root_xyz 继续向小队推镜头；若尚无历史小队坐标但主画面可见小队头顶箭头，
+    则把箭头拖回画面中央。NIKKE 拖动主场景会同步带动小地图回正，且不触发小队移动。
     """
     cur_obs = obs
+    cur_fallback = tuple(float(v) for v in fallback_root_xyz) if fallback_root_xyz is not None else None
     pan = getattr(getattr(session, 'navigator', None), 'pan', None)
     if pan is None:
         return cur_obs
@@ -52,7 +78,23 @@ def _recenter_camera_to_squad(
     for step in range(1, max_pans + 1):
         if cur_obs.accepted and cur_obs.squad_xyz is not None:
             return cur_obs
-        if not cur_obs.accepted or cur_obs.field_camera is None or cur_obs.localization is None:
+
+        usable = pan_usable_observation(cur_obs)
+        if usable:
+            cur_pose = cur_obs.field_camera
+            cur_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
+            cur_cam_xz = np.asarray(cur_pose.target_xz, dtype=np.float64)
+            cur_fallback = None
+        elif cur_fallback is not None and target_xyz is not None:
+            cur_root = np.asarray(cur_fallback, dtype=np.float64)
+            cur_pose = session.observer.field_cam.pose_from_target(
+                (float(cur_root[0]), float(cur_root[2])),
+                float(cur_root[1]),
+                method='zero_fit',
+                n_anchors=0,
+            )
+            cur_cam_xz = np.asarray(cur_pose.target_xz, dtype=np.float64)
+        else:
             return cur_obs
 
         arrow_uv = _squad_arrow_center(cur_obs)
@@ -61,8 +103,6 @@ def _recenter_camera_to_squad(
             if cur_obs.squad_screen_foot is not None
             else ((arrow_uv[0], arrow_uv[1] + ARROW_GROUND_OFFSET_PX) if arrow_uv is not None else None)
         )
-        cur_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
-        cur_cam_xz = np.asarray(cur_obs.field_camera.target_xz, dtype=np.float64)
 
         use_target = target_xyz is not None and float(
             np.hypot(float(target_xyz[0]) - cur_cam_xz[0], float(target_xyz[2]) - cur_cam_xz[1])
@@ -70,7 +110,7 @@ def _recenter_camera_to_squad(
 
         if use_target:
             p1, p2, exp_dcam = pan.compute_scene_drag(
-                cur_obs.field_camera, target_xyz, squad_foot=squad_foot
+                cur_pose, target_xyz, squad_foot=squad_foot
             )
             expected_root = (
                 float(cur_root[0] + exp_dcam[0]),
@@ -107,10 +147,15 @@ def _recenter_camera_to_squad(
         )
         if not new_obs.accepted:
             # 预期平移可能被地图边界截断，丢弃 warm-start 再做一次全局定位
-            new_obs = session.observe(field, use_warm_start=False)
+            new_obs = session.observe(
+                field,
+                use_warm_start=False,
+                expected_camera_xz=expected_cam_xz,
+            )
         if new_obs.accepted:
             session.merge_observation(new_obs)
             cur_obs = new_obs
+            cur_fallback = None
             if cur_obs.squad_xyz is not None:
                 logger.info(f'镜头回正成功，已重新找回小队 3D {np.round(cur_obs.squad_xyz, 1).tolist()}。')
                 return cur_obs
@@ -118,6 +163,15 @@ def _recenter_camera_to_squad(
             new_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
             if float(np.linalg.norm(new_root[[0, 2]] - cur_root[[0, 2]])) < 1.0:
                 session.pause(0.6)
+        elif pan_usable_observation(new_obs):
+            # 低特征路段高精度 needs_review 不写入 WorldState，仅推进拖屏位姿继续向小队靠拢
+            cur_obs = new_obs
+            cur_fallback = None
+            new_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
+            if float(np.linalg.norm(new_root[[0, 2]] - cur_root[[0, 2]])) < 1.0:
+                session.pause(0.6)
+        elif expected_root is not None:
+            cur_fallback = expected_root
     return cur_obs
 
 
@@ -166,7 +220,7 @@ def ensure_localized_frame(session, initial_obs: Optional[FrameObservation] = No
         return obs
 
     last_squad = getattr(getattr(session, 'state', None), 'last_squad_xyz', None)
-    if obs.accepted and obs.squad_xyz is None:
+    if obs.squad_xyz is None and pan_usable_observation(obs):
         obs = _recenter_camera_to_squad(session, obs, target_xyz=last_squad)
         if obs.accepted and obs.squad_xyz is not None:
             return obs
@@ -194,8 +248,21 @@ def ensure_localized_frame(session, initial_obs: Optional[FrameObservation] = No
         if (obs_exp is not None and obs_exp.squad_xyz is not None)
         else last_squad
     )
-    if obs_c.accepted and obs_c.squad_xyz is None:
-        obs_c = _recenter_camera_to_squad(session, obs_c, target_xyz=squad_hint)
+    exp_root = (
+        obs_exp.localization.root_xyz
+        if (obs_exp is not None and obs_exp.accepted and obs_exp.localization is not None)
+        else None
+    )
+    if obs_c.squad_xyz is None and (
+        pan_usable_observation(obs_c)
+        or (exp_root is not None and squad_hint is not None)
+    ):
+        obs_c = _recenter_camera_to_squad(
+            session,
+            obs_c,
+            target_xyz=squad_hint,
+            fallback_root_xyz=exp_root,
+        )
         if obs_c.accepted and obs_c.squad_xyz is not None:
             return obs_c
 

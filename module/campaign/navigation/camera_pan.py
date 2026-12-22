@@ -18,7 +18,7 @@ PAN_REGIONS = ((60.0, 320.0, 1710.0, 860.0), (270.0, 110.0, 1490.0, 860.0))
 # 小队脚下排除半宽/半高（按下点避开小队角色，防止拖屏被游戏误读成原地点击）
 SQUAD_EXCLUDE_HALF = np.array([150.0, 180.0], dtype=np.float64)
 # 单次拖屏最大像素长度与默认跟手增益
-MAX_SCENE_DRAG_PX = 420.0
+MAX_SCENE_DRAG_PX = 720.0
 DEFAULT_PAN_GAIN = 0.47
 PAN_GAIN_BOUNDS = (0.35, 0.65)
 
@@ -40,12 +40,22 @@ def _choose_pan_endpoints(
         scale = MAX_SCENE_DRAG_PX / length
         dx, dy = dx * scale, dy * scale
 
-    # 选择余量更大的拖屏矩形
+    # 选择余量更大的拖屏矩形，并按矩形可用宽高做等比裁剪，确保起止点绝不越界碰 HUD
     def room(reg):
         return min((reg[2] - reg[0]) - abs(dx), (reg[3] - reg[1]) - abs(dy))
 
     region = max(PAN_REGIONS, key=room)
     l, t, r, b = region
+    max_w = max(1.0, (r - l) - 40.0)
+    max_h = max(1.0, (b - t) - 40.0)
+    fit_scale = min(
+        1.0,
+        max_w / abs(dx) if abs(dx) > 1e-6 else 1.0,
+        max_h / abs(dy) if abs(dy) > 1e-6 else 1.0,
+    )
+    if fit_scale < 1.0:
+        dx, dy = dx * fit_scale, dy * fit_scale
+
     cx, cy = (l + r) * 0.5, (t + b) * 0.5
     start = np.array([cx - dx * 0.5, cy - dy * 0.5], dtype=np.float64)
     end = np.array([cx + dx * 0.5, cy + dy * 0.5], dtype=np.float64)
@@ -55,8 +65,8 @@ def _choose_pan_endpoints(
         if np.all(np.abs(start - foot) <= SQUAD_EXCLUDE_HALF):
             # 在矩形内网格搜索离中心最近且起点避开小队排除盒的平移位置
             best = None
-            for ox in range(-400, 420, 40):
-                for oy in range(-280, 300, 40):
+            for ox in range(-480, 500, 40):
+                for oy in range(-320, 340, 40):
                     s_cand = start + np.array([ox, oy], dtype=np.float64)
                     e_cand = end + np.array([ox, oy], dtype=np.float64)
                     if not (l <= s_cand[0] <= r and t <= s_cand[1] <= b and l <= e_cand[0] <= r and t <= e_cand[1] <= b):

@@ -201,14 +201,25 @@ class GoalPlanner:
                     blocking_door_id=primary_fac,
                 )
 
-            # 条件 2：当前分区的静态路线解封机关排在下一敌人之前、守门关已非 alive 且距离不远 -> 顺路先踩
+            # 条件 2：当前分区的静态路线机关排在下一敌人之前、守门关已非 alive 且距离不远 -> 顺路先踩
+            # 支线/捷径机关（blocks_main=False，如 Ch13 LevelTrigger_C）同样按静态路线顺路踩踏，
+            # 但若同分区更靠后的关卡已清则不再回头补踩
             after_ok = (
                 step.after_stage_id is None
                 or self.state.stages.get(step.after_stage_id) is None
                 or self.state.stages[step.after_stage_id].status != 'alive'
             )
+            passed_non_main = (
+                not step.blocks_main
+                and any(
+                    route.stage_zone.get(sid) == step.zone
+                    and route.stage_order.get(sid, -1) > step.order
+                    and rec.status in ('cleared', 'empty')
+                    for sid, rec in self.state.stages.items()
+                )
+            )
             if (
-                step.blocks_main
+                not passed_non_main
                 and step.zone == squad_zone
                 and after_ok
                 and best_enemy is not None
@@ -225,7 +236,7 @@ class GoalPlanner:
                     blocking_door_id=primary_fac,
                 )
 
-            # 条件 3：无可达敌人但存在受阻敌人时，踩下当前分区对应主线解封机关
+            # 条件 3：无可达敌人且精确反查失败时的兜底，踩下当前分区对应主线解封机关
             if best_enemy is None and has_blocked and step.blocks_main and step.zone == squad_zone:
                 return PlannedAction(
                     kind='trigger',
@@ -237,6 +248,39 @@ class GoalPlanner:
                     blocking_door_id=primary_fac,
                 )
         return None
+
+    def _plan_earlier_reachable_scout(
+        self,
+        squad_xyz: Sequence[float],
+        blocked: Sequence[StageNode],
+    ) -> Optional[PlannedAction]:
+        """受阻活怪位于静态路线更靠后位置且前方仍有未侦察的可达主线时，先侦察前序主线而非抢跑远端机关。"""
+        route = self.world.route
+        if route is None or not blocked:
+            return None
+        min_blocked_order = min(
+            route.stage_order.get(st.stage_id, 10**9) for st in blocked
+        )
+        scout = choose_scout_target(self.state, squad_xyz)
+        if scout is None or scout.cluster_id in self.state.scouted_clusters:
+            return None
+        st = self.world.stage_by_id.get(scout.stage_id)
+        if st is None or st.stage_type_name != 'main':
+            return None
+        scout_order = route.stage_order.get(st.stage_id, 10**9)
+        if scout_order >= min_blocked_order:
+            return None
+        if self._route(squad_xyz, scout.world_xyz) is None:
+            return None
+        return PlannedAction(
+            kind='scout',
+            target_id=f'scout_{scout.stage_id}',
+            label=scout.label,
+            target_xyz=scout.world_xyz,
+            path=None,
+            reason='scout_unobserved_stage',
+            stage_id=scout.stage_id,
+        )
 
     def _plan_story(self, squad_xyz: Sequence[float]) -> PlannedAction:
         alive = self.state.alive_combat_stages()
@@ -272,12 +316,11 @@ class GoalPlanner:
             reachable.sort(key=_enemy_sort_key)
             best_enemy = reachable[0]
 
-        # 2. 先检查按静态路线排在下一敌人之前的未解锁机关（同时覆盖光幕门与机关电梯）
-        trig_action = self._plan_route_trigger(squad_xyz, best_enemy, bool(blocked))
-        if trig_action is not None:
-            return trig_action
-
+        # 2. 有可达敌人时：先检查按静态路线排在下一敌人之前的未解锁机关（含顺路支线机关），否则直接迎战
         if best_enemy is not None:
+            trig_action = self._plan_route_trigger(squad_xyz, best_enemy, bool(blocked))
+            if trig_action is not None:
+                return trig_action
             _, _, _, _, st, path = best_enemy
             return PlannedAction(
                 kind='enemy',
@@ -290,11 +333,22 @@ class GoalPlanner:
                 stage_id=st.stage_id,
             )
 
-        # 3. 有存活敌人被关闭门或未通电电梯阻断 -> 统一反查绑定机关直接去踩（不受 30u 限制）
-        for st in blocked:
-            unlock = self._plan_unlock_for_blocked(squad_xyz, st.pos, 'enemy')
-            if unlock is not None:
-                return unlock
+        # 3. 仅有受阻活怪时：若静态路线中更靠前的位置仍有未侦察的可达主线，优先侦察而非跳过主线去踩远端机关
+        if blocked:
+            earlier_scout = self._plan_earlier_reachable_scout(squad_xyz, blocked)
+            if earlier_scout is not None:
+                return earlier_scout
+
+            # 统一反查真正阻断该敌人的关闭门或未通电电梯并去踩绑定机关（不受 30u 限制）
+            for st in blocked:
+                unlock = self._plan_unlock_for_blocked(squad_xyz, st.pos, 'enemy')
+                if unlock is not None:
+                    return unlock
+
+            # 精确反查未命中（如多门级联阻断）时，回退至静态路线本分区主线解封机关
+            trig_action = self._plan_route_trigger(squad_xyz, None, True)
+            if trig_action is not None:
+                return trig_action
 
         # 4. 当前无已知可达活敌 -> 沿静态路线定点侦察未观测关卡集群，或向目标方向推进
         scout = choose_scout_target(self.state, squad_xyz)
