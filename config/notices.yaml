@@ -1,6 +1,18 @@
 # 公告列表，新的公告追加到文件顶部
 # pinned: true 的公告在客户端列表顶部置顶显示，可同时置顶多条；组内仍按文件顺序（新的在前）
 # 次要公告不再单列：移进「更新历史」条目的 items（日期倒序），正文保持原公告原文
+- id: notice_20261222
+  date: 2026-12-22
+  title: 【重要】新增无头启动脚本
+  type: important
+  pinned: true
+  content: |
+    <b style="color:var(--red);font-size:18px">【重要通知】新增无头启动脚本</b>
+    <b style="color:var(--red);font-size:18px">【风险提醒】已有用户反馈封号了半小时到一天不等的时间</b>
+
+    <b>【使用方法】</b>
+    项目根目录下增加了一个无头启动脚本，不会启动exe（可能并没什么卵用）。
+    双击运行 <code>start_nkas.bat</code>，<b style="color:var(--red)"></b>，随后即可启动 Python 后端，并在服务就绪时自动打开 Web UI。
 - id: notice_20261117_mirrorchyan
   date: 2026-11-17
   title: Mirror酱接入公告
