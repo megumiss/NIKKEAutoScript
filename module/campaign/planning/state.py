@@ -152,7 +152,13 @@ class WorldState:
         """按小队当前所处 NavMesh 三角面返回精确拓扑分区编号（隔墙/贴门绝不误判高分区）。"""
         ti = self.world.navmesh.locate_triangle(squad_xyz)
         if ti >= 0 and ti in self._tri_zones:
-            return self._tri_zones[ti]
+            zone = self._tri_zones[ti]
+            # 狭长跨门三角面覆盖关门两侧，单靠三角索引可能读到门后高分区，禁止凭此推高分区
+            if zone > self._highest_squad_zone and self.world.navmesh.is_tri_straddling_doors(
+                ti, self.blocking_doors()
+            ):
+                return self._highest_squad_zone
+            return zone
         return self._highest_squad_zone
 
     def sync_facilities_for_squad(self, squad_xyz: Sequence[float]) -> List[str]:

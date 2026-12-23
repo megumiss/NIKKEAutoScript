@@ -22,6 +22,34 @@ DOOR_CUT_MARGIN = 0.8
 DOOR_VERTICAL_TOL = 2.5
 # 传送门跳边的等效步行代价，鼓励直走同层道路、需要跨区时再走传送门。
 PORTAL_EDGE_COST = 8.0
+# 可行走三角面法线 Y 分量最小绝对值：剔除 bg_navi 沿路缘向上挤出的竖直空气墙（全章侧墙 |ny|<=0.172，真实坡面 >=0.440）。
+WALKABLE_MIN_NORMAL_Y = 0.25
+# 水平退化 T 型缝合面允许的最大垂直跨度（世界单位）：保留共线缝合面避免断连，同时剔除竖直退化边片。
+FLAT_SLIVER_MAX_Y_SPAN = 0.1
+
+
+def _filter_walkable_triangles(triangles: np.ndarray) -> np.ndarray:
+    """过滤 bg_navi 沿路缘挤出的竖直空气墙三角面，仅保留可行走路面及水平 T 型缝合面。
+
+    游戏原生 bg_navi 在所有可行走道路外轮廓垂直向上拉起约 3.7u 空气墙（|ny| <= 0.172），
+    若保留会导致小地图斜向射线先击中墙顶抬高 Y 坐标，以及寻路沿侧墙绕过关闭光幕门。
+    零面积但完全水平的共线退化面（y 跨度 <= 0.1）承担相邻三角 T 型缝合作用，必须保留。
+    若输入不含可行走路面则原样回退，避免构造空网格。
+    """
+    tris = np.ascontiguousarray(triangles, dtype=np.float64)
+    if len(tris) == 0:
+        return tris
+    e1 = tris[:, 1, :] - tris[:, 0, :]
+    e2 = tris[:, 2, :] - tris[:, 0, :]
+    normals = np.cross(e1, e2)
+    lens = np.linalg.norm(normals, axis=1)
+    y_span = tris[:, :, 1].max(axis=1) - tris[:, :, 1].min(axis=1)
+    is_wall = (
+        ((lens > 1e-6) & (np.abs(normals[:, 1]) < WALKABLE_MIN_NORMAL_Y * lens))
+        | ((lens <= 1e-6) & (y_span > FLAT_SLIVER_MAX_Y_SPAN))
+    )
+    kept = tris[~is_wall]
+    return kept if len(kept) > 0 else tris
 
 
 @dataclass(frozen=True)
@@ -89,7 +117,7 @@ class NavMesh:
     """单章 bg_navi 3D 三角网几何查询与图寻路引擎。"""
 
     def __init__(self, triangles: np.ndarray):
-        self.tris = np.ascontiguousarray(triangles, dtype=np.float64)   # (N, 3, 3)
+        self.tris = _filter_walkable_triangles(triangles)              # (N, 3, 3)
         self.num_tris = int(len(self.tris))
         self.v0 = self.tris[:, 0, :]
         self.v1 = self.tris[:, 1, :]
@@ -369,6 +397,18 @@ class NavMesh:
             self._door_cache.clear()
         self._door_cache[cache_key] = result
         return result
+
+    def is_tri_straddling_doors(
+        self,
+        tri_idx: int,
+        closed_doors: Iterable[DoorObj],
+        margin: float = DOOR_CUT_MARGIN,
+    ) -> bool:
+        """判断给定三角面索引是否横跨任一当前关闭光幕门（复用门拓扑缓存）。"""
+        if tri_idx < 0:
+            return False
+        _, _, straddling = self._door_topology(closed_doors, margin=margin)
+        return tri_idx in straddling
 
     @staticmethod
     def _side_key(
