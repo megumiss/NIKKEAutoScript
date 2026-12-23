@@ -28,6 +28,9 @@ from module.logger import logger
 MAX_RECENTER_PANS = 10
 # 拖回主镜头时，镜头中心已接近预期小队坐标却仍未见小队时的提前停止半径（世界单位）
 RECENTER_TARGET_TOL = 5.0
+# 离屏小队头像指示球位于「画面中心→小队」射线边缘，正中未偏移的拖屏起点而被 UI 吞掉手势；
+# 回正默认侧移 220px 绕开指示球热区，若某次拖屏几乎零位移则顺次切换侧移量避免原地死循环。
+RECENTER_LATERAL_OFFSETS = (220.0, -220.0, 380.0, -380.0, 0.0)
 # 跨屏拖移/回正经过低特征空白路段时，放行 needs_review 位姿继续推镜头的最低门限
 PAN_REVIEW_MIN_IOU = 0.55
 PAN_REVIEW_MIN_PRECISION = 0.90
@@ -82,6 +85,8 @@ def _recenter_camera_to_squad(
     if pan is None:
         return cur_obs
 
+    offset_idx = 0
+    consecutive_stalls = 0
     for step in range(1, max_pans + 1):
         if cur_obs.accepted and cur_obs.squad_xyz is not None:
             return cur_obs
@@ -114,10 +119,11 @@ def _recenter_camera_to_squad(
         use_target = target_xyz is not None and float(
             np.hypot(float(target_xyz[0]) - cur_cam_xz[0], float(target_xyz[2]) - cur_cam_xz[1])
         ) > RECENTER_TARGET_TOL
+        lateral = RECENTER_LATERAL_OFFSETS[offset_idx]
 
         if use_target:
             p1, p2, exp_dcam = pan.compute_scene_drag(
-                cur_pose, target_xyz, squad_foot=squad_foot
+                cur_pose, target_xyz, squad_foot=squad_foot, lateral_offset_px=lateral
             )
             expected_root = (
                 float(cur_root[0] + exp_dcam[0]),
@@ -131,7 +137,7 @@ def _recenter_camera_to_squad(
                 [CLIENT_W * 0.5 - arrow_uv[0], CLIENT_H * 0.5 - arrow_uv[1]],
                 dtype=np.float64,
             ) / max(float(pan.pan_gain), 0.25)
-            p1, p2 = _choose_pan_endpoints(drag_px, squad_foot=squad_foot)
+            p1, p2 = _choose_pan_endpoints(drag_px, squad_foot=squad_foot, lateral_offset_px=lateral)
             expected_root = None
             expected_cam_xz = None
             hint_desc = f'主场景小队箭头 ({arrow_uv[0]:.0f}, {arrow_uv[1]:.0f})'
@@ -167,11 +173,19 @@ def _recenter_camera_to_squad(
             if new_obs.accepted and cur_obs.squad_xyz is not None:
                 logger.info(f'镜头回正成功，已重新找回小队 3D {np.round(cur_obs.squad_xyz, 1).tolist()}。')
                 return cur_obs
-            # 若拖屏几乎未产生位移（仍在播聚焦过场或抵边），稍等片刻再试下一次
+            # 若拖屏几乎未产生位移（起点撞上离屏 UI 按钮、仍在播聚焦过场或抵边），切换侧移量并稍等再试
             new_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
             if float(np.linalg.norm(new_root[[0, 2]] - cur_root[[0, 2]])) < 1.0:
+                consecutive_stalls += 1
+                offset_idx = (offset_idx + 1) % len(RECENTER_LATERAL_OFFSETS)
+                if consecutive_stalls >= len(RECENTER_LATERAL_OFFSETS):
+                    logger.warning(f'镜头回正连续 {consecutive_stalls} 次切换起点仍无位移，提前结束本轮拖回。')
+                    return cur_obs
                 session.pause(0.6)
+            else:
+                consecutive_stalls = 0
         elif expected_root is not None:
+            consecutive_stalls = 0
             cur_fallback = expected_root
     return cur_obs
 
@@ -186,6 +200,7 @@ def wait_minimap_settled(session, timeout: float = 3.5) -> Optional[np.ndarray]:
         field = session.capture_field()
         last_field = field
         if minimap_state(field) != 'compact':
+            session.raise_if_nonfield(field)
             session.pause(0.25)
             continue
         panel = crop_panel(field, expanded=False)
@@ -221,11 +236,13 @@ def ensure_localized_frame(
 
     session.observer.reset_tracking()
     probe = session.capture_field()
+    session.raise_if_nonfield(probe)
     if minimap_state(probe) == 'expanded' or minimap_closed(probe):
         session.win.reset_minimap(expanded=False, reset=False)
     field = wait_minimap_settled(session, timeout=settle_timeout)
     if field is None:
         field = session.capture_field()
+    session.raise_if_nonfield(field)
     obs = session.observe(field, use_warm_start=False)
     if obs.accepted and obs.squad_xyz is not None:
         return obs
@@ -235,6 +252,13 @@ def ensure_localized_frame(
         obs = _recenter_camera_to_squad(session, obs, target_xyz=last_squad)
         if obs.accepted and obs.squad_xyz is not None:
             return obs
+
+    # 展开大地图前再次确认当前仍在野外且小地图处于可操作态，避免通关弹窗/黑屏转场覆盖时误抛异常浪费恢复次数
+    check_field = session.capture_field()
+    session.raise_if_nonfield(check_field)
+    if minimap_state(check_field) not in ('compact', 'expanded') and not minimap_closed(check_field):
+        logger.warning('当前画面小地图不可见且未命中已知非野外页面，跳过展开大地图。')
+        return obs
 
     # 紧凑面板视野不足或拖回仍未见小队时，展开大地图获取 5× 面积道路证据并搜索小队位置后再收起
     logger.info('紧凑小地图未能确认小队位置，展开大地图执行 3D 重定位与视野排查。')

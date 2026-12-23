@@ -13,8 +13,8 @@ from module.campaign.vision.frame import EXPANDED_ROI
 
 # 主场景安全可点击区域（避开小地图、顶部栏、底部按钮与右下章节角标）
 FIELD_SAFE_BOUNDS = (280.0, 175.0, 1480.0, 845.0)
-# 允许发送拖屏手势的客户区矩形（宽幅横带 + 中部纵带）
-PAN_REGIONS = ((60.0, 320.0, 1710.0, 860.0), (270.0, 110.0, 1490.0, 860.0))
+# 允许发送拖屏手势的客户区矩形（宽幅横带避开左下 EX/返回按钮 + 中部纵带避开左右边缘 HUD）
+PAN_REGIONS = ((60.0, 320.0, 1710.0, 740.0), (270.0, 110.0, 1490.0, 860.0))
 # 小队脚下排除半宽/半高（按下点避开小队角色，防止拖屏被游戏误读成原地点击）
 SQUAD_EXCLUDE_HALF = np.array([150.0, 180.0], dtype=np.float64)
 # 单次拖屏最大像素长度与默认跟手增益
@@ -32,8 +32,13 @@ def inside_bounds(uv: Sequence[float], bounds: Tuple[float, float, float, float]
 def _choose_pan_endpoints(
     drag_px: np.ndarray,
     squad_foot: Optional[Sequence[float]] = None,
+    lateral_offset_px: float = 0.0,
 ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
-    """选择容纳 drag_px 且按下点避开小队脚部的安全拖屏起止坐标。"""
+    """选择容纳 drag_px 且按下点避开小队脚部（及可选垂直侧移）的安全拖屏起止坐标。
+
+    lateral_offset_px 沿 drag_px 的法向平移整条拖拽线段并钳位在安全矩形内，
+    用于在镜头回正时绕开位于「画面中心→离屏小队」射线边缘的离屏头像 UI 按钮。
+    """
     dx, dy = float(drag_px[0]), float(drag_px[1])
     length = float(np.hypot(dx, dy))
     if length > MAX_SCENE_DRAG_PX:
@@ -59,6 +64,17 @@ def _choose_pan_endpoints(
     cx, cy = (l + r) * 0.5, (t + b) * 0.5
     start = np.array([cx - dx * 0.5, cy - dy * 0.5], dtype=np.float64)
     end = np.array([cx + dx * 0.5, cy + dy * 0.5], dtype=np.float64)
+
+    seg_len = float(np.hypot(dx, dy))
+    if abs(lateral_offset_px) > 1e-3 and seg_len > 1e-6:
+        perp = np.array([-dy / seg_len, dx / seg_len], dtype=np.float64)
+        shift = perp * float(lateral_offset_px)
+        min_x, max_x = min(start[0], end[0]), max(start[0], end[0])
+        min_y, max_y = min(start[1], end[1]), max(start[1], end[1])
+        shift[0] = float(np.clip(shift[0], l - min_x, r - max_x))
+        shift[1] = float(np.clip(shift[1], t - min_y, b - max_y))
+        start = start + shift
+        end = end + shift
 
     if squad_foot is not None:
         foot = np.asarray(squad_foot, dtype=np.float64)
@@ -95,6 +111,7 @@ class CameraPan:
         pose: FieldCameraPose,
         desired_target_xyz: Sequence[float],
         squad_foot: Optional[Sequence[float]] = None,
+        lateral_offset_px: float = 0.0,
     ) -> Tuple[Tuple[int, int], Tuple[int, int], np.ndarray]:
         """计算把主镜头中心移向 desired_target_xyz 所需的客户区安全拖屏起止点。
 
@@ -106,7 +123,11 @@ class CameraPan:
         # J: d(screen_uv) = J @ d(cam_xz)；实机跟手增益 pan_gain ≈ 0.47，故所需拖屏向量 = (J @ dcam) / pan_gain
         j_mat = self.field_cam.screen_jacobian([cur_xz[0], pose.target_y, cur_xz[1]], pose)
         drag_px = (j_mat @ dcam) / self.pan_gain
-        p1, p2 = _choose_pan_endpoints(drag_px, squad_foot=squad_foot)
+        p1, p2 = _choose_pan_endpoints(
+            drag_px,
+            squad_foot=squad_foot,
+            lateral_offset_px=lateral_offset_px,
+        )
         actual_drag = np.array([p2[0] - p1[0], p2[1] - p1[1]], dtype=np.float64)
         expected_dcam = np.linalg.solve(j_mat, actual_drag * self.pan_gain)
         return p1, p2, expected_dcam
