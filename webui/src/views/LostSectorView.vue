@@ -207,7 +207,7 @@ onMounted(async () => {
         <div class="ls-hero-copy">
           <span class="ls-eyebrow">NIKKE · LOST SECTOR ATLAS</span>
           <h2>迷失地区攻略图鉴</h2>
-          <p class="ls-hero-note">注意事项：求解步骤可能不准确，仅供参考，请以游戏内实际情况为准。</p>
+          <p class="ls-hero-note">注意事项：目前只验证了前8关的步骤，其余关卡可能有错误，如果发现问题请反馈。</p>
         </div>
         <div v-if="allLevels.length" class="ls-hero-stats">
           <div><strong>{{ catalogCounts.levels }}</strong><span>关卡</span></div>
