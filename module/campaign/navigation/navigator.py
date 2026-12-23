@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import time
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -363,8 +363,15 @@ class Navigator:
         arrival_tol: float = ARRIVAL_TOL_WORLD,
         max_steps: int = 16,
         stop_on_battle: bool = True,
+        goal_click_resolver: Optional[
+            Callable[[FrameObservation, bool], Optional[Tuple[Tuple[float, float], str]]]
+        ] = None,
     ) -> MoveOutcome:
-        """沿 3D NavPath 执行步进步行与传送门跳转，直到抵达终点、触发战斗或受阻。"""
+        """沿 3D NavPath 执行步进步行与传送门跳转，直到抵达终点、触发战斗或受阻。
+
+        可选传入 `goal_click_resolver(obs, allow_clamped)`：当当前步行步的目标即整条路径的最终终点时，
+        优先使用解析器返回的实测屏幕坐标（例如地面机关的 YOLO 检测框中心），未命中再回退 3D 投影坐标。
+        """
         obs = initial_obs
         if not obs.accepted or obs.squad_xyz is None:
             return MoveOutcome(status='lost', observation=obs, reason='no_initial_squad')
@@ -436,7 +443,24 @@ class Navigator:
                     avoid_rad = self.session.state.ex_avoid_radius(EX_AVOID_RADIUS)
                     step_target = _pick_direct_target(seg.points, sq, avoid_pts, avoid_rad)
 
-                click_uv, obs = self.bring_into_view(step_target, obs)
+                is_final_goal_step = (
+                    goal_click_resolver is not None
+                    and not next_is_portal
+                    and seg_idx == len(path.segments) - 1
+                    and float(np.linalg.norm(np.asarray(step_target, dtype=np.float64) - goal_xyz)) <= 1e-2
+                )
+                click_uv: Optional[Tuple[float, float]] = None
+                click_source = ''
+                if is_final_goal_step:
+                    resolved = goal_click_resolver(obs, False)
+                    if resolved is not None:
+                        click_uv, click_source = resolved
+                if click_uv is None:
+                    click_uv, obs = self.bring_into_view(step_target, obs)
+                    if is_final_goal_step:
+                        resolved = goal_click_resolver(obs, True)
+                        if resolved is not None:
+                            click_uv, click_source = resolved
                 if click_uv is None:
                     return MoveOutcome(status='stalled', observation=obs, reason='target_cannot_pan_into_view')
 
@@ -448,10 +472,11 @@ class Navigator:
                 steps += 1
                 step_dist = float(np.linalg.norm(np.asarray(step_target, dtype=np.float64) - sq))
                 wait_timeout = max(6.5, min(30.0, step_dist / 3.2 + 5.5))
+                source_suffix = f' [{click_source}]' if click_source else ''
                 logger.info(
                     f'导航第 {steps} 步：小队 {np.round(sq, 1).tolist()} → '
                     f'目标 {np.round(step_target, 1).tolist()}（距目标 {step_dist:.1f}，段余 {rem:.1f}），'
-                    f'点击 ({click_uv[0]:.0f}, {click_uv[1]:.0f})'
+                    f'点击 ({click_uv[0]:.0f}, {click_uv[1]:.0f}){source_suffix}'
                 )
                 self.session.click_client(click_uv[0], click_uv[1])
                 wait_state, new_obs = self.wait_settled(

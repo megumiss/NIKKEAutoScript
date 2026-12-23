@@ -1,14 +1,15 @@
 """基于游戏真值 3D 实体的高层交互动作：交战、踩机关解封、拾取收集品与定点展开侦察。"""
 
-from typing import Optional
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
 from module.campaign.navigation.camera_pan import FIELD_SAFE_BOUNDS, inside_bounds
-from module.campaign.navigation.navigator import Navigator
+from module.campaign.navigation.navigator import FIELD_CLAMPED_BOUNDS, Navigator
 from module.campaign.noncombat import SceneRequired
 from module.campaign.planning.planner import PlannedAction
 from module.campaign.planning.scout import choose_scout_target
+from module.campaign.vision.frame import is_hud_point
 from module.campaign.vision.observer import FrameObservation
 from module.logger import logger
 
@@ -16,14 +17,19 @@ MAX_BATTLE_RETRIES = 2
 # 踩机关步行到位与最终 3D 确认半径（世界单位）：不依赖 YOLO 猜 off/on，纯以小队 3D 坐标踩中为准
 TRIGGER_ARRIVAL_TOL = 1.5
 TRIGGER_CONFIRM_RADIUS = 1.8
+# 目标为地面机关时，从主场景原始检测框回退匹配目标投影的最大像素容差（覆盖跨屏 zero_fit 误差）
+TRIGGER_YOLO_FALLBACK_MAX_PX = 170.0
 # 战后按小队实际 3D 站位识别途经拦截战的距离上限与差值门槛（世界单位）
 INTERCEPT_CLEAR_MAX_DIST = 7.5
 INTERCEPT_CLEAR_MARGIN = 2.5
 PLANNED_CLEAR_MAX_DIST = 12.0
-# 单次展开小地图连扫最多连续核验的未观测目标数与总拖拽步数
+# 单次展开小地图连扫最多连续核验的未观测目标数、总拖拽步数与单站拖拽上限
 MAX_SCOUT_STAGES = 5
-MAX_SCOUT_TOTAL_PANS = 10
-MAX_SCOUT_PANS_PER_STAGE = 4
+MAX_SCOUT_TOTAL_PANS = 14
+MAX_SCOUT_PANS_PER_STAGE = 8
+# 展开小地图拖拽后视角位移低于该值视为抵边停滞，连续达到上限后跳过本站避免死循环
+SCOUT_PAN_STALL_WORLD = 2.0
+MAX_SCOUT_STALL_PANS = 2
 
 
 class BattleFailed(RuntimeError):
@@ -176,20 +182,110 @@ def engage_enemy(session, navigator: Navigator, action: PlannedAction, obs: Fram
     return cur_obs
 
 
-def _observed_trigger_click(trigger_id: str, obs: FrameObservation) -> Optional[tuple]:
-    """若本帧主场景检出对应机关且落点安全，返回实测检测框中心用于最后一步精准踩踏。"""
+def _trigger_uv_clickable(uv: Sequence[float], *, allow_clamped: bool) -> bool:
+    """判断地面机关点击坐标是否位于安全可点击区（allow_clamped 时放宽至非 HUD 宽松区）。"""
+    if inside_bounds(uv, FIELD_SAFE_BOUNDS):
+        return True
+    return bool(
+        allow_clamped
+        and inside_bounds(uv, FIELD_CLAMPED_BOUNDS)
+        and not is_hud_point(float(uv[0]), float(uv[1]))
+    )
+
+
+def _observed_trigger_click(
+    session,
+    trigger_id: str,
+    target_xyz: Sequence[float],
+    obs: FrameObservation,
+    *,
+    allow_clamped: bool = False,
+) -> Optional[Tuple[Tuple[float, float], str]]:
+    """优先返回本帧 YOLO 检出的目标地面机关中心与来源说明，避免跨屏 zero_fit 或高差造成 3D 投影偏点。
+
+    先查已按 trigger_id 绑定好的 `obs.triggers`；若因跨屏投影偏差略超一对一阈值而未绑定，
+    再从 `obs.scene_detections` 的地面机关检测框中按最近投影匹配（170px 内且不更靠近其他已知机关）。
+    """
     for trig in obs.triggers:
-        if trig.trigger_id == trigger_id and inside_bounds(trig.screen_uv, FIELD_SAFE_BOUNDS):
-            return (float(trig.screen_uv[0]), float(trig.screen_uv[1]))
-    return None
+        if trig.trigger_id == trigger_id and _trigger_uv_clickable(trig.screen_uv, allow_clamped=allow_clamped):
+            return (
+                (float(trig.screen_uv[0]), float(trig.screen_uv[1])),
+                f'YOLO 机关框({trig.state}, conf={trig.confidence:.2f})',
+            )
+
+    if obs.field_camera is None or not obs.scene_detections:
+        return None
+    sw_dets = [
+        d for d in obs.scene_detections
+        if d.label in ('scene_ground_mechanism_off', 'scene_ground_mechanism_on')
+    ]
+    if not sw_dets:
+        return None
+
+    field_cam = session.observer.field_cam
+    uv_target, _, ok_target = field_cam.world_to_screen(
+        np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
+        obs.field_camera,
+    )
+    if not ok_target[0]:
+        return None
+    tu, tv = float(uv_target[0, 0]), float(uv_target[0, 1])
+
+    other_pts = [t.pos for t in session.world.triggers if t.id != trigger_id]
+    other_uvs = []
+    if other_pts:
+        ouvs, _, ook = field_cam.world_to_screen(
+            np.asarray(other_pts, dtype=np.float64),
+            obs.field_camera,
+        )
+        other_uvs = [(float(u[0]), float(u[1])) for u, valid in zip(ouvs, ook) if valid]
+
+    best = None
+    for det in sw_dets:
+        if not _trigger_uv_clickable((det.cx, det.cy), allow_clamped=allow_clamped):
+            continue
+        err = float(np.hypot(det.cx - tu, det.cy - tv))
+        if err > TRIGGER_YOLO_FALLBACK_MAX_PX:
+            continue
+        # 避免双机关同屏时误吸到另一座更近的已知机关框
+        if any(float(np.hypot(det.cx - ou, det.cy - ov)) <= err for ou, ov in other_uvs):
+            continue
+        key = (err, -det.confidence)
+        if best is None or key < best[0]:
+            best = (key, err, det)
+    if best is None:
+        return None
+    _, err, det = best
+    state = 'on' if det.label.endswith('_on') else 'off'
+    return (
+        (float(det.cx), float(det.cy)),
+        f'YOLO 机关近邻({state}, conf={det.confidence:.2f}, Δ={err:.0f}px)',
+    )
 
 
 def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: FrameObservation) -> FrameObservation:
-    """导航踩踏指定地面机关（不依赖 YOLO 判 off/on，纯以小队 3D 坐标踩中中心半径确认）。"""
+    """导航踩踏指定地面机关（优先使用 YOLO 实测机关中心点击，最终仍以小队 3D 坐标踩中半径确认）。"""
     assert action.path is not None and action.target_xyz is not None
     logger.info(f'前往地面机关 {action.label}（解锁 {action.blocking_door_id}，距离 {action.path.distance:.1f}）')
+
+    def _resolve_trigger_click(
+        frame_obs: FrameObservation,
+        allow_clamped: bool,
+    ) -> Optional[Tuple[Tuple[float, float], str]]:
+        return _observed_trigger_click(
+            session,
+            action.target_id,
+            action.target_xyz,
+            frame_obs,
+            allow_clamped=allow_clamped,
+        )
+
     outcome = navigator.move_along_path(
-        action.path, obs, arrival_tol=TRIGGER_ARRIVAL_TOL, stop_on_battle=True
+        action.path,
+        obs,
+        arrival_tol=TRIGGER_ARRIVAL_TOL,
+        stop_on_battle=True,
+        goal_click_resolver=_resolve_trigger_click,
     )
     cur_obs = outcome.observation or obs
 
@@ -206,13 +302,23 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
         if cur_obs.squad_xyz is not None else float('inf')
     )
 
-    # 若停在机关边缘（1.8u ~ 5.5u），再精准补点一次机关中心确保小队真正踩上按钮
+    # 若停在机关边缘（1.8u ~ 5.5u），再精准补点一次机关中心确保小队真正踩上按钮（优先 YOLO 实测框）
     if outcome.status != 'blocked' and TRIGGER_CONFIRM_RADIUS < dist <= 5.5:
-        click_uv = _observed_trigger_click(action.target_id, cur_obs)
-        if click_uv is None:
+        resolved = _resolve_trigger_click(cur_obs, True)
+        click_uv: Optional[Tuple[float, float]] = None
+        click_source = '3D 投影'
+        if resolved is not None:
+            click_uv, click_source = resolved
+        else:
             click_uv, cur_obs = navigator.bring_into_view(action.target_xyz, cur_obs)
+            resolved_after = _resolve_trigger_click(cur_obs, True)
+            if resolved_after is not None:
+                click_uv, click_source = resolved_after
         if click_uv is not None:
-            logger.info(f'机关 {action.label} 距中心 {dist:.1f}，补点精准落点 ({click_uv[0]:.0f}, {click_uv[1]:.0f}) 踩实。')
+            logger.info(
+                f'机关 {action.label} 距中心 {dist:.1f}，补点精准落点 '
+                f'({click_uv[0]:.0f}, {click_uv[1]:.0f}) [{click_source}] 踩实。'
+            )
             session.click_client(click_uv[0], click_uv[1])
             wait_state, new_obs = navigator.wait_settled(
                 expected_root=cur_obs.localization.root_xyz if cur_obs.localization else None,
@@ -329,7 +435,11 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
             )
             stage_pans = 0
             covered = False
+            pan_stalled = False
+            stalled_pans = 0
+            prev_root = None
             last_root = None
+            last_dist_xz = float('inf')
 
             while stage_pans <= MAX_SCOUT_PANS_PER_STAGE:
                 field = session.capture_field()
@@ -339,6 +449,14 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
                     break
                 session.merge_observation(exp_obs)
                 last_root = exp_obs.localization.root_xyz
+                last_dist_xz = float(np.hypot(last_root[0] - cur_xyz[0], last_root[2] - cur_xyz[2]))
+
+                if stage_pans > 0 and prev_root is not None:
+                    moved_xz = float(np.hypot(last_root[0] - prev_root[0], last_root[2] - prev_root[2]))
+                    if moved_xz < SCOUT_PAN_STALL_WORLD:
+                        stalled_pans += 1
+                    else:
+                        stalled_pans = 0
 
                 # 仅在发现不晚于本站路线序的可达活怪时提前结束本站拖屏，避免后序活怪打断前序侦察
                 ready_count = _has_route_ready_combat_target(session, squad_xyz, cur_stage_id)
@@ -349,8 +467,7 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
                     covered = True
                     break
 
-                dist_xz = float(np.hypot(last_root[0] - cur_xyz[0], last_root[2] - cur_xyz[2]))
-                if (cur_stage_id is not None and cur_stage_id in exp_obs.visible_stage_ids) or dist_xz <= 12.0:
+                if (cur_stage_id is not None and cur_stage_id in exp_obs.visible_stage_ids) or last_dist_xz <= 12.0:
                     logger.info(f'展开连扫已覆盖 {cur_label}（本站拖拽 {stage_pans} 次），补采一帧复核阴性状态。')
                     session.pause(0.35)
                     confirm_obs = session.observe(session.capture_field(), use_warm_start=True)
@@ -359,17 +476,34 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
                     covered = True
                     break
 
+                if stalled_pans >= MAX_SCOUT_STALL_PANS:
+                    pan_stalled = True
+                    break
+
                 if stage_pans >= MAX_SCOUT_PANS_PER_STAGE or total_pans >= MAX_SCOUT_TOTAL_PANS:
                     break
+                prev_root = last_root
                 p1, p2 = pan.compute_expanded_pan(last_root, cur_xyz)
                 session.drag_client(p1, p2, speed=1.2)
                 session.pause(0.55)
                 stage_pans += 1
                 total_pans += 1
 
-            # 仅在真正覆盖目标后才写入 scouted_stages，避免定位失败导致跳过侦察
+            # 仅在真正覆盖目标，或定位正常但本站耗尽拖屏上限/抵边停滞时标记跳过，避免反复开关小地图死循环
             if cur_stage_id is not None and covered:
                 session.state.scouted_stages.add(cur_stage_id)
+                session.state.pan_unreachable_scout_stages.discard(cur_stage_id)
+            elif (
+                cur_stage_id is not None
+                and last_root is not None
+                and (stage_pans >= MAX_SCOUT_PANS_PER_STAGE or pan_stalled)
+            ):
+                reason = '视角已抵边界' if pan_stalled else f'已达单站拖屏上限 {stage_pans} 次'
+                logger.warning(
+                    f'展开连扫未能覆盖 {cur_label}（{reason}，最近距离 {last_dist_xz:.1f}），'
+                    f'暂跳过本次侦察并继续推进。'
+                )
+                session.state.mark_stage_scout_unreachable(cur_stage_id)
             if cur_stage_id is not None:
                 visited_ids.add(cur_stage_id)
             stages_done += 1

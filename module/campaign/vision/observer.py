@@ -657,7 +657,7 @@ class CampaignObserver:
             return []
         pts = np.asarray([t.pos for t in world.triggers], dtype=np.float64)
         results: List[ObservedTrigger] = []
-        for ti, di, _ in self._match_screen_entities(pts, pose, sw_dets, SCENE_MATCH_MAX_PX):
+        for ti, di, _ in self._match_screen_entities(pts, pose, sw_dets, SCENE_MATCH_MAX_PX + 25.0):
             trig = world.triggers[ti]
             det = sw_dets[di]
             state = 'on' if det.label.endswith('_on') else 'off'

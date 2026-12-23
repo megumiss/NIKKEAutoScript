@@ -119,6 +119,8 @@ class WorldState:
             it.id: ItemRecord(item_id=it.id) for it in world.items
         }
         self.scouted_stages: Set[int] = set()
+        # 展开小地图因跨度超限或视角抵边暂未覆盖的关卡，跨传送门/电梯后自动清除以允许近距重扫
+        self.pan_unreachable_scout_stages: Set[int] = set()
         # 误触 EX 准备弹窗后记录的强化避让半径（stage_id -> radius），防止路线反复擦边弹窗
         self.ex_avoid_boost: Dict[int, float] = {}
 
@@ -356,8 +358,20 @@ class WorldState:
                 trec.failures = 0
         return True
 
+    def mark_stage_scout_unreachable(self, stage_id: int):
+        """标记展开小地图在当前区域无法拖屏覆盖的关卡，避免反复开关小地图死循环。
+
+        关卡会同步加入 scouted_stages 与 pan_unreachable_scout_stages；待小队通过传送门或电梯进入新区域后，
+        `mark_portal_used()` 会自动清除该暂跳标记，允许在新区域重新侦察。
+        """
+        self.scouted_stages.add(stage_id)
+        self.pan_unreachable_scout_stages.add(stage_id)
+
     def mark_portal_used(self, portal_set_id: str) -> bool:
-        """确认通过传送门后更新状态：portal_type=1 单向翻转电梯翻转当前有效通行方向。"""
+        """确认通过传送门后更新状态：清除跨区暂跳侦察标记，并对 portal_type=1 单向翻转电梯翻转通行方向。"""
+        if self.pan_unreachable_scout_stages:
+            self.scouted_stages.difference_update(self.pan_unreachable_scout_stages)
+            self.pan_unreachable_scout_stages.clear()
         pobj = self.world.portal_set_by_id.get(portal_set_id)
         prec = self.portal_sets.get(portal_set_id)
         if pobj is None or prec is None or pobj.portal_type != 1:
@@ -380,8 +394,13 @@ class WorldState:
         return True
 
     def mark_portal_stalled_flip(self, portal_set_id: str) -> bool:
-        """单向翻转电梯入口受阻自愈：复用方向翻转逻辑避免死磕闭合底座。"""
-        return self.mark_portal_used(portal_set_id)
+        """单向翻转电梯入口受阻自愈：仅翻转 portal_type=1 电梯朝向，不触发跨区侦察重置。"""
+        pobj = self.world.portal_set_by_id.get(portal_set_id)
+        prec = self.portal_sets.get(portal_set_id)
+        if pobj is None or prec is None or pobj.portal_type != 1:
+            return False
+        prec.reversed = not prec.reversed
+        return True
 
     def mark_trigger_failed(self, trigger_id: str):
         rec = self.triggers.get(trigger_id)

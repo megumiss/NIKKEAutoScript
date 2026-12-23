@@ -150,7 +150,7 @@ class CameraPan:
         self,
         current_root_xyz: Sequence[float],
         desired_world_xyz: Sequence[float],
-        max_drag_px: float = 240.0,
+        max_drag_px: float = 320.0,
     ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
         """在展开小地图面板内计算把 desired_world_xyz 拖至面板中央所需的安全拖动起止点。"""
         uv, _, valid = self.mm_cam.world_to_panel(
