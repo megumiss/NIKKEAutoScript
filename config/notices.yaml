@@ -48,6 +48,15 @@
   type: info
   pinned: true
   items:
+    - id: notice_20261223
+      date: 2026-12-23
+      title: 更新主线自动推图/增加迷失地区攻略
+      content: |
+        <b>重写主线自动推图</b>
+        现在几乎可以做到0报错0接管了
+        
+        <b>增加迷失地区攻略</b>
+        目前只验证了前8关的步骤，其余关卡可能有错误，如果发现问题请反馈
     - id: notice_20261121_auto_main_story
       date: 2026-11-21
       title: 支持主线自动推图
