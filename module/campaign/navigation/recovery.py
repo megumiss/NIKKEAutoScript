@@ -5,6 +5,7 @@
 蓝路像素稳定，必要时展开大地图获取全局大视野确认小队 3D 坐标后收起。
 """
 
+from dataclasses import replace
 import time
 from typing import Optional, Sequence, Tuple
 
@@ -15,6 +16,7 @@ from module.campaign.vision.camera import ARROW_GROUND_OFFSET_PX
 from module.campaign.vision.frame import (
     CLIENT_H,
     CLIENT_W,
+    COMPACT_BOX,
     crop_panel,
     extract_road_and_valid,
     minimap_closed,
@@ -217,6 +219,46 @@ def wait_minimap_settled(session, timeout: float = 3.5) -> Optional[np.ndarray]:
     return last_field
 
 
+def _enrich_compact_from_expanded(
+    session,
+    compact_field: np.ndarray,
+    obs_exp: FrameObservation,
+) -> Optional[FrameObservation]:
+    """当展开大地图已确认小队 3D 坐标而紧凑小地图未能独立确认时，基于无遮挡主画面补全 FieldCamera。
+
+    以 obs_exp 刚确认的 localization 与 squad_xyz 构造紧凑态观测并执行 scene.onnx + FieldCamera 拟合；
+    由于 obs_exp 已合并过小地图阴性可视集，此处清空 visible_stage_ids 防止重复累加 absent_confirm。
+    """
+    if (
+        compact_field is None
+        or minimap_state(compact_field) != 'compact'
+        or not obs_exp.accepted
+        or obs_exp.squad_xyz is None
+        or obs_exp.localization is None
+        or obs_exp.localization.root_xyz is None
+    ):
+        return None
+    compact_size = (COMPACT_BOX[2] - COMPACT_BOX[0], COMPACT_BOX[3] - COMPACT_BOX[1])
+    synth = replace(
+        obs_exp,
+        minimap_mode='compact',
+        squad_panel_px=None,
+        panel_size=compact_size,
+        panel_jpeg_b64=None,
+        visible_stage_ids=(),
+        field_camera=None,
+    )
+    enriched = session.enrich_scene(compact_field, synth)
+    if enriched.field_camera is None:
+        return None
+    logger.info(
+        f'紧凑小地图未能独立确认小队，已复用展开大地图定位并补全主相机'
+        f'（{enriched.field_camera.method}，锚点 {enriched.field_camera.n_anchors}，'
+        f'小队 3D {np.round(enriched.squad_xyz, 1).tolist()}）。'
+    )
+    return enriched
+
+
 def ensure_localized_frame(
     session,
     initial_obs: Optional[FrameObservation] = None,
@@ -272,10 +314,26 @@ def ensure_localized_frame(
     finally:
         session.win.reset_minimap(expanded=False, reset=False)
 
+    exp_root = (
+        obs_exp.localization.root_xyz
+        if (obs_exp is not None and obs_exp.accepted and obs_exp.localization is not None)
+        else None
+    )
     field_c = wait_minimap_settled(session, timeout=2.0)
     if field_c is None:
         field_c = session.capture_field()
-    obs_c = session.observe(field_c, use_warm_start=False)
+    session.raise_if_nonfield(field_c)
+
+    # 优先复用大地图刚确认的 exp_root 对紧凑小地图做热启动定位，减少低特征/对称路口全局失配
+    obs_c = (
+        session.observe(field_c, use_warm_start=True, expected_root=exp_root)
+        if exp_root is not None
+        else session.observe(field_c, use_warm_start=False)
+    )
+    if exp_root is not None and not (obs_c.accepted and obs_c.squad_xyz is not None):
+        obs_global = session.observe(field_c, use_warm_start=False)
+        if obs_global.accepted and (obs_global.squad_xyz is not None or not obs_c.accepted):
+            obs_c = obs_global
     if obs_c.accepted and obs_c.squad_xyz is not None:
         return obs_c
 
@@ -284,15 +342,12 @@ def ensure_localized_frame(
         if (obs_exp is not None and obs_exp.squad_xyz is not None)
         else last_squad
     )
-    exp_root = (
-        obs_exp.localization.root_xyz
-        if (obs_exp is not None and obs_exp.accepted and obs_exp.localization is not None)
-        else None
-    )
+    recentered_tried = False
     if obs_c.squad_xyz is None and (
         pan_usable_observation(obs_c)
         or (exp_root is not None and squad_hint is not None)
     ):
+        recentered_tried = True
         obs_c = _recenter_camera_to_squad(
             session,
             obs_c,
@@ -302,6 +357,12 @@ def ensure_localized_frame(
         if obs_c.accepted and obs_c.squad_xyz is not None:
             return obs_c
 
-    if obs_c.accepted:
-        return obs_c
-    return obs_exp if (obs_exp is not None and obs_exp.accepted) else obs_c
+    # 绝不裸返回 field_camera=None 的展开态观测，避免导航在 bring_into_view 立即失败并反复开关大地图
+    if obs_exp is not None and obs_exp.accepted and obs_exp.squad_xyz is not None:
+        enrich_field = session.capture_field() if recentered_tried else field_c
+        session.raise_if_nonfield(enrich_field)
+        enriched = _enrich_compact_from_expanded(session, enrich_field, obs_exp)
+        if enriched is not None:
+            return enriched
+
+    return obs_c
