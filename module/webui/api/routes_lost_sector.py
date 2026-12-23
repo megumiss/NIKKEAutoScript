@@ -8,7 +8,7 @@
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 
-from module.campaign.map.paths import DEFAULT_LOST_SECTOR_ROOT
+from module.campaign.world.catalog import DEFAULT_LOST_SECTOR_ROOT
 
 
 async def asset(request: Request):

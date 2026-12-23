@@ -1,27 +1,64 @@
-"""一次截图的共享输入、互斥小地图状态和推理缓存命名空间。"""
+"""1776×999 客户区帧校验、小地图三态判定与蓝路/迷雾掩码提取。"""
 
-from contextlib import contextmanager
-from contextvars import ContextVar
-from functools import cached_property
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
 
-from module.campaign.vision.minimap import map_visible, minimap_control_visible
+CLIENT_W = 1776
+CLIENT_H = 999
+CLIENT_SHAPE = (CLIENT_H, CLIENT_W, 3)
 
-CLIENT_SHAPE = (999, 1776, 3)
-COMPACT_ROI = (25, 96, 243, 307)
-EXPANDED_ROI = (644, 280, 1130, 742)
-_CURRENT_FRAME = ContextVar('campaign_vision_frame', default=None)
+# 1776×999 客户区下的紧凑/展开小地图精确裁框（与 MiniMapCamera HUD 标定一致）
+COMPACT_BOX = (27, 87, 225, 285)      # 198×198
+EXPANDED_ROI = (644, 280, 1130, 742)  # 486×462
+# compact.onnx 模型训练输入裁框（基于 1920×1080 缩放图）
+COMPACT_YOLO_ROI_1080 = (25, 96, 243, 307)
+
+# 与游戏 MiniMap road_rgba 一致的 B-R 蓝路色差阈值
+DEFAULT_CHROMA_THRESHOLD = 89.25
 
 
-def minimap_state(image):
-    """识别完整客户区的小地图形态，返回 compact、expanded，关闭或未知时返回 None。
+def validate_client_frame(image: np.ndarray) -> np.ndarray:
+    """校验 1776×999 uint8 BGR 客户区截图。"""
+    if image is None or image.shape != CLIENT_SHAPE or image.dtype != np.uint8:
+        raise ValueError(f'需要 {CLIENT_W}×{CLIENT_H} uint8 BGR 客户区截图。')
+    return image
 
-    展开态必须同时具有中央地图面板及其左上控件，并且左上紧凑控件已经消失。
-    部分章节展开后仍有紧凑面板的暗色残影，因此不能先凭残影否决展开态。
-    单独的大面积青蓝色可能来自雪地等场景，不能作为展开或输入坐标可用的依据。
-    """
+
+def map_visible(panel: np.ndarray) -> bool:
+    """以小地图底板青蓝色像素占比判断面板是否呈现，不代表章节已确认。"""
+    if panel is None or panel.size == 0:
+        return False
+    hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
+    return bool(((hsv[:, :, 0] >= 85) & (hsv[:, :, 0] <= 115) & (hsv[:, :, 1] > 40)).mean() >= 0.45)
+
+
+def minimap_control_visible(patch: np.ndarray) -> bool:
+    """识别小地图放大/缩小控件的白色外框及内部孔洞。"""
+    if patch is None or patch.size == 0:
+        return False
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    white = cv2.inRange(hsv, (0, 0, 185), (179, 90, 255))
+    contours, hierarchy = cv2.findContours(white, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is None:
+        return False
+    for contour, relation in zip(contours, hierarchy[0]):
+        child = relation[2]
+        x, y, width, height = cv2.boundingRect(contour)
+        if (child >= 0 and 18 <= width <= 32 and 18 <= height <= 32
+                and np.linalg.norm(np.array([x + width / 2, y + height / 2]) - 22) < 8
+                and 200 <= cv2.contourArea(contour) <= 550):
+            while child >= 0:
+                if 80 <= cv2.contourArea(contours[child]) <= 350:
+                    return True
+                child = hierarchy[0][child][0]
+    return False
+
+
+def minimap_state(image: np.ndarray) -> Optional[str]:
+    """识别小地图形态，返回 'compact'、'expanded'，关闭或过渡帧返回 None。"""
+    validate_client_frame(image)
     compact_control = minimap_control_visible(image[76:120, 20:64])
     left, top, right, bottom = EXPANDED_ROI
     x, y = left + 14, top - 11
@@ -33,69 +70,55 @@ def minimap_state(image):
     return None
 
 
-class FrameInputs:
-    """在一次观测期间复用裁图，缩略与展开只会选中一个，不跨截图沿用状态。
-
-    创建时保存原图的只读副本，不改变调用方数组；外部继续截图或改图不会混入本次观测。
-    派生面板也是独立只读数组，避免某个消费者污染其他消费者与检测缓存。
-    """
-
-    def __init__(self, image):
-        """校验客户区输入并分配独立缓存令牌，避免不同截图的结果相互混用。"""
-        if image is None or image.shape != CLIENT_SHAPE or image.dtype != np.uint8:
-            raise ValueError('Campaign observation expects a 1776x999 uint8 BGR client frame.')
-        self.source = image
-        self.image = image.copy()
-        self.image.flags.writeable = False
-        self.token = object()
-
-    @cached_property
-    def compact(self):
-        """按既有标定先归一化至 1920×1080，再裁出 218×211 缩略面板。"""
-        left, top, right, bottom = COMPACT_ROI
-        panel = cv2.resize(self.image, (1920, 1080))[top:bottom, left:right].copy()
-        panel.flags.writeable = False
-        return panel
-
-    @cached_property
-    def expanded(self):
-        """保留展开面板的原始 486×462 像素，不进行第二次缩放或重新裁边。"""
-        left, top, right, bottom = EXPANDED_ROI
-        panel = self.image[top:bottom, left:right].copy()
-        panel.flags.writeable = False
-        return panel
-
-    @cached_property
-    def mode(self):
-        """使用完整客户区的共享判据，过渡帧不能用上一次模式猜测当前面板。"""
-        return minimap_state(self.image)
-
-    @property
-    def panel(self):
-        """只返回当前选中的面板；关闭或未知状态不触发任一小地图模型。"""
-        return getattr(self, self.mode) if self.mode is not None else None
+def minimap_closed(image: np.ndarray) -> bool:
+    """判断小地图是否处于被手动关闭后的左上角水滴箭头态。"""
+    validate_client_frame(image)
+    if minimap_state(image) is not None:
+        return False
+    patch = image[76:120, 20:64]
+    if not minimap_control_visible(patch):
+        return False
+    return float(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).mean()) < 135.0
 
 
-def frame_inputs(image):
-    """在当前观测内返回同一输入对象，作用域外则创建不会跨调用残留的临时对象。"""
-    current = _CURRENT_FRAME.get()
-    if current is not None and (current.image is image or current.source is image):
-        return current
-    return FrameInputs(image)
+def crop_panel(image: np.ndarray, expanded: bool) -> np.ndarray:
+    """裁剪 1776×999 客户区中的紧凑 (198×198) 或展开 (486×462) 小地图面板。"""
+    validate_client_frame(image)
+    x0, y0, x1, y1 = EXPANDED_ROI if expanded else COMPACT_BOX
+    return np.ascontiguousarray(image[y0:y1, x0:x1])
 
 
-def inference_frame_token():
-    """为同帧的不同裁图数组提供共同命名空间，便于共享相同像素的原始模型输出。"""
-    current = _CURRENT_FRAME.get()
-    return current.token if current is not None else None
+def extract_road_and_valid(
+    panel_bgr: np.ndarray,
+    expanded: bool,
+    chroma_threshold: float = DEFAULT_CHROMA_THRESHOLD,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """从小地图面板提取二值蓝路掩码、有效非 UI 掩码与暗部战争迷雾掩码。"""
+    b = panel_bgr[:, :, 0].astype(np.float32)
+    r = panel_bgr[:, :, 2].astype(np.float32)
+    road = ((b - r) > chroma_threshold).astype(np.uint8)
+
+    valid = np.ones_like(road, dtype=np.uint8)
+    if expanded:
+        valid[:18, :24] = 0
+        valid[-18:, :] = 0
+    else:
+        # 屏蔽左上放大镜、右上关闭叉、右下遗物计数角标
+        valid[:26, :30] = 0
+        valid[:26, -26:] = 0
+        valid[-26:, -60:] = 0
+
+    gray = cv2.cvtColor(panel_bgr, cv2.COLOR_BGR2GRAY)
+    fog = ((gray < 32) & (road == 0)).astype(np.uint8)
+    return road, valid, fog
 
 
-@contextmanager
-def observation_frame(image):
-    """建立可嵌套的观测作用域，异常也必须恢复原上下文，不把半帧状态留给下一次。"""
-    inputs = frame_inputs(image)
-    token = _CURRENT_FRAME.set(inputs)
-    try:
-        yield inputs
-    finally:
-        _CURRENT_FRAME.reset(token)
+def is_hud_point(u: float, v: float) -> bool:
+    """判断 1776×999 主画面像素是否落在固定 HUD 区域（屏蔽小地图、顶栏与底栏误检）。"""
+    if u < 250.0 and v < 315.0:
+        return True
+    if v <= 75.0 or v >= 935.0:
+        return True
+    if u >= 1530.0 and v <= 165.0:
+        return True
+    return False

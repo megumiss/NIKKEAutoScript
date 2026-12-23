@@ -14,11 +14,6 @@ class Stopwatch:
         """从当前时刻起算。"""
         self.started = time.monotonic()
 
-    def reset(self):
-        """把起点挪到当前时刻并返回自身，便于 `watch = watch.reset()` 复用同一个实例。"""
-        self.started = time.monotonic()
-        return self
-
     @property
     def seconds(self):
         """自起点以来的用时（秒）；取整与小数位由调用方决定。"""

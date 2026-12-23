@@ -71,7 +71,7 @@ const MODULE_SPECS: Record<string, ModulePresentation> = {
     key: 'campaign',
     title: '剧情自动推图',
     icon: 'map',
-    description: '章节地图运行包（道路概率与投影数据）与自动推图三角色 ONNX 模型，供「自动主线」任务使用。',
+    description: '全章 3D 导航网格、实体真值与静态路线数据包及自动推图三角色 ONNX 模型，供「自动主线」任务使用。',
   },
   'lost-sector': {
     key: 'lost-sector',
@@ -462,7 +462,7 @@ onBeforeUnmount(() => { unmounted = true; window.clearTimeout(pollTimer) })
 .module-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .resource-pill { padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; color: var(--accent); background: var(--accent-soft); }
 .resource-pill.latest { color: var(--green, #16a34a); background: rgba(34, 197, 94, .14); }
-.resource-pill.missing, .resource-pill.outdated, .resource-pill.failed { color: var(--red); background: var(--red-soft); }
+.resource-pill.missing, .resource-pill.outdated { color: var(--red); background: var(--red-soft); }
 .unified-note { font-size: 12px; color: var(--text-2); }
 @media (max-width: 700px) {
   .update-actions { width: 100%; justify-content: flex-end; }

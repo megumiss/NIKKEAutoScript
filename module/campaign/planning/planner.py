@@ -1,0 +1,595 @@
+"""基于游戏真值拓扑与静态路线的确定性 3D 目标规划器。
+
+规划优先级（自动主线）：
+1. 评估当前在已开放门与已通电电梯下全部可达的存活普通敌人与 Boss；
+2. 结合静态路线检查是否应先踩解封机关（下一敌人位于未解锁更高分区、或本区路线排在下一敌人之前）；
+3. 若有可达存活普通敌/主线剧情点，按分区 -> 极近优先 -> 路线顺序执行；无普通敌时放行 Boss；
+4. 若存在存活目标被关闭光幕门或未通电机关电梯阻断 -> 统一反查 bind_trigger_ids 直奔对应机关
+   （不受近距门槛限制，直接交互不依赖 YOLO 设施状态识别）；
+5. 若当前无已知可达活敌，按静态路线前向展开小地图连扫，或沿路推进（被门/电梯挡住时先踩机关）。
+
+收集品模式（collectible）：
+优先规划可达且未收集的 ItemSpawner；遇门或未通电电梯阻断同样自动先踩绑定机关。
+"""
+
+from dataclasses import dataclass
+from typing import List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from module.campaign.planning.scout import choose_scout_target, estimate_frontier_rank
+from module.campaign.planning.state import MAX_TARGET_FAILURES, WorldState
+from module.campaign.world.navmesh import NavPath
+from module.campaign.world.schema import StageNode
+
+# 避让 EX 关的 3D 安全半径（世界单位）
+EX_AVOID_RADIUS = 5.5
+# 同分区内优先就近清理极近敌人的距离门槛（世界单位）
+NEARBY_ENEMY_OVERRIDE_DIST = 12.0
+
+
+@dataclass(frozen=True)
+class PlannedAction:
+    """规划器输出的下一可执行 3D 动作目标。
+
+    当本次动作属于绕行解封（如先踩地面机关再前往受阻关卡/收集品）时，destination_* 字段记录
+    解封后的最终路程目的地，供 WebUI 区分绘制本段执行路线与后续目的地路线。
+    """
+
+    kind: str                       # 'enemy' | 'trigger' | 'collectible' | 'scout' | 'advance' | 'done' | 'none'
+    target_id: str
+    label: str
+    target_xyz: Optional[Tuple[float, float, float]]
+    path: Optional[NavPath]
+    reason: str
+    enemy_kind: Optional[str] = None
+    blocking_door_id: Optional[str] = None
+    stage_id: Optional[int] = None
+    destination_kind: Optional[str] = None
+    destination_id: Optional[str] = None
+    destination_label: Optional[str] = None
+    destination_xyz: Optional[Tuple[float, float, float]] = None
+    destination_enemy_kind: Optional[str] = None
+
+
+class GoalPlanner:
+    """结合 3D NavMesh 与游戏实体真值拓扑的确定性规划器。"""
+
+    def __init__(self, state: WorldState, purpose: str = 'story'):
+        self.state = state
+        self.world = state.world
+        self.navmesh = self.world.navmesh
+        self.purpose = purpose  # 'story' | 'collectible'
+
+    def _route(
+        self,
+        squad_xyz: Sequence[float],
+        target_xyz: Sequence[float],
+        *,
+        avoid_ex: bool = True,
+        simplify: bool = True,
+    ) -> Optional[NavPath]:
+        closed_doors = self.state.blocking_doors()
+        active_portals = self.state.active_portal_sets()
+        avoid_pts = self.state.alive_ex_positions() if avoid_ex else ()
+        avoid_rad = self.state.ex_avoid_radius(EX_AVOID_RADIUS) if avoid_ex else 0.0
+        return self.navmesh.find_path(
+            squad_xyz,
+            target_xyz,
+            closed_doors=closed_doors,
+            portal_pairs=active_portals,
+            avoid_points=avoid_pts,
+            avoid_radius=avoid_rad,
+            simplify=simplify,
+        )
+
+    def _simplify_route(self, path: NavPath, *, avoid_ex: bool = True) -> NavPath:
+        """对初筛未拉直的 NavPath 执行原地视线拉直，避免重复运行 A*。"""
+        closed_doors = self.state.blocking_doors()
+        avoid_pts = self.state.alive_ex_positions() if avoid_ex else ()
+        avoid_rad = self.state.ex_avoid_radius(EX_AVOID_RADIUS) if avoid_ex else 0.0
+        return self.navmesh.simplify_path(
+            path,
+            closed_doors=closed_doors,
+            avoid_points=avoid_pts,
+            avoid_radius=avoid_rad,
+        )
+
+    def _route_to_trigger(
+        self,
+        squad_xyz: Sequence[float],
+        trig_pos: Sequence[float],
+        related_door_ids: Sequence[str] = (),
+        *,
+        simplify: bool = True,
+    ) -> Optional[NavPath]:
+        """计算到指定地面机关的路径，并保护小队紧贴门缝临界三角面时的寻路可达性。"""
+        path = self._route(squad_xyz, trig_pos, simplify=simplify)
+        if path is not None or not related_door_ids:
+            return path
+        sq_arr = np.asarray(squad_xyz, dtype=np.float64)
+        near_door_ids = {
+            did for did in related_door_ids
+            if did in self.world.door_by_id
+            and float(np.linalg.norm(np.asarray(self.world.door_by_id[did].pos, dtype=np.float64) - sq_arr)) <= 5.5
+        }
+        if not near_door_ids:
+            return None
+        other_closed = [d for d in self.state.blocking_doors() if d.id not in near_door_ids]
+        return self.navmesh.find_path(
+            squad_xyz,
+            trig_pos,
+            closed_doors=other_closed,
+            portal_pairs=self.state.active_portal_sets(),
+            avoid_points=self.state.alive_ex_positions(),
+            avoid_radius=self.state.ex_avoid_radius(EX_AVOID_RADIUS),
+            simplify=simplify,
+        )
+
+    def _plan_unlock_for_blocked(
+        self,
+        squad_xyz: Sequence[float],
+        goal_xyz: Sequence[float],
+        tried_triggers: Optional[set] = None,
+        *,
+        dest_kind: Optional[str] = None,
+        dest_id: Optional[str] = None,
+        dest_label: Optional[str] = None,
+        dest_enemy_kind: Optional[str] = None,
+    ) -> Optional[PlannedAction]:
+        """目标被关闭光幕门或未通电电梯阻断时，统一反查其绑定机关并规划直接去踩。"""
+        closed_doors = self.state.blocking_doors()
+        active_portals = self.state.active_portal_sets()
+        culprit_doors, culprit_portals = self.navmesh.find_blocking_facilities(
+            squad_xyz,
+            goal_xyz,
+            closed_doors,
+            all_portal_sets=self.state.all_effective_portal_sets(),
+            active_portal_sets=active_portals,
+        )
+
+        # 统一组织待解锁设施候选：(facility_id, bind_trigger_ids, allow_repeat)
+        facilities = [
+            (door.id, door.bind_trigger_ids, door.repeatable)
+            for door in culprit_doors
+        ] + [
+            (ps.id, ps.bind_trigger_ids, False)
+            for ps in culprit_portals
+        ]
+
+        dest_xyz = tuple(float(v) for v in goal_xyz) if dest_label is not None else None
+        for fac_id, bind_tids, allow_repeat in facilities:
+            for tid in bind_tids:
+                if tried_triggers is not None and tid in tried_triggers:
+                    continue
+                trig = self.world.trigger_by_id.get(tid)
+                trec = self.state.triggers.get(tid)
+                if trig is None or trec is None:
+                    continue
+                if trec.failures >= MAX_TARGET_FAILURES:
+                    continue
+                if trec.status == 'on' and not allow_repeat:
+                    continue
+                rel_doors = (fac_id,) if fac_id in self.world.door_by_id else ()
+                path = self._route_to_trigger(squad_xyz, trig.pos, related_door_ids=rel_doors)
+                if path is not None:
+                    return PlannedAction(
+                        kind='trigger',
+                        target_id=trig.id,
+                        label=trig.game_object,
+                        target_xyz=trig.pos,
+                        path=path,
+                        reason='unlock_blocked_facility',
+                        blocking_door_id=fac_id,
+                        destination_kind=dest_kind,
+                        destination_id=dest_id,
+                        destination_label=dest_label,
+                        destination_xyz=dest_xyz,
+                        destination_enemy_kind=dest_enemy_kind,
+                    )
+                if tried_triggers is not None:
+                    tried_triggers.add(tid)
+        return None
+
+    def plan(self, squad_xyz: Sequence[float]) -> PlannedAction:
+        """根据当前小队 3D 位置与跨帧状态计算最优下一步动作。"""
+        if self.purpose == 'collectible':
+            return self._plan_collectible(squad_xyz)
+        return self._plan_story(squad_xyz)
+
+    def _plan_route_trigger(
+        self,
+        squad_xyz: Sequence[float],
+        best_enemy: Optional[Tuple[int, int, int, float, StageNode, NavPath]],
+        has_blocked: bool,
+    ) -> Optional[PlannedAction]:
+        """依据静态路线与当前设施拓扑态，在必要或顺路时主动规划踩踏未解锁机关（同时覆盖光幕门与机关电梯）。"""
+        route = self.world.route
+        if route is None:
+            return None
+
+        best_zone = best_enemy[0] if best_enemy is not None else 10**9
+        best_order = best_enemy[2] if best_enemy is not None else 10**9
+        squad_zone = self.state.squad_zone(squad_xyz)
+        frontier_rank = estimate_frontier_rank(self.state, np.asarray(squad_xyz, dtype=np.float64))
+
+        for step in route.trigger_steps():
+            trig = self.world.trigger_by_id.get(step.id)
+            trec = self.state.triggers.get(step.id)
+            if trig is None or trec is None:
+                continue
+
+            # 统一收集该机关本步解锁的门与机关电梯，判断其中是否仍有未解锁设施
+            door_ids = [uid for uid in step.unlocks_doors if uid in self.state.doors]
+            portal_ids = [uid for uid in step.unlocks_doors if uid in self.state.portal_sets]
+            if not door_ids and not portal_ids:
+                door_ids = list(self.world.doors_by_trigger.get(trig.id, ()))
+                portal_ids = list(self.world.portals_by_trigger.get(trig.id, ()))
+
+            has_repeatable = any(
+                self.world.door_by_id[did].repeatable
+                for did in door_ids
+                if did in self.world.door_by_id
+            )
+            if (trec.status == 'on' and not has_repeatable) or trec.failures >= MAX_TARGET_FAILURES:
+                continue
+
+            any_locked = (
+                any(self.state.doors[did].status == 'closed' for did in door_ids)
+                or any(self.state.portal_sets[pid].status == 'locked' for pid in portal_ids)
+            )
+            if not any_locked:
+                continue
+
+            # 小队已身处更高分区时，绝不倒退回踩旧分区的机关；互斥可重复机关亦绝不回踩已推进过的历史分区
+            if step.zone < squad_zone:
+                continue
+            if has_repeatable and step.zone < self.state.highest_squad_zone:
+                continue
+
+            tpath = self._route_to_trigger(squad_xyz, trig.pos, related_door_ids=door_ids)
+            if tpath is None:
+                continue
+
+            primary_fac = (door_ids[0] if door_ids else (portal_ids[0] if portal_ids else None))
+            dest_stage = best_enemy[4] if best_enemy is not None else None
+            dest_kwargs = (
+                dict(
+                    destination_kind='enemy',
+                    destination_id=str(dest_stage.stage_id),
+                    destination_label=dest_stage.game_object,
+                    destination_xyz=dest_stage.pos,
+                    destination_enemy_kind=dest_stage.category_name,
+                )
+                if dest_stage is not None
+                else {}
+            )
+
+            # 条件 1：下一敌人处于该机关解锁后的更高分区，且该机关的门或电梯仍未解锁 -> 必须先踩
+            if step.blocks_main and best_enemy is not None and best_zone > step.zone:
+                return PlannedAction(
+                    kind='trigger',
+                    target_id=trig.id,
+                    label=trig.game_object,
+                    target_xyz=trig.pos,
+                    path=tpath,
+                    reason='route_unlock_blocked_zone',
+                    blocking_door_id=primary_fac,
+                    **dest_kwargs,
+                )
+
+            # 条件 2：严格按静态路线顺序在下一敌人之前踩踏本分区机关（不靠硬编码距离阈值过滤）
+            # 由「前置锚点关已清 + 未落后于进度前沿 + 未越过同分区后序关卡」共同保证只顺路按序踩、绝不回头补踩
+            after_rec = self.state.stages.get(step.after_stage_id) if step.after_stage_id is not None else None
+            after_done = after_rec is not None and after_rec.status in ('cleared', 'empty')
+            passed_non_main = (
+                not step.blocks_main
+                and any(
+                    route.stage_zone.get(sid) == step.zone
+                    and route.stage_order.get(sid, -1) > step.order
+                    and rec.status in ('cleared', 'empty')
+                    for sid, rec in self.state.stages.items()
+                )
+            )
+            if (
+                not passed_non_main
+                and step.zone == squad_zone
+                and step.order >= frontier_rank
+                and (after_done or step.after_stage_id is None)
+                and best_enemy is not None
+                and step.order < best_order
+            ):
+                return PlannedAction(
+                    kind='trigger',
+                    target_id=trig.id,
+                    label=trig.game_object,
+                    target_xyz=trig.pos,
+                    path=tpath,
+                    reason='route_scheduled_trigger',
+                    blocking_door_id=primary_fac,
+                    **dest_kwargs,
+                )
+
+            # 条件 3：无可达敌人且精确反查失败时的兜底，踩下当前分区对应主线解封机关
+            if best_enemy is None and has_blocked and step.blocks_main and step.zone == squad_zone:
+                return PlannedAction(
+                    kind='trigger',
+                    target_id=trig.id,
+                    label=trig.game_object,
+                    target_xyz=trig.pos,
+                    path=tpath,
+                    reason='route_unlock_blocked_zone',
+                    blocking_door_id=primary_fac,
+                    **dest_kwargs,
+                )
+        return None
+
+    def _plan_earlier_reachable_scout(
+        self,
+        squad_xyz: Sequence[float],
+        ref_zone: int,
+        ref_order: int,
+    ) -> Optional[PlannedAction]:
+        """当待执行/受阻目标位于静态路线更靠后位置，且当前进度前沿前方仍有未侦察的可达主线时，先按路线顺序侦察。"""
+        route = self.world.route
+        if route is None:
+            return None
+        sq = np.asarray(squad_xyz, dtype=np.float64)
+        frontier_rank = estimate_frontier_rank(self.state, sq)
+        ref_key = (ref_zone, ref_order)
+
+        candidates: List[Tuple[int, int, StageNode]] = []
+        for st in self.state.unobserved_combat_stages():
+            if st.stage_type_name != 'main' or st.stage_id in self.state.scouted_stages:
+                continue
+            s_order = route.stage_order.get(st.stage_id, 10**9)
+            s_zone = route.stage_zone.get(st.stage_id, 0)
+            if s_order < frontier_rank:
+                continue
+            if (s_zone, s_order) >= ref_key:
+                continue
+            candidates.append((s_zone, s_order, st))
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        if not candidates:
+            return None
+        closed_doors = self.state.blocking_doors()
+        active_portals = self.state.active_portal_sets()
+        reach_idx = self.navmesh.reachable_indices(
+            squad_xyz,
+            [st.pos for _, _, st in candidates],
+            closed_doors=closed_doors,
+            portal_pairs=active_portals,
+        )
+        for idx, (_, _, st) in enumerate(candidates):
+            if idx in reach_idx:
+                return PlannedAction(
+                    kind='scout',
+                    target_id=f'scout_{st.stage_id}',
+                    label=st.game_object,
+                    target_xyz=st.pos,
+                    path=None,
+                    reason='scout_unobserved_stage',
+                    stage_id=st.stage_id,
+                )
+        return None
+
+    def _plan_story(self, squad_xyz: Sequence[float]) -> PlannedAction:
+        alive = self.state.alive_combat_stages()
+        boss_ok = self.state.boss_ready()
+        candidates = [
+            st for st in alive
+            if st.category_name in ('normal', 'scenario') or (st.is_boss and boss_ok)
+        ]
+
+        route = self.world.route
+        # 1. 先单源 BFS 批量区分可达与受阻，避免对关门后大量不可达目标逐个跑空 A*
+        closed_doors = self.state.blocking_doors()
+        active_portals = self.state.active_portal_sets()
+        reach_idx = self.navmesh.reachable_indices(
+            squad_xyz,
+            [st.pos for st in candidates],
+            closed_doors=closed_doors,
+            portal_pairs=active_portals,
+        )
+        reachable: List[Tuple[int, int, int, float, StageNode, Optional[NavPath]]] = []
+        blocked: List[StageNode] = []
+        for idx, st in enumerate(candidates):
+            if idx not in reach_idx:
+                blocked.append(st)
+                continue
+            path = self._route(squad_xyz, st.pos, simplify=False)
+            if path is not None:
+                # 仅对未拉直距离接近极近门槛的候选做精确拉直，保证 near_bucket 判定严格一致
+                if path.distance <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0:
+                    path = self._simplify_route(path)
+                zone = route.stage_zone.get(st.stage_id, 0) if route is not None else 0
+                order = route.stage_order.get(st.stage_id, 10**6 + st.stage_id) if route is not None else st.stage_id
+                prio = 0 if st.stage_type_name == 'main' else 1
+                if st.is_boss:
+                    prio += 2
+                reachable.append((zone, prio, order, path.distance, st, path))
+            else:
+                blocked.append(st)
+
+        best_enemy = None
+        if reachable:
+            def _enemy_sort_key(item):
+                zone, prio, order, dist, _, _ = item
+                near_bucket = 0 if dist <= NEARBY_ENEMY_OVERRIDE_DIST else 1
+                return (zone, prio, near_bucket, dist if near_bucket == 0 else order, dist)
+
+            reachable.sort(key=_enemy_sort_key)
+            best_enemy = reachable[0]
+
+        # 2. 有可达敌人时：先检查静态路线中是否跳过了更前序的未侦察主线或未解锁机关，否则直接迎战
+        if best_enemy is not None:
+            best_zone, _, best_order, best_dist, st, path = best_enemy
+            if best_dist > NEARBY_ENEMY_OVERRIDE_DIST:
+                earlier_scout = self._plan_earlier_reachable_scout(squad_xyz, best_zone, best_order)
+                if earlier_scout is not None:
+                    return earlier_scout
+            trig_action = self._plan_route_trigger(squad_xyz, best_enemy, bool(blocked))
+            if trig_action is not None:
+                return trig_action
+            # 仅对最终选中的执行目标执行原地路径拉直，不重复跑 A*
+            final_path = path if best_dist <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0 else self._simplify_route(path)
+            return PlannedAction(
+                kind='enemy',
+                target_id=str(st.stage_id),
+                label=st.game_object,
+                target_xyz=st.pos,
+                path=final_path,
+                reason='reachable_boss' if st.is_boss else 'reachable_main_enemy',
+                enemy_kind=st.category_name,
+                stage_id=st.stage_id,
+            )
+
+        # 3. 仅有受阻活怪时：若静态路线中更靠前的位置仍有未侦察的可达主线，优先侦察而非跳过主线去踩远端机关
+        if blocked:
+            if route is not None:
+                min_zone, min_order = min(
+                    (route.stage_zone.get(st.stage_id, 0), route.stage_order.get(st.stage_id, 10**9))
+                    for st in blocked
+                )
+                earlier_scout = self._plan_earlier_reachable_scout(squad_xyz, min_zone, min_order)
+                if earlier_scout is not None:
+                    return earlier_scout
+
+            # 统一反查真正阻断该敌人的关闭门或未通电电梯并去踩绑定机关（去重已失败/不可达机关）
+            tried_triggers: set = set()
+            for st in blocked:
+                unlock = self._plan_unlock_for_blocked(
+                    squad_xyz,
+                    st.pos,
+                    tried_triggers=tried_triggers,
+                    dest_kind='enemy',
+                    dest_id=str(st.stage_id),
+                    dest_label=st.game_object,
+                    dest_enemy_kind=st.category_name,
+                )
+                if unlock is not None:
+                    return unlock
+
+            # 精确反查未命中（如多门级联阻断）时，回退至静态路线本分区主线解封机关
+            trig_action = self._plan_route_trigger(squad_xyz, None, True)
+            if trig_action is not None:
+                return trig_action
+
+        # 4. 当前无已知可达活敌 -> 沿静态路线定点侦察未观测关卡，或向目标方向推进
+        scout = choose_scout_target(self.state, squad_xyz)
+        recheck_triggered = False
+        if scout is None:
+            reopened = self.state.reopen_pending_for_recheck()
+            if reopened:
+                recheck_triggered = True
+                scout = choose_scout_target(self.state, squad_xyz)
+        if scout is not None:
+            if scout.stage_id not in self.state.scouted_stages:
+                return PlannedAction(
+                    kind='scout',
+                    target_id=f'scout_{scout.stage_id}',
+                    label=scout.label,
+                    target_xyz=scout.world_xyz,
+                    path=None,
+                    reason='scout_recheck_spawned_stage' if recheck_triggered else 'scout_unobserved_stage',
+                    stage_id=scout.stage_id,
+                )
+            path = self._route(squad_xyz, scout.world_xyz)
+            if path is not None:
+                return PlannedAction(
+                    kind='advance',
+                    target_id=f'advance_{scout.stage_id}',
+                    label=scout.label,
+                    target_xyz=scout.world_xyz,
+                    path=path,
+                    reason='advance_toward_unobserved_stage',
+                    stage_id=scout.stage_id,
+                )
+            unlock = self._plan_unlock_for_blocked(
+                squad_xyz,
+                scout.world_xyz,
+                dest_kind='advance',
+                dest_id=f'advance_{scout.stage_id}',
+                dest_label=scout.label,
+            )
+            if unlock is not None:
+                return unlock
+
+        return PlannedAction(
+            kind='done',
+            target_id='chapter_complete',
+            label='本章无剩余可处理目标',
+            target_xyz=None,
+            path=None,
+            reason='no_remaining_targets',
+        )
+
+    def _plan_collectible(self, squad_xyz: Sequence[float]) -> PlannedAction:
+        pending = [
+            it for it in self.world.items
+            if self.state.items[it.id].status == 'unknown'
+            and self.state.items[it.id].failures < MAX_TARGET_FAILURES
+        ]
+        if not pending:
+            return PlannedAction(
+                kind='done',
+                target_id='collectibles_done',
+                label='本章收集品已全部处理',
+                target_xyz=None,
+                path=None,
+                reason='all_collectibles_processed',
+            )
+
+        reach_idx = self.navmesh.reachable_indices(
+            squad_xyz,
+            [it.pos for it in pending],
+            closed_doors=self.state.blocking_doors(),
+            portal_pairs=self.state.active_portal_sets(),
+        )
+        reachable = []
+        blocked = []
+        for idx, it in enumerate(pending):
+            if idx not in reach_idx:
+                blocked.append(it)
+                continue
+            path = self._route(squad_xyz, it.pos, simplify=False)
+            if path is not None:
+                reachable.append((path.distance, it, path))
+            else:
+                blocked.append(it)
+
+        if reachable:
+            reachable.sort(key=lambda item: item[0])
+            _, it, path = reachable[0]
+            final_path = self._simplify_route(path)
+            return PlannedAction(
+                kind='collectible',
+                target_id=it.id,
+                label=it.game_object,
+                target_xyz=it.pos,
+                path=final_path,
+                reason='nearest_collectible',
+            )
+
+        tried_triggers: set = set()
+        for it in blocked:
+            unlock = self._plan_unlock_for_blocked(
+                squad_xyz,
+                it.pos,
+                tried_triggers=tried_triggers,
+                dest_kind='collectible',
+                dest_id=it.id,
+                dest_label=it.game_object,
+            )
+            if unlock is not None:
+                return unlock
+
+        return PlannedAction(
+            kind='none',
+            target_id='collectibles_blocked',
+            label='剩余收集品均不可达',
+            target_xyz=None,
+            path=None,
+            reason='collectibles_unreachable',
+        )

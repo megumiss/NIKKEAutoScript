@@ -936,8 +936,7 @@
   },
   "AutoMainStory": {
     "CampaignSettings": {
-      "DebugMode": false,
-      "MissedEnemyScan": false
+      "DebugMode": false
     },
     "Storage": {
       "Storage": {}
@@ -945,8 +944,7 @@
   },
   "AutoMainCollectible": {
     "CampaignSettings": {
-      "DebugMode": false,
-      "MissedEnemyScan": false
+      "DebugMode": false
     },
     "Storage": {
       "Storage": {}

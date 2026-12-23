@@ -1,156 +1,307 @@
-"""主线异常后的独立镜头回正，不使用失败规划的坐标，也不发送小队移动。"""
+"""3D 定位恢复与切章/战后小地图动画停稳等待。
 
-import cv2
+实机验证发现：刚切章或战后返回野外时，小地图相机按 _lerpSpeed=2.0 从章节初始位置滑向小队，
+中途经过空白区域时紧凑面板蓝路像素极少（如 Ch24 首帧仅 203 px）。此处在首帧定位前先等待
+蓝路像素稳定，必要时展开大地图获取全局大视野确认小队 3D 坐标后收起。
+"""
+
+import time
+from typing import Optional, Sequence, Tuple
+
 import numpy as np
 
-from module.campaign.navigation import controls as goto
-from module.campaign.navigation.camera_navigation import pan_endpoints, pan_scene
-from module.campaign.vision.offscreen import squad_offscreen
-from module.campaign.vision.perception import detect_markers, squad_arrow
-from module.campaign.vision.surface_motion import project
+from module.campaign.navigation.camera_pan import _choose_pan_endpoints
+from module.campaign.vision.camera import ARROW_GROUND_OFFSET_PX
+from module.campaign.vision.frame import (
+    CLIENT_H,
+    CLIENT_W,
+    crop_panel,
+    extract_road_and_valid,
+    minimap_closed,
+    minimap_state,
+)
+from module.campaign.vision.localizer import COMPACT_MIN_ROAD_PIXELS
+from module.campaign.vision.observer import FrameObservation
 from module.logger import logger
 
-# 横向视野更长，左右各搜索四次；每次拖动端点仍在安全场景区域内。
-RECOVERY_DRAGS = ((1100., 0.),) * 4 + ((-1100., 0.),) * 4 + ((0., 650.),) * 2 + ((0., -650.),) * 2
-CENTER_TOLERANCE = 50.
-GROUND_STABLE_TOLERANCE = 20.
-VERIFY_INTERVAL = .4
+# 镜头因过场（EX 开启、开门、Boss 刷新等）偏离小队时，单轮恢复允许的最大拖回次数
+MAX_RECENTER_PANS = 10
+# 拖回主镜头时，镜头中心已接近预期小队坐标却仍未见小队时的提前停止半径（世界单位）
+RECENTER_TARGET_TOL = 5.0
+# 离屏小队头像指示球位于「画面中心→小队」射线边缘，正中未偏移的拖屏起点而被 UI 吞掉手势；
+# 回正默认侧移 220px 绕开指示球热区，若某次拖屏几乎零位移则顺次切换侧移量避免原地死循环。
+RECENTER_LATERAL_OFFSETS = (220.0, -220.0, 380.0, -380.0, 0.0)
+# 跨屏拖移/回正经过低特征空白路段时，放行 needs_review 位姿继续推镜头的最低门限
+PAN_REVIEW_MIN_IOU = 0.55
+PAN_REVIEW_MIN_PRECISION = 0.90
 
 
-def centering_frame(session):
-    """取得同一紧凑帧的小队箭头、圆环与离屏标记，不依赖道路配准或历史位置。
+def pan_usable_observation(obs: Optional[FrameObservation]) -> bool:
+    """判断观测帧是否足以提供跨屏拖移或镜头回正所需的 3D 镜头位姿。
 
-    圆环坐标属于缩放至 1920×1080 后的紧凑 ROI，与 controls.GAZE 同源；箭头换算的
-    地面点属于原始客户区，只用于镜头调整及按下点避让，不作为小队移动的落点。
-    圆环不唯一时按缺失处理；截图前检查取消、窗口和时限，弹窗由身份闸门向上传播。
+    仅用于计算拖屏方向与步长，绝不据此写入 WorldState 或返回为已确认的小队定位帧。
+    低特征空白路段上紧凑小地图可能出现 precision>=0.90 但 IoU 略低于 0.72 的 needs_review，
+    放行此类位姿可避免镜头在半路停摆。
     """
-    session.check()
-    field = session.win.client()
-    session.identity(field)
-    arrow = squad_arrow(field)
-    panel = cv2.resize(field, (1920, 1080))[96:307, 25:243]
-    players, _ = detect_markers(panel, np.eye(3), mode='compact')
-    ground = None if arrow is None else np.asarray(arrow, float) + [0., goto.ARROW_GROUND_OFFSET]
-    offscreen = squad_offscreen(field, retry_bright_background=True) if arrow is None else squad_offscreen(field)
-    evidence = dict(ground=ground, ring=players[0] if len(players) == 1 else None, offscreen=offscreen)
-    session.record('recovery_center_frame', field=field, **evidence)
-    return evidence
-
-
-def centered(evidence):
-    """只按箭头地面点判断小队是否位于视野中央附近。
-
-    离屏图标出现、箭头缺失或坐标非有限值时不通过；小地图圆环不参与回正判定。
-    """
-    ground = evidence['ground']
-    if evidence['offscreen'] is not None or ground is None:
+    if obs is None or obs.field_camera is None or obs.localization is None:
         return False
-    ground = np.asarray(ground, float)
-    return bool(np.isfinite(ground).all()
-                and np.linalg.norm(ground - goto.VIEWPORT_PIXEL) <= CENTER_TOLERANCE)
+    if obs.localization.root_xyz is None:
+        return False
+    if obs.accepted:
+        return True
+    return (
+        obs.localization.status == 'needs_review'
+        and obs.localization.iou >= PAN_REVIEW_MIN_IOU
+        and obs.localization.precision >= PAN_REVIEW_MIN_PRECISION
+    )
 
 
-def recenter_mechanism_edge(session, mechanism_position):
-    """已关联中央解锁光幕后，按机关位置与新视口给边缘小队执行一次有界镜头短拖。
+def _squad_arrow_center(obs: FrameObservation) -> Optional[Tuple[float, float]]:
+    """从主场景检测结果中提取置信度最高的小队头顶箭头中心像素坐标。"""
+    best = None
+    for det in obs.scene_detections:
+        if 'squad_arrow' in det.label and (best is None or det.confidence > best.confidence):
+            best = det
+    return (float(best.cx), float(best.cy)) if best is not None else None
 
-    仅用于机关触发后箭头和离屏图标同时缺失的场景。再次展开地图独立配准视口，将机关
-    标注投回面板；落点位于面板内部安全区时拒绝推定小队在边缘。拖动方向由固定镜头
-    仿射给出，最大 280 客户区像素，按下和抬起都限制在中央区域以避开边缘小队。
-    不点击地面，不以投影位置作为导航小队坐标；拖动后仍走原箭头或离屏图标回正及实测定位。
-    配准、标注、窗口或输入失败向上传播，普通恢复不调用本方法。
+
+def _recenter_camera_to_squad(
+    session,
+    obs: FrameObservation,
+    target_xyz: Optional[Sequence[float]] = None,
+    max_pans: int = MAX_RECENTER_PANS,
+    fallback_root_xyz: Optional[Sequence[float]] = None,
+) -> FrameObservation:
+    """当镜头偏离小队（如 EX/开门过场自动聚焦或长距离拖屏后）时，拖回主镜头找回小队。
+
+    优先按已知 3D 小队坐标 target_xyz 用 3D 解析雅可比拖屏回正；途中若经过低特征空白带导致
+    紧凑态出现高精度 needs_review 或暂缺紧凑位姿，可沿用高精度 needs_review 位姿或展开大地图
+    确认的 fallback_root_xyz 继续向小队推镜头；若尚无历史小队坐标但主画面可见小队头顶箭头，
+    则把箭头拖回画面中央。NIKKE 拖动主场景会同步带动小地图回正，且不触发小队移动。
     """
-    position = np.asarray(mechanism_position, float)
-    if (position.shape != (2,) or not np.isfinite(position).all()
-            or np.any(position < 0) or np.any(position >= session.owner.state.size)):
-        raise ValueError('机关边缘回正缺少有效机关标注位置。')
-    report = session.mechanism_viewport()
-    matrix = np.asarray(report['roi_to_map'], float)
-    panel_point = project(np.linalg.inv(matrix), position)
-    if (not np.isfinite(panel_point).all()
-            or (32 <= panel_point[0] <= 486 - 32 and 32 <= panel_point[1] <= 462 - 32)):
-        raise ValueError('机关位置未处于展开地图视野边缘，不能执行边缘小队回正。')
-    offset = -goto.GROUND_TO_CLIENT @ (position - np.asarray(report['position'], float))
-    distance = float(np.linalg.norm(offset))
-    if not np.isfinite(distance) or distance < 8:
-        raise ValueError('机关边缘回正没有有效镜头拖动方向。')
-    drag = offset * min(1., 280. / distance)
-    start, end = pan_endpoints((500, 280, 1275, 760), drag)
-    goto.map_close(session.win)
-    session.identity(session.win.client())
-    session.check()
-    origin = np.asarray(session.win.client_origin(), int)
-    session.win.handler.mouse_swipe(tuple(origin + start), tuple(origin + end))
-    if session.win.handler._failures:
-        raise RuntimeError('机关边缘回正镜头短拖失败，未发送地面点击。')
-    session.record('mechanism_edge_recovery', force=True, mechanism_position=position.tolist(),
-                   viewport=report['position'], panel_point=panel_point.tolist(), drag=drag.tolist())
-    session.pause(1.2)
+    cur_obs = obs
+    cur_fallback = tuple(float(v) for v in fallback_root_xyz) if fallback_root_xyz is not None else None
+    pan = getattr(getattr(session, 'navigator', None), 'pan', None)
+    if pan is None:
+        return cur_obs
+
+    offset_idx = 0
+    consecutive_stalls = 0
+    for step in range(1, max_pans + 1):
+        if cur_obs.accepted and cur_obs.squad_xyz is not None:
+            return cur_obs
+
+        usable = pan_usable_observation(cur_obs)
+        if usable:
+            cur_pose = cur_obs.field_camera
+            cur_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
+            cur_cam_xz = np.asarray(cur_pose.target_xz, dtype=np.float64)
+            cur_fallback = None
+        elif cur_fallback is not None and target_xyz is not None:
+            cur_root = np.asarray(cur_fallback, dtype=np.float64)
+            cur_pose = session.observer.field_cam.pose_from_target(
+                (float(cur_root[0]), float(cur_root[2])),
+                float(cur_root[1]),
+                method='zero_fit',
+                n_anchors=0,
+            )
+            cur_cam_xz = np.asarray(cur_pose.target_xz, dtype=np.float64)
+        else:
+            return cur_obs
+
+        arrow_uv = _squad_arrow_center(cur_obs)
+        squad_foot = (
+            cur_obs.squad_screen_foot
+            if cur_obs.squad_screen_foot is not None
+            else ((arrow_uv[0], arrow_uv[1] + ARROW_GROUND_OFFSET_PX) if arrow_uv is not None else None)
+        )
+
+        use_target = target_xyz is not None and float(
+            np.hypot(float(target_xyz[0]) - cur_cam_xz[0], float(target_xyz[2]) - cur_cam_xz[1])
+        ) > RECENTER_TARGET_TOL
+        lateral = RECENTER_LATERAL_OFFSETS[offset_idx]
+
+        if use_target:
+            p1, p2, exp_dcam = pan.compute_scene_drag(
+                cur_pose, target_xyz, squad_foot=squad_foot, lateral_offset_px=lateral
+            )
+            expected_root = (
+                float(cur_root[0] + exp_dcam[0]),
+                float(cur_root[1]),
+                float(cur_root[2] + exp_dcam[1]),
+            )
+            expected_cam_xz = (float(cur_cam_xz[0] + exp_dcam[0]), float(cur_cam_xz[1] + exp_dcam[1]))
+            hint_desc = f'目标小队 3D {np.round(target_xyz, 1).tolist()}'
+        elif arrow_uv is not None:
+            drag_px = np.array(
+                [CLIENT_W * 0.5 - arrow_uv[0], CLIENT_H * 0.5 - arrow_uv[1]],
+                dtype=np.float64,
+            ) / max(float(pan.pan_gain), 0.25)
+            p1, p2 = _choose_pan_endpoints(drag_px, squad_foot=squad_foot, lateral_offset_px=lateral)
+            expected_root = None
+            expected_cam_xz = None
+            hint_desc = f'主场景小队箭头 ({arrow_uv[0]:.0f}, {arrow_uv[1]:.0f})'
+        else:
+            return cur_obs
+
+        logger.info(
+            f'小地图定位成功但小队不在视野内，执行镜头回正拖屏（第 {step}/{max_pans} 次，依据 {hint_desc}）：'
+            f'{p1} -> {p2}'
+        )
+        session.drag_client(p1, p2, speed=1.2)
+        session.pause(0.45)
+        field = session.capture_field()
+        session.raise_if_nonfield(field)
+        new_obs = session.observe(
+            field,
+            use_warm_start=True,
+            expected_root=expected_root,
+            expected_camera_xz=expected_cam_xz,
+        )
+        if not new_obs.accepted:
+            # 预期平移可能被地图边界截断，丢弃 warm-start 再做一次全局定位
+            new_obs = session.observe(
+                field,
+                use_warm_start=False,
+                expected_camera_xz=expected_cam_xz,
+            )
+        if new_obs.accepted or pan_usable_observation(new_obs):
+            if new_obs.accepted:
+                session.merge_observation(new_obs)
+            cur_obs = new_obs
+            cur_fallback = None
+            if new_obs.accepted and cur_obs.squad_xyz is not None:
+                logger.info(f'镜头回正成功，已重新找回小队 3D {np.round(cur_obs.squad_xyz, 1).tolist()}。')
+                return cur_obs
+            # 若拖屏几乎未产生位移（起点撞上离屏 UI 按钮、仍在播聚焦过场或抵边），切换侧移量并稍等再试
+            new_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
+            if float(np.linalg.norm(new_root[[0, 2]] - cur_root[[0, 2]])) < 1.0:
+                consecutive_stalls += 1
+                offset_idx = (offset_idx + 1) % len(RECENTER_LATERAL_OFFSETS)
+                if consecutive_stalls >= len(RECENTER_LATERAL_OFFSETS):
+                    logger.warning(f'镜头回正连续 {consecutive_stalls} 次切换起点仍无位移，提前结束本轮拖回。')
+                    return cur_obs
+                session.pause(0.6)
+            else:
+                consecutive_stalls = 0
+        elif expected_root is not None:
+            consecutive_stalls = 0
+            cur_fallback = expected_root
+    return cur_obs
 
 
-def recenter_squad(session, mechanism_position=None):
-    """短拖按箭头居中，长拖只用于寻找并点击离屏小队图标。
+def wait_minimap_settled(session, timeout: float = 3.5) -> Optional[np.ndarray]:
+    """切章或战后等待紧凑小地图蓝路像素稳定，返回最后一帧已稳定的客户区画面供复用。"""
+    t0 = time.monotonic()
+    prev_pixels: Optional[int] = None
+    stable = 0
+    last_field: Optional[np.ndarray] = None
+    while time.monotonic() - t0 < timeout:
+        field = session.capture_field()
+        last_field = field
+        if minimap_state(field) != 'compact':
+            session.raise_if_nonfield(field)
+            session.pause(0.25)
+            continue
+        panel = crop_panel(field, expanded=False)
+        road, valid, _ = extract_road_and_valid(panel, expanded=False)
+        pixels = int(((road > 0) & (valid > 0)).sum())
+        if pixels >= COMPACT_MIN_ROAD_PIXELS and prev_pixels is not None and abs(pixels - prev_pixels) <= max(180, int(pixels * 0.06)):
+            stable += 1
+            if stable >= 2:
+                return field
+        else:
+            stable = 0
+        prev_pixels = pixels
+        session.pause(0.25)
+    return last_field
 
-    初始箭头可见时持续按地面点短拖，双帧均以箭头居中且位移不超过 20 像素为准。需要定向
-    搜索时在场景安全区域按右、左、下、上长拖，途中不再按箭头微调。离屏图标连续两帧
-    中心相距不超过 12 像素时点击第二帧中心并返回。普通回正不展开地图，定向搜索用尽后抛 ValueError。
-    回正前先确认野外并收起大地图，待背景遮罩消退后用新帧核对章节，避免暗化角标造成 OCR 空结果。
-    全部输入经过原会话闸门，窗口、预算、取消及战斗异常不在此捕获。
-    仅机关触发后可提供 mechanism_position，在两种小队标记均缺失时按新配准的视野执行
-    一次中央区域短拖；之后仍须恢复原视觉回正判据，不把投影位置直接当作小队定位。
+
+def ensure_localized_frame(
+    session,
+    initial_obs: Optional[FrameObservation] = None,
+    *,
+    settle_timeout: float = 2.5,
+) -> Optional[FrameObservation]:
+    """确保获得一帧 accepted 且包含小队 3D 坐标的紧凑态观测。
+
+    顺序：
+    1. 复用已通过且包含小队的紧凑帧；
+    2. 紧凑态等待稳态并全局定位（复用稳态末帧，避免重复截图与二次停稳等待）；
+    3. 若定位成功但小队不在视野内（如 EX/开门/Boss 刷新触发游戏视角自动聚焦），直接拖回主镜头找回小队；
+    4. 若定位未通过或拖回仍未找到小队，展开大地图获取 5× 视野定位/搜寻小队坐标后再收起并拖回。
     """
-    session.check()
-    session.await_field()
-    goto.map_close(session.win)
-    session.pause(VERIFY_INTERVAL)
-    session.verify_identity(session.await_field())
-    evidence = centering_frame(session)
-    if mechanism_position is not None and evidence['ground'] is None and evidence['offscreen'] is None:
-        recenter_mechanism_edge(session, mechanism_position)
-        evidence = centering_frame(session)
-    clicks, adjustments, drags = 0, 0, 0
-    searching = False
-    while True:
-        marker = evidence['offscreen']
-        if marker is not None and clicks < 2:
-            session.pause(VERIFY_INTERVAL)
-            checked = centering_frame(session)
-            current = checked['offscreen']
-            if (current is not None
-                    and np.linalg.norm(np.asarray(current['center']) - marker['center']) <= 12.):
-                session.click_client(current['center'], camera_only=True)
-                clicks += 1
-                logger.info(f"小队离屏图标已点击：客户区位置 {current['center']}，第 {clicks}/2 次。")
-                return True
-            evidence = checked
-        if not searching:
-            if centered(evidence):
-                session.pause(VERIFY_INTERVAL)
-                checked = centering_frame(session)
-                if (centered(checked)
-                        and np.linalg.norm(np.asarray(checked['ground']) - evidence['ground'])
-                        <= GROUND_STABLE_TOLERANCE):
-                    session.record('recovery_centered', force=True, clicks=clicks, drags=drags,
-                                   adjustments=adjustments, **checked)
-                    logger.info(f'小队居中已确认：图标点击 {clicks} 次，定向拖动 {drags} 次，微调 {adjustments} 次。')
-                    return clicks > 0
-                evidence = checked
-                continue
-            ground = evidence['ground']
-            if ground is not None:
-                offset = np.asarray(goto.VIEWPORT_PIXEL) - ground
-                distance = float(np.linalg.norm(offset))
-                if distance > CENTER_TOLERANCE:
-                    pan_scene(session, offset * min(1., 560. / distance))
-                    adjustments += 1
-                    evidence = centering_frame(session)
-                    continue
-        if drags == len(RECOVERY_DRAGS):
-            break
-        ground = evidence['ground']
-        drag = np.asarray(RECOVERY_DRAGS[drags])
-        drags += 1
-        searching = True
-        pan_scene(session, drag)
-        logger.info(f'小队回正定向拖动：第 {drags}/{len(RECOVERY_DRAGS)} 次，位移 {drag.tolist()} 客户区像素。')
-        evidence = centering_frame(session)
-    raise ValueError('小队回正未确认：定向拖动及图标点击已达上限，禁止沿用异常前的定位。')
+    if initial_obs is not None and initial_obs.accepted and initial_obs.squad_xyz is not None and initial_obs.minimap_mode == 'compact':
+        return initial_obs
+
+    session.observer.reset_tracking()
+    probe = session.capture_field()
+    session.raise_if_nonfield(probe)
+    if minimap_state(probe) == 'expanded' or minimap_closed(probe):
+        session.win.reset_minimap(expanded=False, reset=False)
+    field = wait_minimap_settled(session, timeout=settle_timeout)
+    if field is None:
+        field = session.capture_field()
+    session.raise_if_nonfield(field)
+    obs = session.observe(field, use_warm_start=False)
+    if obs.accepted and obs.squad_xyz is not None:
+        return obs
+
+    last_squad = getattr(getattr(session, 'state', None), 'last_squad_xyz', None)
+    if obs.squad_xyz is None and pan_usable_observation(obs):
+        obs = _recenter_camera_to_squad(session, obs, target_xyz=last_squad)
+        if obs.accepted and obs.squad_xyz is not None:
+            return obs
+
+    # 展开大地图前再次确认当前仍在野外且小地图处于可操作态，避免通关弹窗/黑屏转场覆盖时误抛异常浪费恢复次数
+    check_field = session.capture_field()
+    session.raise_if_nonfield(check_field)
+    if minimap_state(check_field) not in ('compact', 'expanded') and not minimap_closed(check_field):
+        logger.warning('当前画面小地图不可见且未命中已知非野外页面，跳过展开大地图。')
+        return obs
+
+    # 紧凑面板视野不足或拖回仍未见小队时，展开大地图获取 5× 面积道路证据并搜索小队位置后再收起
+    logger.info('紧凑小地图未能确认小队位置，展开大地图执行 3D 重定位与视野排查。')
+    session.win.reset_minimap(expanded=True, reset=True)
+    obs_exp: Optional[FrameObservation] = None
+    try:
+        field_exp = session.capture_field()
+        obs_exp = session.observe(field_exp, use_warm_start=False)
+        if obs_exp.accepted:
+            session.merge_observation(obs_exp)
+    finally:
+        session.win.reset_minimap(expanded=False, reset=False)
+
+    field_c = wait_minimap_settled(session, timeout=2.0)
+    if field_c is None:
+        field_c = session.capture_field()
+    obs_c = session.observe(field_c, use_warm_start=False)
+    if obs_c.accepted and obs_c.squad_xyz is not None:
+        return obs_c
+
+    squad_hint = (
+        obs_exp.squad_xyz
+        if (obs_exp is not None and obs_exp.squad_xyz is not None)
+        else last_squad
+    )
+    exp_root = (
+        obs_exp.localization.root_xyz
+        if (obs_exp is not None and obs_exp.accepted and obs_exp.localization is not None)
+        else None
+    )
+    if obs_c.squad_xyz is None and (
+        pan_usable_observation(obs_c)
+        or (exp_root is not None and squad_hint is not None)
+    ):
+        obs_c = _recenter_camera_to_squad(
+            session,
+            obs_c,
+            target_xyz=squad_hint,
+            fallback_root_xyz=exp_root,
+        )
+        if obs_c.accepted and obs_c.squad_xyz is not None:
+            return obs_c
+
+    if obs_c.accepted:
+        return obs_c
+    return obs_exp if (obs_exp is not None and obs_exp.accepted) else obs_c

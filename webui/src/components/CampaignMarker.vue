@@ -1,12 +1,11 @@
 <script setup lang="ts">
-export type MarkerKind = 'enemy' | 'boss' | 'ex' | 'mechanism' | 'elevator' | 'execution' | 'destination' | 'squad' | 'barrier' | 'hint'
+export type MarkerKind = 'enemy' | 'boss' | 'ex' | 'mechanism' | 'elevator' | 'execution' | 'destination' | 'scout' | 'squad' | 'barrier'
 withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(), { state: 'visible', size: 22 })
 </script>
 
 <template>
   <svg class="campaign-marker" :class="[kind, state]" :width="size" :height="size" viewBox="-16 -16 32 32" aria-hidden="true">
-    <circle v-if="kind === 'hint'" class="body-line" r="5" />
-    <template v-else-if="kind === 'enemy' || kind === 'boss' || kind === 'ex'">
+    <template v-if="kind === 'enemy' || kind === 'boss' || kind === 'ex'">
       <path v-if="kind === 'enemy'" class="body-fill" d="M 0 11 L -11 -8 H 11 Z" />
       <path v-else class="body-line" :d="kind === 'boss' ? 'M 0 13 L -13 -9 H 13 Z' : 'M 0 12 L -12 -8 H 12 Z'" />
       <template v-if="kind === 'ex'">
@@ -16,24 +15,33 @@ withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(),
         <path class="body-fill" d="M -6 -2.5 L -3.6 -1.6 A 4.3 4.3 0 1 1 3.6 -1.6 L 6 -2.5 L 4 0.8 L 3 0.8 L 3 4 L 1.8 4 L 1.8 3 L 0.6 3 L 0.6 4 L -0.6 4 L -0.6 3 L -1.8 3 L -1.8 4 L -3 4 L -3 0.8 L -4 0.8 Z" />
         <circle class="body-hole" cx="-1.8" cy="0.5" r="1.1" /><circle class="body-hole" cx="1.8" cy="0.5" r="1.1" />
       </template>
-      <template v-if="state === 'engaged' || state === 'unreachable'">
+      <template v-if="state === 'engaged'">
         <circle class="status-badge" cx="10" cy="10" r="6" />
-        <path v-if="state === 'engaged'" class="status-glyph" d="M 7 10 L 9 12 L 13 8" />
-        <path v-else class="status-glyph" d="M 8 8 L 12 12 M 12 8 L 8 12" />
+        <path class="status-glyph" d="M 7 10 L 9 12 L 13 8" />
       </template>
     </template>
     <template v-else-if="kind === 'mechanism'">
       <path class="body-line" d="M -6 -13 H 6 L 13 -6 V 6 L 6 13 H -6 L -13 6 V -6 Z" />
       <path v-if="state === 'on'" class="body-line" d="M -6 0 L -2 5 L 7 -5" />
-      <path v-else-if="state === 'off'" class="body-line" d="M 0 -8 V -1 M -4 -5 A 7 7 0 1 0 4 -5" />
       <g v-else><path class="body-line" d="M -4 -4 A 4 4 0 1 1 2 0 Q 0 1 0 4" /><circle class="body-fill" cy="8" r="1" /></g>
     </template>
     <template v-else-if="kind === 'elevator'">
       <path class="body-line" d="M -12 -5 L 0 -13 L 12 -5 V 5 L 0 13 L -12 5 Z" />
       <path class="body-line" d="M -4 7 V -7 M -8 -3 L -4 -7 L 0 -3 M 4 -7 V 7 M 0 3 L 4 7 L 8 3" />
     </template>
-    <circle v-else-if="kind === 'execution'" class="target-ring" r="12" />
-    <circle v-else-if="kind === 'destination'" class="target-ring" r="12" />
+    <template v-else-if="kind === 'execution'">
+      <circle class="target-ring execution-ring" r="11.5" />
+      <path class="target-ticks" d="M 0 -15 V -10.5 M 0 10.5 V 15 M -15 0 H -10.5 M 10.5 0 H 15" />
+    </template>
+    <template v-else-if="kind === 'destination'">
+      <circle class="target-ring destination-ring" r="12" />
+      <path class="target-ticks" d="M -9 -9 L -6 -6 M 9 -9 L 6 -6 M -9 9 L -6 6 M 9 9 L 6 6" />
+    </template>
+    <template v-else-if="kind === 'scout'">
+      <circle class="target-ring scout-ring" r="11" />
+      <circle class="body-fill" r="2.2" />
+      <path class="target-ticks" d="M 0 -14.5 V -9 M 0 9 V 14.5 M -14.5 0 H -9 M 9 0 H 14.5" />
+    </template>
     <path v-else-if="kind === 'squad'" class="body-fill" d="M 0 -11 L 9 9 L 0 4.5 L -9 9 Z" />
     <template v-else>
       <path class="barrier-line" d="M -11 0 H 11" />
@@ -43,15 +51,19 @@ withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(),
 </template>
 
 <style scoped>
-.campaign-marker { display:inline-block; flex:none; vertical-align:middle; overflow:visible; color:#ff718e; filter:drop-shadow(0 0 1.2px rgba(8,14,20,.85)); }
+.campaign-marker { display:inline-block; flex:none; vertical-align:middle; overflow:visible; color:#ff718e; filter:drop-shadow(0 0 1.4px rgba(8,14,20,.9)); }
 .campaign-marker.destination { color:#c998ff; }
-.campaign-marker.mechanism { color:#a6b5c4; }.campaign-marker.mechanism.off { color:#ffd166; }
+.campaign-marker.scout { color:#64e5ff; }
+.campaign-marker.mechanism { color:#a6b5c4; }
 .campaign-marker.mechanism.on { color:#64df9b; }.campaign-marker.elevator { color:#64e5ff; }
 .campaign-marker.squad { color:#eaf6ff; }.campaign-marker.execution { color:#ffd166; }
 .body-fill { fill:currentColor; stroke:none; }
 .body-hole { fill:#101b27; stroke:none; }
-.body-line,.status-glyph,.target-ring { fill:none; stroke:currentColor; stroke-width:1.8px; stroke-linejoin:round; stroke-linecap:round; vector-effect:non-scaling-stroke; }
-.target-ring { stroke-width:2.2px; }
+.body-line,.status-glyph,.target-ring,.target-ticks { fill:none; stroke:currentColor; stroke-width:1.8px; stroke-linejoin:round; stroke-linecap:round; vector-effect:non-scaling-stroke; }
+.target-ring { stroke-width:2.1px; }
+.destination-ring { stroke-dasharray:4.5 3.5; }
+.scout-ring { stroke-dasharray:3 3; }
+.target-ticks { stroke-width:1.6px; opacity:.9; }
 .barrier-line { fill:none; stroke:currentColor; stroke-width:3.5px; stroke-linecap:round; vector-effect:non-scaling-stroke; }
 .status-badge { fill:#1e2c39; stroke:currentColor; stroke-width:1px; vector-effect:non-scaling-stroke; }
 .status-glyph { stroke-width:1.3px; }
@@ -59,5 +71,4 @@ withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(),
 .remembered .body-fill { fill:none; stroke:currentColor; stroke-width:1.6px; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
 .remembered .body-hole { visibility:hidden; }
 .engaged { opacity:.55; }
-.unreachable, .hint { color:#a6b5c4; }
 </style>

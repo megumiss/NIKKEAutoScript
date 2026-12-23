@@ -9,9 +9,16 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from module.campaign.map.paths import CHAPTER_NAMES_FILE
+from module.campaign.scene_session import (
+    DEFEAT_BACK_POINT,
+    ENTRY_CLOSE_POINT,
+    ENTRY_TAP_INTERVAL,
+    QUICK_BATTLE_POINT,
+)
 from module.campaign.vision import battle
 from module.campaign.vision.chapter import chapter_identity
+from module.campaign.window import WindowChanged
+from module.campaign.world.catalog import CHAPTER_NAMES_FILE
 from module.logger import logger
 from module.ui.assets import CAMPAIGN_SELECT_CHECK, CAMPAIGN_SELECT_GOTO_SURFACE, GOTO_MAIN, MAIN_GOTO_CAMPAIGN_SELECT
 
@@ -34,6 +41,9 @@ DISABLED_BATTLE_NEUTRAL_RATIO = .9
 CHAPTER_OCR_THRESHOLD = .7
 CHAPTER_TAB_ROI = (640, 850, 1140, 900)
 CHAPTER_CARD_ROI = (630, 145, 1145, 844)
+# 章节列表左右两列章号中心 X 与对应卡片中心 X（客户区 1776×999）
+CHAPTER_NUM_COLUMNS = ((652.0, 734.0), (959.0, 1041.0))
+CHAPTER_NUM_COL_TOL = 20.0
 CHAPTER_NEXT_OFFSET = 35
 CHAPTER_ENTRY_POINT = (1635, 940)
 CHAPTER_CLOSE_POINT = (1098, 120)
@@ -83,8 +93,11 @@ def locate(field, templates, name):
     章节列表标题同时接受正反色相关匹配，兼容普通浅底黑字与困难深底白字，保持原阈值。
     灰色战斗按钮还要求匹配区域至少 90% 为低饱和暗色，避免蓝色按钮被交给此场景分支。
     UNLOCK 标题与继续提示只匹配亮色笔画，避免遮罩后的地图背景变化影响相关分数。
+    右上角引导箭头裁剪外圈 4px 暗底边框，避免前哨基地等亮背景导致相似度跌破 0.90 门限。
     """
     template = templates[name]
+    if name == 'guide_arrow' and template.shape[0] > 8 and template.shape[1] > 8:
+        template = template[4:-4, 4:-4]
     (x1, y1, x2, y2), threshold = TEMPLATES[name]
     region = field[y1:y2, x1:x2]
     if region.shape[0] < template.shape[0] or region.shape[1] < template.shape[1]:
@@ -162,10 +175,37 @@ def chapter_name_patterns():
             for n, name in names.items() if n.isdecimal()}
 
 
+def _unlocked_chapter_by_number(field, lines, templates, chapter):
+    """当 OCR 漏读金属灰卡片上的中文章节名时，按左右章号列位置与未上锁校验定位指定章节卡片。
+
+    仅接受落在左右两列章号中心（x=652/959 ±20）内的纯数字章号，并校验对应卡片中心未命中
+    chapter_locked 锁图标，避免把卡片右下角水印或进度数字误当作章节入口。
+    """
+    lock = templates['chapter_locked']
+    lock_thr = TEMPLATES['chapter_locked'][1]
+    matched = []
+    for text, (x, y) in lines:
+        if not text.isdecimal() or int(text) != chapter:
+            continue
+        card_x = next((cx for nx, cx in CHAPTER_NUM_COLUMNS if abs(x - nx) <= CHAPTER_NUM_COL_TOL), None)
+        if card_x is None:
+            continue
+        cy = round(y) + 4
+        cx = round(card_x)
+        if cy - 15 < CHAPTER_CARD_ROI[1] or cy + 15 > CHAPTER_CARD_ROI[3]:
+            continue
+        region = field[cy - 15:cy + 15, cx - 14:cx + 14]
+        if cv2.matchTemplate(region, lock, cv2.TM_CCOEFF_NORMED).max() >= lock_thr:
+            continue
+        matched.append([card_x, float(cy)])
+    return matched
+
+
 def chapter_next(field, reader, templates=None, chapter=None):
     """选择指定章或最新解锁章，返回卡片落点；若正执行该卡片则返回关闭点。
 
-    指定章只接受其名称。无指定章时先找 NEW CHAPTER，再找 MAIN QUEST 下方的具名卡片；
+    指定章优先匹配其中文名称；若 OCR 漏读未选中灰卡上的中文名称，则回退匹配左右章号列中的
+    精确章号并校验该卡未上锁。无指定章时先找 NEW CHAPTER，再找 MAIN QUEST 下方的具名卡片；
     两种标记都缺失时只接受下一行对侧已上锁的具名卡片（相邻行中心距约 94 客户区像素）。
     不按可见最大编号猜测，滚动截断、候选不唯一、剧情模式或标签未确认时不点击。
     """
@@ -182,6 +222,8 @@ def chapter_next(field, reader, templates=None, chapter=None):
     if chapter is not None:
         patterns = {chapter: patterns[chapter]} if chapter in patterns else {}
     cards = [p for text, p in lines if any(pattern.fullmatch(text) for pattern in patterns.values())]
+    if chapter is not None and not cards:
+        cards = _unlocked_chapter_by_number(field, lines, templates, chapter)
     if chapter is None:
         quests = [p for text, p in lines if text == 'MAINQUEST']
         if quests:
@@ -206,66 +248,6 @@ def chapter_next(field, reader, templates=None, chapter=None):
     return cards[0]
 
 
-def chapter_progress(field, reader):
-    """读取章节列表中当前章节的蓝色敌人计数，返回（面板是否确认，进度或 None）。
-
-    优先用「正在执行作战」定位当前卡片，仅缺少该文本时用英文 MAIN QUEST；章节列表会滚动，
-    左右分支也会变化，不能使用固定卡片坐标。图标搜索从卡片标题下方开始，排除蓝色章节名文字；
-    中文执行标识下移 45、英文标题下移 70 客户区像素，两者均覆盖卡片下方的计数行。
-    按颜色与连通域尺寸定位唯一蓝色菱形，再只 OCR 图标右侧原尺寸计数，不读取黄色、红色或其他章节。
-    面板、当前标识、唯一蓝色图标或唯一合法比值未确认时返回 None。
-    """
-    x1, y1, x2, y2 = (630, 80, 1145, 830)
-    result = reader.ocr(field[y1:y2, x1:x2], direct_ocr=True, threshold=CHAPTER_OCR_THRESHOLD)
-    details = result['details']
-    visible = any(' '.join(item['text'].upper().split()) == 'CHAPTER LIST' for item in details)
-    current = [item for item in details if '正在执行作战' in item['text']]
-    progress_offset = 45
-    if not current:
-        current = [item for item in details if 'MAIN QUEST' in item['text'].upper()]
-        progress_offset = 70
-    if not visible or len(current) != 1:
-        return visible, None
-    current = current[0]
-    box = np.asarray(current.get('bbox'), float)
-    if box.size not in (4, 8):
-        return visible, None
-    box = box.reshape(-1, 2)
-    center_x = float(box[:, 0].mean()) + x1
-    bottom = float(box[:, 1].max()) + y1
-    left, right = int(center_x - 90), int(center_x + 90)
-    top, lower = int(bottom + progress_offset), int(bottom + 100)
-    if not (0 <= left < right <= field.shape[1] and 0 <= top < lower <= field.shape[0]):
-        return visible, None
-    region = field[top:lower, left:right]
-    hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
-    mask = ((hsv[:, :, 0] > 70) & (hsv[:, :, 0] < 120)
-            & (hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 70)).astype(np.uint8)
-    _, _, stats, centers = cv2.connectedComponentsWithStats(mask)
-    icons = []
-    for stat, center in zip(stats[1:], centers[1:]):
-        x, y, width, height, area = map(int, stat)
-        if 4 <= width <= 18 and 4 <= height <= 18 and area >= 8:
-            icons.append((area, center))
-    if len(icons) != 1:
-        return visible, None
-    center = icons[0][1] + [left, top]
-    cx, cy = center
-    crop = field[int(cy - 10):int(cy + 10), int(cx + 5):int(cx + 53)]
-    result = reader.ocr(crop, direct_ocr=True, threshold=CHAPTER_OCR_THRESHOLD)
-    ratios = []
-    for item in result['details']:
-        match = re.fullmatch(r'\s*(\d+)\s*/\s*(\d+)\s*', item['text'])
-        if match is not None:
-            ratios.append(tuple(map(int, match.groups())))
-    if len(ratios) != 1:
-        return visible, None
-    cleared, total = ratios[0]
-    if total <= 0 or cleared > total:
-        return visible, None
-    return visible, (cleared, total)
-
-
 class ChapterTransitionTimeout(RuntimeError):
     """章节间页面超过换章时限仍未确认新章野外，必须停止而不能按旧章节恢复导航。"""
 
@@ -285,11 +267,11 @@ class CampaignSceneController:
     不靠猜测坐标点击，不把主页引导直接视为章节结束。
     """
 
-    def __init__(self, session, chapter=None):
-        """绑定章节无关场景会话；chapter 可缺省，首次野外身份确认后再绑定。"""
+    def __init__(self, session):
+        """绑定章节无关场景会话；首次野外身份确认后再绑定章节与难度。"""
         self.session = session
-        self.chapter = chapter
-        self.next_chapter = None if chapter is None else chapter + 1
+        self.chapter = None
+        self.next_chapter = None
         self.templates = load_templates()
         self.active = False
         self.deadline = None
@@ -302,12 +284,13 @@ class CampaignSceneController:
         self.returning_home = False
         self.preferred_difficulty = None
         self.difficulty_target = None
+        self.last_field_bgr = None
 
     def bind_field(self, identity):
         """绑定连续确认的野外身份，并在本次任务首次绑定时锁定难度。
 
         难度锁跨换章、场景接管和返回主页恢复保留；错误难度不能覆盖已有章节与会话身份。
-        只清除本轮切换状态，不保存小队坐标或旧章节配准。
+        只清除本轮切换状态，不保存小队坐标或历史定位缓存。
         """
         if self.preferred_difficulty is not None and identity[1] != self.preferred_difficulty:
             raise ValueError(f'野外难度 {identity[1]} 与任务难度 {self.preferred_difficulty} 不一致，禁止绑定。')
@@ -317,7 +300,6 @@ class CampaignSceneController:
         self.difficulty_target = None
         self.chapter = identity[0]
         self.next_chapter = self.chapter + 1
-        self.session.expected_identity = identity
         self.active = False
         self.deadline = None
         self.transition_expected = None
@@ -343,6 +325,7 @@ class CampaignSceneController:
             previous = identity
             if stable >= 3:
                 self.bind_field(identity)
+                self.last_field_bgr = result['field']
                 self.session.record('scene_field_ready', field=result['field'], force=True, identity=identity)
                 logger.info(f'场景接管完成：已连续三帧确认 {identity[1].upper()} 第 {identity[0]} 章野外。')
                 return identity
@@ -407,12 +390,10 @@ class CampaignSceneController:
         """
         self.session.check()
         if getattr(self.session.raw_handler, '_failures', 0):
-            from module.campaign.window import WindowChanged
             raise WindowChanged('鼠标驱动已报告失败，禁止异常后的返回主页输入。')
         self.active = False
         self.activate()
         self.returning_home = True
-        self.session.target_inputs = 0
         self.session.record('campaign_return_home_begin', force=True, reason=reason)
         try:
             while True:
@@ -431,9 +412,9 @@ class CampaignSceneController:
         finally:
             self.returning_home = False
 
-    def handle_story(self, field):
+    def handle_story(self, field, skip_result=None):
         """在启动、野外插入或战斗剧情中共用 SKIP 判据，每次只点击当前帧的可靠按钮。"""
-        score, point = battle.story_skip(field)
+        score, point = battle.story_skip(field) if skip_result is None else skip_result
         if point is None:
             return False
         self.tap(point, '剧情 SKIP', interval=1.)
@@ -479,58 +460,31 @@ class CampaignSceneController:
         self.last_page = None
         logger.info('开始处理主线入口及非野外场景。')
 
-    def start_if_complete(self, field):
+    def start_if_complete(self, field, clear_result=None):
         """在已取得的客户区截图上确认章节结束并接管，不发送点击或复用旧章节坐标。
 
         只接受现有 MISSION CLEAR 模板的阈值与搜索区域；Boss 胜利本身不能代替页面证据。
         弹窗覆盖旧章节难度角标时，先激活有界换章流程，再由 step 处理下一章入口与身份确认。
-        未命中返回 False，调用方仍须执行原身份检查；重复确认不会重置换章时限。
+        未命中返回 False；重复确认不会重置换章时限。
         """
-        score, point = locate(field, self.templates, 'chapter_clear')
+        score, point = locate(field, self.templates, 'chapter_clear') if clear_result is None else clear_result
         if point is None:
             return False
         if not self.clear_seen:
             self.clear_seen = True
-            if self.next_chapter is not None and self.session.expected_identity is not None:
-                self.transition_expected = (self.next_chapter, self.session.expected_identity[1])
+            if self.next_chapter is not None and self.preferred_difficulty is not None:
+                self.transition_expected = (self.next_chapter, self.preferred_difficulty)
             self.activate()
-            self.session.reuse_squad = False
             self.session.record('noncombat_begin', field=field, force=True, chapter=self.chapter,
                                 scores={'chapter_clear': round(score, 3)})
         return True
 
     def tap(self, point, label, interval=NONCOMBAT_TAP_INTERVAL):
         """通过场景会话发送页面点击；各按钮间隔默认两秒，剧情沿用一秒，停止及窗口闸门不关闭。"""
-        self.session.popup_handling = True
-        try:
-            clicked = self.session.tap(point, interval)
-        finally:
-            self.session.popup_handling = False
+        clicked = self.session.tap(point, interval)
         if clicked:
             logger.info(f'场景流程：已点击{label}，客户区落点 ({point[0]:.0f}, {point[1]:.0f})。')
         return clicked
-
-    def enemy_progress(self):
-        """打开章节列表读取当前章节的蓝色敌人进度，确认面板后才允许点击关闭。
-
-        只在 Boss 前检查调用，不改变章节或难度。面板未确认、当前卡片不可见或计数不可靠时返回 None，
-        由调用方回退到区域补扫；关闭后等待界面返回，再由执行层重新取得野外快照。
-        """
-        self.session.target_inputs = 0
-        self.tap(CHAPTER_ENTRY_POINT, '章节列表')
-        self.session.pause(1)
-        field = self.session.win.client()
-        visible, progress = chapter_progress(field, self.session.owner.chapter_ocr)
-        self.session.record('chapter_enemy_progress', field=field, force=True,
-                            visible=visible, progress=progress)
-        if visible:
-            self.tap(CHAPTER_CLOSE_POINT, '关闭章节列表')
-            self.session.pause(.5)
-        if progress is None:
-            logger.warning('当前章节敌人进度未能可靠读取，Boss 前继续使用区域补扫。')
-        else:
-            logger.info(f'当前章节敌人进度：{progress[0]}/{progress[1]}（Boss 尚未击败）。')
-        return progress
 
     def ui_point(self, field, button, bounds=(630, 250, 1145, 850)):
         """只在按钮所在的客户区范围匹配现有 UI 资源，不搜索全屏或遍历无关菜单。
@@ -580,16 +534,16 @@ class CampaignSceneController:
         """
         self.session.check()
         field = self.session.win.client()
+        clear_score, clear_point = locate(field, self.templates, 'chapter_clear')
         if not self.active:
-            if not self.start_if_complete(field):
+            if not self.start_if_complete(field, clear_result=(clear_score, clear_point)):
                 return None
         if time.monotonic() >= self.deadline:
             destination = '主界面' if self.returning_home else '可进入的主线野外'
             raise ChapterTransitionTimeout(f'上层场景流程超过 5 分钟仍未确认{destination}。')
-        score, point = locate(field, self.templates, 'chapter_clear')
-        scores = {'chapter_clear': round(score, 3)}
-        if point is not None:
-            self.start_if_complete(field)
+        scores = {'chapter_clear': round(clear_score, 3)}
+        if clear_point is not None:
+            self.start_if_complete(field, clear_result=(clear_score, clear_point))
 
         unlock_score, unlock_point = locate(field, self.templates, 'unlock')
         scores['unlock'] = round(unlock_score, 3)
@@ -603,7 +557,7 @@ class CampaignSceneController:
         skip_score, skip_point = battle.story_skip(field)
         scores['story_skip'] = round(skip_score, 3)
         if skip_point is not None:
-            self.handle_story(field)
+            self.handle_story(field, skip_result=(skip_score, skip_point))
             return self.wait('story', scores, field)
 
         disabled_score, disabled_point = locate(field, self.templates, 'battle_disabled')
@@ -613,14 +567,14 @@ class CampaignSceneController:
                 close_score = battle.score(battle.ENTRY_CLOSE_TPL, field[490:560, 1100:1185])
                 scores['battle_disabled_close'] = round(close_score, 3)
                 if close_score >= battle.THRESHOLD:
-                    from module.campaign.scene_session import ENTRY_CLOSE_POINT
                     self.tap(ENTRY_CLOSE_POINT, '异常恢复关闭灰色战斗按钮弹窗')
-            elif battle.quick_battle_available(field):
-                from module.campaign.scene_session import ENTRY_TAP_INTERVAL, QUICK_BATTLE_POINT
-                scores['quick_ratio'] = round(battle.orange_ratio(field, battle.QUICK_BATTLE_ROI), 3)
-                self.tap(QUICK_BATTLE_POINT, '快速战斗', interval=ENTRY_TAP_INTERVAL)
             else:
-                self.tap(disabled_point, '灰色进入战斗按钮')
+                quick_ratio = battle.orange_ratio(field, battle.QUICK_BATTLE_ROI)
+                if quick_ratio > battle.QUICK_BATTLE_ORANGE_RATIO:
+                    scores['quick_ratio'] = round(quick_ratio, 3)
+                    self.tap(QUICK_BATTLE_POINT, '快速战斗', interval=ENTRY_TAP_INTERVAL)
+                else:
+                    self.tap(disabled_point, '灰色进入战斗按钮')
             return self.wait('battle_disabled', scores, field)
 
         redirect_score, redirect_point = locate(field, self.templates, 'story_redirect')
@@ -641,7 +595,10 @@ class CampaignSceneController:
                 ('gift_check', '关闭礼包'),
                 ('chapter_clear', '开启下一章节'),
                 ('chapter_redirect', '前往相应位置确认')):
-            score, point = locate(field, self.templates, name)
+            if name == 'chapter_clear':
+                score, point = clear_score, clear_point
+            else:
+                score, point = locate(field, self.templates, name)
             scores[name] = round(score, 3)
             if point is None:
                 continue
@@ -747,16 +704,11 @@ class CampaignSceneController:
         kind = state['state']
         if kind in ('entry', 'battle', 'victory', 'continue', 'defeat'):
             if kind == 'entry' and (self.returning_home or battle.ex_stage(field)):
-                from module.campaign.scene_session import ENTRY_CLOSE_POINT
                 self.tap(ENTRY_CLOSE_POINT, '异常恢复关闭战斗准备' if self.returning_home else '启动 EX 弹窗关闭')
             elif kind == 'defeat':
-                from module.campaign.scene_session import DEFEAT_BACK_POINT
                 self.tap(DEFEAT_BACK_POINT, '启动战败返回')
             else:
-                if self.returning_home:
-                    self.session.battle_step(close_entry=True)
-                else:
-                    self.session.battle_step()
+                self.session.battle_step(close_entry=self.returning_home, field=field, state=state)
             return self.wait(kind, scores, field)
         if not self.returning_home and (battle.field_visible(field) or self.session.owner.minimap_expanded(field)):
             identity = chapter_identity(field, self.session.owner.chapter_ocr, include_story=True)
