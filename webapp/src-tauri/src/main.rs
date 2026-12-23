@@ -152,6 +152,49 @@ fn show_native_message(title: &str, message: &str, error: bool) {
     eprintln!("{title}: {message}");
 }
 
+fn confirm_desktop_launch() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Controls::{
+            TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON,
+            TDF_ALLOW_DIALOG_CANCELLATION, TD_WARNING_ICON,
+        };
+
+        const CONTINUE: i32 = 1001;
+        let title = HSTRING::from("启动确认");
+        let content = HSTRING::from("当前以 exe 方式启动，建议暂时使用项目下的 start_nkas.bat 启动。");
+        let continue_text = HSTRING::from("继续");
+        let exit_text = HSTRING::from("退出");
+        let buttons = [
+            TASKDIALOG_BUTTON { nButtonID: CONTINUE, pszButtonText: PCWSTR(continue_text.as_ptr()) },
+            TASKDIALOG_BUTTON { nButtonID: 1002, pszButtonText: PCWSTR(exit_text.as_ptr()) },
+        ];
+        let config = TASKDIALOGCONFIG {
+            cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+            pszWindowTitle: PCWSTR(title.as_ptr()),
+            pszContent: PCWSTR(content.as_ptr()),
+            Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_WARNING_ICON },
+            cButtons: buttons.len() as u32,
+            pButtons: buttons.as_ptr(),
+            nDefaultButton: CONTINUE,
+            ..Default::default()
+        };
+        let mut selected = 0;
+        return TaskDialogIndirect(&config, Some(&mut selected), None, None).is_ok() && selected == CONTINUE;
+    }
+    #[cfg(not(windows))]
+    {
+        show_native_message(
+            "建议使用无头启动脚本",
+            "建议使用项目目录下的 start_nkas.bat 启动避免检测（可能没卵用）。",
+            false,
+        );
+        true
+    }
+}
+
 fn is_local_webui_url(url: &Url, host: &str, port: u16) -> bool {
     // Url::host_str keeps the brackets of IPv6 literals ([::1]) while
     // DesktopConfig.host is stored without them, so compare unbracketed.
@@ -458,13 +501,6 @@ fn start_application_inner(
     let output_reporter = reporter.clone();
     let output: backend::LogSink = Arc::new(move |message| output_reporter.output(message));
     let backend = backend::start_and_wait(config, log, output)?;
-    if backend.started_by_shell() {
-        show_native_message(
-            "建议使用无头启动脚本",
-            "当前后端由 nkas.exe 启动，建议使用项目目录下的 start_nkas.bat 启动避免检测（可能没卵用）。",
-            false,
-        );
-    }
     store_backend(app, backend)?;
     desktop_update::cleanup_after_success(&config.root, cleanup_helper);
 
@@ -728,6 +764,9 @@ fn main() {
     let desktop_update::InternalMode::Normal { cleanup_helper } = mode else {
         unreachable!();
     };
+    if !confirm_desktop_launch() {
+        return;
+    }
     if let Err(error) = run(cleanup_helper) {
         let message = format!("{error:#}");
         show_native_message("NKAS startup failed", &message, true);

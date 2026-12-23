@@ -1,6 +1,6 @@
 [package]
 name = "nkas"
-version = "1.2.1"
+version = "1.2.2"
 description = "NKAS desktop shell"
 edition = "2021"
 
@@ -28,6 +28,7 @@ windows = { version = "0.61", features = [
   "Win32_System_JobObjects",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_UI_Controls",
   "Win32_UI_WindowsAndMessaging"
 ] }
 
