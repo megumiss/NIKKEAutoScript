@@ -63,12 +63,27 @@ if not errorlevel 1 (
     exit /b 0
 )
 
-if not exist "log" mkdir "log"
-set "STDOUT_LOG=%CD%\log\headless_stdout.log"
-set "STDERR_LOG=%CD%\log\headless_stderr.log"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8:replace"
 set "PYTHONUNBUFFERED=1"
+echo 正在检查源码更新和依赖……
+"%PYTHON_EXE%" -m deploy.starter --prepare
+if errorlevel 1 (
+    echo [错误] 启动准备失败，请检查上方日志。
+    pause
+    exit /b 1
+)
+
+powershell.exe -NoProfile -Command "try { $s = Invoke-RestMethod -Uri '%STATUS_URL%' -TimeoutSec 1; if ($s.api_version -eq 2 -and $s.capabilities.spa) { exit 0 } } catch {}; exit 1"
+if not errorlevel 1 (
+    echo NKAS 后端已在运行。
+    start "" "%WEBUI_URL%"
+    exit /b 0
+)
+
+if not exist "log" mkdir "log"
+set "STDOUT_LOG=%CD%\log\headless_stdout.log"
+set "STDERR_LOG=%CD%\log\headless_stderr.log"
 echo 正在后台启动 NKAS 后端……
 start "NKAS" /b "%PYTHON_EXE%" -u gui.py --host "%WEBUI_HOST%" --port "%WEBUI_PORT%" >"%STDOUT_LOG%" 2>"%STDERR_LOG%"
 
