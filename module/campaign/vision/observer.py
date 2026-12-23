@@ -53,6 +53,10 @@ STAGE_STATUS_PENALTY: Dict[str, float] = {
 SCENE_MATCH_MAX_PX = 95.0
 # 面板边缘安全内缩（像素），用于判定哪些已知 StageNode 在本帧视野内可靠可见
 VIEW_FOOTPRINT_MARGIN_PX = 24.0
+# 紧凑小地图可靠可见安全内框边距 (left, top, right, bottom)：避开顶部 +/-/× 按钮与右下计数角标遮挡区
+COMPACT_VISIBLE_MARGINS_PX = (28.0, 42.0, 28.0, 36.0)
+# 展开小地图可靠可见安全内框边距 (left, top, right, bottom)
+EXPANDED_VISIBLE_MARGINS_PX = (32.0, 32.0, 32.0, 32.0)
 
 
 @dataclass(frozen=True)
@@ -264,9 +268,33 @@ def match_enemies_to_stages(
     return observed
 
 
-def _point_in_quad_2d(point_xz: Tuple[float, float], quad: np.ndarray) -> bool:
-    contour = quad.astype(np.float32).reshape(-1, 1, 2)
-    return cv2.pointPolygonTest(contour, (float(point_xz[0]), float(point_xz[1])), False) >= 0
+def _visible_stages_on_panel(
+    world: ChapterWorld,
+    mm_cam: MiniMapCamera,
+    root_xyz: Sequence[float],
+    expanded: bool,
+    y_offset: float,
+) -> Tuple[int, ...]:
+    """按关卡真实 3D 坐标（含自身高程 Y）正向投影到小地图面板，筛出落在安全内框内可靠可见的关卡 ID。
+
+    相比用 y=0 平面四角框反投做 2D 包含判定，正向 3D 投影可准确处理高台 Boss/敌人透视偏移，
+    并按紧凑/展开形态分别避开顶部按钮栏与底部角标遮挡区，防止边缘漏检误标已清。
+    """
+    if not world.stages:
+        return ()
+    _, _, _, out_w, out_h = mm_cam.intrinsics(expanded=expanded)
+    ml, mt, mr, mb = EXPANDED_VISIBLE_MARGINS_PX if expanded else COMPACT_VISIBLE_MARGINS_PX
+    pts = np.array(
+        [[st.pos[0], st.pos[1] + y_offset, st.pos[2]] for st in world.stages],
+        dtype=np.float64,
+    )
+    uvs, _, valid = mm_cam.world_to_panel(pts, root_xyz, expanded=expanded)
+    inside = (
+        valid
+        & (uvs[:, 0] >= ml) & (uvs[:, 0] <= out_w - mr)
+        & (uvs[:, 1] >= mt) & (uvs[:, 1] <= out_h - mb)
+    )
+    return tuple(world.stages[idx].stage_id for idx in np.flatnonzero(inside).tolist())
 
 
 class CampaignObserver:
@@ -445,13 +473,12 @@ class CampaignObserver:
             y_offset=y_mon,
         )
 
-        # 计算本帧小地图有效可视多边形及落在可视区内的已知 StageNode ID（用于阴性判定已清空关卡）
+        # 计算本帧小地图有效可视多边形及落在安全内框内的已知 StageNode ID（用于阴性判定已清空关卡）
         footprint = self.mm_cam.panel_footprint_xz(root_xyz, expanded=expanded, margin_px=VIEW_FOOTPRINT_MARGIN_PX)
-        visible_stage_ids: List[int] = []
-        if footprint is not None and loc.status == 'accepted':
-            for st in world.stages:
-                if _point_in_quad_2d((st.pos[0], st.pos[2]), footprint):
-                    visible_stage_ids.append(st.stage_id)
+        visible_stage_ids = (
+            _visible_stages_on_panel(world, self.mm_cam, root_xyz, expanded=expanded, y_offset=y_mon)
+            if loc.status == 'accepted' else ()
+        )
 
         base_obs = FrameObservation(
             chapter=chapter, difficulty=difficulty, captured_at=now,
@@ -459,7 +486,7 @@ class CampaignObserver:
             squad_xyz=squad_xyz, squad_on_mesh=squad_on_mesh, squad_panel_px=squad_px,
             enemies=tuple(enemies), panel_footprint_xz=footprint,
             panel_size=panel_size, panel_jpeg_b64=panel_b64,
-            visible_stage_ids=tuple(visible_stage_ids),
+            visible_stage_ids=visible_stage_ids,
         )
 
         # 展开小地图态会遮挡中央主场景且蓝色网格易误检为光幕，严格跳过 scene.onnx；停稳轮询同样按需跳过

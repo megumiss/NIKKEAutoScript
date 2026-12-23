@@ -19,6 +19,8 @@ from module.campaign.world.schema import ChapterWorld, DoorObj, PortalPair, Stag
 MAX_TARGET_FAILURES = 3
 # 阴性判定已清空需要连续观测到的有效帧数，避免单帧漏检把存活敌人误判为已清。
 CLEAR_CONFIRM_FRAMES = 2
+# 已确认存活的 Boss 图标更大且易受边缘遮挡，提高阴性清空门槛避免战前误判已清。
+BOSS_CLEAR_CONFIRM_FRAMES = 4
 
 
 @dataclass
@@ -273,7 +275,13 @@ class WorldState:
             rec = self.stages.get(sid)
             if rec is None or rec.status in ('dormant', 'cleared', 'empty'):
                 continue
-            needed = 1 if rec.status == 'engaged' else CLEAR_CONFIRM_FRAMES
+            st_node = self.world.stage_by_id.get(sid)
+            if rec.status == 'engaged':
+                needed = 1
+            elif rec.status == 'alive' and st_node is not None and st_node.is_boss:
+                needed = BOSS_CLEAR_CONFIRM_FRAMES
+            else:
+                needed = CLEAR_CONFIRM_FRAMES
             rec.absent_confirm += 1
             if rec.absent_confirm >= needed:
                 if rec.status in ('alive', 'engaged'):

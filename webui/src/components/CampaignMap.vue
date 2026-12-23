@@ -516,7 +516,7 @@ function transferAngle(transfer: ElevatorTransfer) {
       <!-- 1. 全章规划参考骨架（低对比度贴路底层，不抢占本段金色主路线视觉焦点） -->
       <g v-if="renderedChapterRoute" class="chapter-route-layer">
         <g v-for="leg in renderedChapterRoute.walkLegs" :key="leg.key" class="chapter-walk-leg" :class="leg.status">
-          <path v-if="leg.status !== 'done'" class="chapter-walk-casing" :d="leg.d" vector-effect="non-scaling-stroke" />
+          <path class="chapter-walk-casing" :d="leg.d" vector-effect="non-scaling-stroke" />
           <path class="chapter-walk-core" :d="leg.d" vector-effect="non-scaling-stroke" />
         </g>
         <g v-for="leg in renderedChapterRoute.portalLegs" :key="`cp-${leg.key}`" class="chapter-portal-leg" :class="leg.status">
@@ -683,16 +683,17 @@ function transferAngle(transfer: ElevatorTransfer) {
 
 /* 全章静态参考路线 */
 .chapter-route-layer { fill:none; stroke-linecap:round; stroke-linejoin:round; }
-.chapter-walk-casing { stroke:#0b131d; stroke-width:4.5px; opacity:.45; pointer-events:none; }
-.chapter-walk-core { stroke:#56ccf2; stroke-width:2px; opacity:.42; pointer-events:none; }
-.chapter-walk-leg.done .chapter-walk-core { stroke:#627d98; stroke-width:1.4px; opacity:.22; stroke-dasharray:4 4; }
-.chapter-portal-core { stroke:#a78bfa; stroke-width:1.6px; stroke-dasharray:6 5; opacity:.48; pointer-events:none; }
-.chapter-portal-leg.done .chapter-portal-core { stroke:#627d98; opacity:.2; }
-.chapter-portal-arrow { stroke:#c4b5fd; stroke-width:1.5px; opacity:.65; pointer-events:none; }
-.chapter-portal-leg.done .chapter-portal-arrow { stroke:#627d98; opacity:.25; }
-.chapter-milestone circle { fill:#0e1b29; stroke:#56ccf2; stroke-width:1.4px; opacity:.78; }
+.chapter-walk-casing { stroke:#0b131d; stroke-width:4.5px; opacity:.5; pointer-events:none; }
+.chapter-walk-core { stroke:#56ccf2; stroke-width:2.1px; opacity:.62; pointer-events:none; }
+.chapter-walk-leg.done .chapter-walk-casing { stroke:#0b131d; stroke-width:3.4px; opacity:.36; }
+.chapter-walk-leg.done .chapter-walk-core { stroke:#7dd3fc; stroke-width:1.7px; opacity:.52; stroke-dasharray:5 4; }
+.chapter-portal-core { stroke:#a78bfa; stroke-width:1.8px; stroke-dasharray:6 5; opacity:.62; pointer-events:none; }
+.chapter-portal-leg.done .chapter-portal-core { stroke:#a78bfa; opacity:.42; }
+.chapter-portal-arrow { stroke:#c4b5fd; stroke-width:1.6px; opacity:.75; pointer-events:none; }
+.chapter-portal-leg.done .chapter-portal-arrow { stroke:#c4b5fd; opacity:.48; }
+.chapter-milestone circle { fill:#0e1b29; stroke:#56ccf2; stroke-width:1.4px; opacity:.85; }
 .chapter-milestone.trigger circle { stroke:#facc15; }
-.chapter-milestone.done circle { fill:#3a4f63; stroke:#627d98; opacity:.38; }
+.chapter-milestone.done circle { fill:#1e3a52; stroke:#7dd3fc; opacity:.65; }
 .chapter-milestone.current circle { fill:#ffd166; stroke:#101b27; stroke-width:1.8px; opacity:1; }
 
 /* 规划步行与传送门分段 */

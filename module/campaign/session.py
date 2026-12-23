@@ -671,8 +671,12 @@ class CampaignSession(CampaignBaseSession):
         field = self.capture_field()
         return self.observe(field, use_warm_start=False)
 
-    def run_battle_loop(self, max_retries: int = 2) -> bool:
-        """接管战斗准备弹窗直至胜利/剧情结算返回野外，战败超过 max_retries 返回 False。"""
+    def run_battle_loop(self, max_retries: int = 2) -> str:
+        """接管战斗准备弹窗直至结算或回到野外，返回 'victory' | 'returned_to_field' | 'defeat'。
+
+        仅当真实战败次数超过 max_retries 或接管超时时返回 'defeat'；误触 EX 弹窗被关闭并
+        连续 5 帧确认返回野外时返回 'returned_to_field'，供上层继续重规划绕行而不误停机。
+        """
         logger.info('触发战斗接管流程。')
         self.auto_taps = {key: 0 for key in battle.AUTO_CONTROLS}
         self.auto_off_frames = {key: 0 for key in battle.AUTO_CONTROLS}
@@ -692,13 +696,13 @@ class CampaignSession(CampaignBaseSession):
                     field_frames += 1
                     if field_frames >= 2:
                         logger.info('战斗/剧情结算完毕并已连续确认返回野外画面。')
-                        return True
+                        return 'victory'
                 elif seen_combat:
                     # 战斗中爆裂演出可能单帧隐藏 HUD，需连续 5 帧确认野外才允许退出（如 EX 关被关闭）
                     field_frames += 1
                     if field_frames >= 5:
                         logger.warning('未见胜利结算但已连续确认回到野外，结束本次战斗接管。')
-                        return False
+                        return 'returned_to_field'
             else:
                 field_frames = 0
                 if state_name in ('entry', 'battle'):
@@ -718,14 +722,14 @@ class CampaignSession(CampaignBaseSession):
                     if defeats > max_retries:
                         self.click_client(*DEFEAT_BACK_POINT)
                         self.pause(SETTLE_TAP_INTERVAL)
-                        return False
+                        return 'defeat'
                     self.click_client(*DEFEAT_RETRY_POINT)
                     self.pause(1.5)
                     continue
             self.pause(BATTLE_POLL_SECONDS)
 
         logger.warning('战斗接管超时。')
-        return False
+        return 'defeat'
 
     def execute_chapter(self, initial_obs: Optional[FrameObservation] = None, max_rounds: int = 120) -> str:
         """执行当前章节的 3D 推图主循环，返回终止原因 ('done' | 'stalled' | 'lost')。"""
@@ -785,7 +789,7 @@ class CampaignSession(CampaignBaseSession):
                 outcome = self.navigator.move_along_path(action.path, obs, arrival_tol=4.5, max_steps=4)
                 obs = outcome.observation or obs
                 if outcome.status == 'triggered_battle':
-                    obs = finish_battle_takeover(self, '推进途中遇敌战败达到上限。')
+                    obs = finish_battle_takeover(self, fail_message='推进途中遇敌战败达到上限。')
 
             obs_fresh = (
                 obs is not None

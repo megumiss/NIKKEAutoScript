@@ -16,6 +16,10 @@ MAX_BATTLE_RETRIES = 2
 # 踩机关步行到位与最终 3D 确认半径（世界单位）：不依赖 YOLO 猜 off/on，纯以小队 3D 坐标踩中为准
 TRIGGER_ARRIVAL_TOL = 1.5
 TRIGGER_CONFIRM_RADIUS = 1.8
+# 战后按小队实际 3D 站位识别途经拦截战的距离上限与差值门槛（世界单位）
+INTERCEPT_CLEAR_MAX_DIST = 7.5
+INTERCEPT_CLEAR_MARGIN = 2.5
+PLANNED_CLEAR_MAX_DIST = 12.0
 # 单次展开小地图连扫最多连续核验的未观测目标数与总拖拽步数
 MAX_SCOUT_STAGES = 5
 MAX_SCOUT_TOTAL_PANS = 10
@@ -26,6 +30,76 @@ class BattleFailed(RuntimeError):
     """连续战败达到重试上限，立即停止交人工处理（不触发主页重启）。"""
 
 
+def _resolve_cleared_stage(
+    session,
+    obs: FrameObservation,
+    *,
+    planned_stage_id: Optional[int],
+    planned_label: str,
+) -> Optional[tuple]:
+    """依据战后小队实际 3D 位置判定本次胜利真正清空的关卡，避免途经拦截战误清远端目标。
+
+    若战后小队实际停在另一未清非 EX 主线/普通关卡旁（距该关 <= 7.5u 且比原计划目标近超过 2.5u），
+    则仅清空实际交战的拦路关卡并保留原计划目标；若无法定位则回退清空原计划目标。
+    """
+    world = session.world
+    state = session.state
+    planned_node = world.stage_by_id.get(planned_stage_id) if planned_stage_id is not None else None
+    if obs is None or not obs.accepted or obs.squad_xyz is None:
+        return (planned_node.stage_id, planned_label or planned_node.game_object) if planned_node is not None else None
+
+    sq = np.asarray(obs.squad_xyz, dtype=np.float64)
+    planned_dist = (
+        float(np.linalg.norm(np.asarray(planned_node.pos, dtype=np.float64) - sq))
+        if planned_node is not None else float('inf')
+    )
+
+    nearest_pending = None
+    nearest_any = None
+    for st in world.stages:
+        if not (st.is_combat or (st.is_scenario and st.stage_type_name == 'main')):
+            continue
+        rec = state.stages.get(st.stage_id)
+        if rec is None or rec.status == 'dormant':
+            continue
+        d = float(np.linalg.norm(np.asarray(st.pos, dtype=np.float64) - sq))
+        if nearest_any is None or d < nearest_any[0]:
+            nearest_any = (d, st)
+        if rec.status != 'cleared' and (nearest_pending is None or d < nearest_pending[0]):
+            nearest_pending = (d, st)
+
+    if planned_node is None:
+        if nearest_pending is not None and nearest_pending[0] <= INTERCEPT_CLEAR_MAX_DIST:
+            return (nearest_pending[1].stage_id, nearest_pending[1].game_object)
+        return None
+
+    # 途经拦截战：小队实际停在另一未清关卡旁，远未到达原计划目标
+    if (
+        nearest_pending is not None
+        and nearest_pending[1].stage_id != planned_node.stage_id
+        and nearest_pending[0] <= INTERCEPT_CLEAR_MAX_DIST
+        and planned_dist > nearest_pending[0] + INTERCEPT_CLEAR_MARGIN
+    ):
+        logger.info(
+            f'途经拦截战已清 {nearest_pending[1].game_object}（距小队 {nearest_pending[0]:.1f}），'
+            f'保留原目标 {planned_label or planned_node.game_object}（距小队 {planned_dist:.1f}）。'
+        )
+        return (nearest_pending[1].stage_id, nearest_pending[1].game_object)
+
+    if planned_dist <= PLANNED_CLEAR_MAX_DIST:
+        return (planned_node.stage_id, planned_label or planned_node.game_object)
+
+    # 战后离原目标过远且旁边有已清/候选关卡时，绝不误清远端原目标
+    if nearest_any is not None and nearest_any[1].stage_id != planned_node.stage_id and nearest_any[0] <= INTERCEPT_CLEAR_MAX_DIST:
+        logger.info(
+            f'战后小队距原目标 {planned_label or planned_node.game_object} 达 {planned_dist:.1f}，'
+            f'不误标原目标已清（最近关卡 {nearest_any[1].game_object} 距 {nearest_any[0]:.1f}）。'
+        )
+        return None
+
+    return (planned_node.stage_id, planned_label or planned_node.game_object)
+
+
 def finish_battle_takeover(
     session,
     *,
@@ -33,18 +107,27 @@ def finish_battle_takeover(
     stage_id: Optional[int] = None,
     stage_label: str = '',
 ) -> FrameObservation:
-    """接管战斗弹窗至结算并重定位野外，可选更新关卡已清与唤醒后续波次。"""
-    if stage_id is not None:
-        session.state.mark_stage_engaged(stage_id)
-    won = session.run_battle_loop(max_retries=MAX_BATTLE_RETRIES)
-    if not won:
+    """接管战斗弹窗至结算并重定位野外，按战后实际站位更新真正清空的关卡与后续波次。"""
+    result = session.run_battle_loop(max_retries=MAX_BATTLE_RETRIES)
+    if result == 'defeat':
         raise BattleFailed(fail_message)
-    if stage_id is not None:
-        spawned = session.state.mark_stage_cleared(stage_id)
-        if spawned:
-            logger.info(f'关卡 {stage_label} 已清，唤醒后续波次 {len(spawned)} 个：{", ".join(spawned[:6])}')
+
     session.observer.reset_tracking()
-    return session.relocalize_after_transition()
+    new_obs = session.relocalize_after_transition()
+
+    if result != 'victory':
+        logger.info('本次战斗接管未产生胜利结算（如误触 EX 弹窗已关闭），保持目标状态并重新规划。')
+        return new_obs
+
+    resolved = _resolve_cleared_stage(session, new_obs, planned_stage_id=stage_id, planned_label=stage_label)
+    if resolved is not None:
+        cleared_id, cleared_label = resolved
+        spawned = session.state.mark_stage_cleared(cleared_id)
+        if spawned:
+            logger.info(f'关卡 {cleared_label} 已清，唤醒后续波次 {len(spawned)} 个：{", ".join(spawned[:6])}')
+        if new_obs is not None and new_obs.accepted:
+            session.publish_webui(new_obs, session.last_action)
+    return new_obs
 
 
 def engage_enemy(session, navigator: Navigator, action: PlannedAction, obs: FrameObservation) -> FrameObservation:
