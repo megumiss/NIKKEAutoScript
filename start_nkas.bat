@@ -15,6 +15,22 @@ if errorlevel 1 (
     exit /b 0
 )
 
+if /i "%~1"=="--worker" goto :WORKER_READY
+set "WORKER_BAT=%TEMP%\nkas_start_%RANDOM%%RANDOM%.bat"
+copy /y "%~f0" "%WORKER_BAT%" >nul
+if errorlevel 1 (
+    echo [错误] 无法创建临时启动脚本。
+    pause
+    exit /b 1
+)
+call "%WORKER_BAT%" --worker "%CD%"
+set "EXIT_CODE=%ERRORLEVEL%"
+del /q "%WORKER_BAT%" >nul 2>nul
+exit /b %EXIT_CODE%
+
+:WORKER_READY
+cd /d "%~2"
+
 set "PYTHON_EXE=%CD%\toolkit\python.exe"
 if not exist "%PYTHON_EXE%" set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
 if not exist "%PYTHON_EXE%" (
