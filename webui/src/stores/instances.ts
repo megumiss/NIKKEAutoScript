@@ -6,6 +6,7 @@ import router from '../router'
 import type { Instance } from '../types'
 import { useToastStore } from './toast'
 import { useModalStore } from './modal'
+import { useSystemStore } from './system'
 
 export const useInstancesStore = defineStore('instances', () => {
   const toast = useToastStore()
@@ -59,8 +60,20 @@ export const useInstancesStore = defineStore('instances', () => {
 
   const runningCount = computed(() => instances.value.filter(item => item.state === 1 && !serialWaiting(item.name)).length)
 
+  function recommendHeadlessLauncher() {
+    if (useSystemStore().systemStatus.launch_source !== 'desktop') return
+    useModalStore().openAlertModal(
+      t('建议使用无头启动脚本'),
+      t('当前后端由 nkas.exe 启动，建议使用项目目录下的 start_nkas.bat 启动避免检测（可能没卵用）。'),
+    )
+  }
+
   async function lifecycle(action: 'start' | 'stop', name = String(router.currentRoute.value.params.name || '')) {
-    try { await api.post(`/api/${name}/${action}`); await loadInstances() } catch (exception: any) {
+    try {
+      await api.post(`/api/${name}/${action}`)
+      await loadInstances()
+      if (action === 'start') recommendHeadlessLauncher()
+    } catch (exception: any) {
       if (action === 'start' && exception?.code === 'admin_required') {
         useModalStore().openAlertModal(t('管理员权限不足'), t('PC 客户端需要脚本以管理员权限运行。请退出程序，右键启动程序或快捷方式，在「属性 → 兼容性」中勾选「以管理员身份运行此程序」，然后重新启动。'))
         return
@@ -130,7 +143,7 @@ export const useInstancesStore = defineStore('instances', () => {
 
   return {
     instances, campaignRevisions, serialState, loadInstances, loadSerial, serialWaiting,
-    stateText, stateClass, displayStatus, displayStatusClass, initials, avatarUrl, runningCount, lifecycle,
+    stateText, stateClass, displayStatus, displayStatusClass, initials, avatarUrl, runningCount, lifecycle, recommendHeadlessLauncher,
     dragIndex, dragOverIndex, onDragStart, onDragOver, onDragEnd, onDrop, saveRemark, importInstance,
   }
 })

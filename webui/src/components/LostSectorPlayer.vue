@@ -37,7 +37,7 @@ let autoGeneration = 0
 let motionQuery: MediaQueryList | undefined
 
 const actorIcons: Record<string, string> = {
-  squad: 'ele_marker_selected_squad.png', basic: 'icn_assist_squad_default.png', flyCarry: 'icn_assist_squad_convertfly.png',
+  squad: 'ele_marker_selected_squad.png', basic: 'icn_assist_squad_default.png', flyCarry: 'icn_assist_pickup.png',
   punch: 'icn_assist_destroy.png', hack: 'icn_assist_hacking.png', transport: 'icn_assist_transport.png',
   repair: 'icn_assist_fix.png', insulator: 'icn_assist_squad_electric.png', bridgeWalker: 'icn_assist_squad_convertground.png',
   bridgeFlyer: 'icn_assist_squad_convertfly.png',

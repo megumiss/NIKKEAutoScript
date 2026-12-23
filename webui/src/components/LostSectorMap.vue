@@ -52,9 +52,9 @@ const COLORS: Record<string, string> = {
 }
 const TRACK_COLORS = ['#72ebff', '#9df08d', '#ffd36f', '#d5abff']
 const ACTOR_ICONS: Record<string, string> = {
-  squad: 'ele_marker_selected_squad', basic: 'icn_assist_squad_default', flyCarry: 'icn_assist_squad_convertfly',
+  squad: 'ele_marker_selected_squad', basic: 'icn_assist_squad_default', flyCarry: 'icn_assist_pickup',
   punch: 'icn_assist_destroy', hack: 'icn_assist_hacking', transport: 'icn_assist_transport',
-  repair: 'icn_repair', insulator: 'icn_assist_squad_electric', bridgeWalker: 'icn_assist_squad_convertground',
+  repair: 'icn_assist_fix', insulator: 'icn_assist_squad_electric', bridgeWalker: 'icn_assist_squad_convertground',
   bridgeFlyer: 'icn_assist_squad_convertfly',
 }
 const PLATE_ICONS: Record<string, string> = {
@@ -718,9 +718,18 @@ const hitTargets = computed<HitTarget[]>(() => {
     }
     add(bridge.id, 'bridge', bridge.buttonX, bridge.buttonY, center, 2.1)
   }
-  for (const box of props.level.map.carryBoxes) if (!boxCarrier(props.state, box.id)) add(box.id, 'carryBox', box.x, box.y, boxProjection('carry', box.id, box), 1.6)
-  for (const box of props.level.map.hackBoxes) if (!boxCarrier(props.state, box.id)) add(box.id, 'hackBox', box.x, box.y, boxProjection('hack', box.id, box), 1.6)
-  for (const box of props.level.map.bombBoxes) if (!boxCarrier(props.state, box.id)) add(box.id, 'bombBox', box.x, box.y, boxProjection('bomb', box.id, box), 1.6)
+  for (const box of props.level.map.carryBoxes) if (!boxCarrier(props.state, box.id)) {
+    const pos = props.state.carryBoxPositions[box.id] || box
+    add(box.id, 'carryBox', pos.x, pos.y, boxProjection('carry', box.id, box), 1.6)
+  }
+  for (const box of props.level.map.hackBoxes) if (!boxCarrier(props.state, box.id)) {
+    const pos = props.state.hackBoxPositions[box.id] || box
+    add(box.id, 'hackBox', pos.x, pos.y, boxProjection('hack', box.id, box), 1.6)
+  }
+  for (const box of props.level.map.bombBoxes) if (!boxCarrier(props.state, box.id)) {
+    const pos = props.state.bombBoxPositions[box.id] || box
+    add(box.id, 'bombBox', pos.x, pos.y, boxProjection('bomb', box.id, box), 1.6)
+  }
   for (const rock of props.level.map.hardRocks) add(rock.id, 'hardRock', rock.x, rock.y, projectObjectPoint(rock.id, rock.x, rock.y)?.point || null, 1.6)
   for (const cluster of props.level.map.rockClusters) {
     const points = cellsProjection(cluster.id, cluster.cells)
@@ -808,13 +817,22 @@ function resolveDefinition(id: string): { kind: SelectionKind; gridX: number; gr
   return null
 }
 
-/** 选中并聚焦一个对象；支持当前不可见的被搬运箱子回退到静态场景位置。 */
+/** 选中并聚焦一个对象；被搬运中的箱子聚焦到搬运单位，其余缺失命中目标时再回退到静态场景位置。 */
 function focusObjectId(id: string, emitSelection = true): boolean {
   const hit = hitTargets.value.find(item => item.id === id)
   if (hit) {
     if (emitSelection) selectObject(hit.id, hit.kind, hit.gridX, hit.gridY)
     focusProjectedPoint({ x: hit.x, y: hit.y, f: hit.f }, 1.15)
     return true
+  }
+  const carrierId = boxCarrier(props.state, id)
+  if (carrierId) {
+    const carrier = actorViews.value.find(item => item.id === carrierId)
+    if (carrier) {
+      if (emitSelection) selectObject(carrier.id, 'actor', carrier.gridX, carrier.gridY)
+      focusProjectedPoint({ x: carrier.projected.x, y: carrier.projected.y - carrier.lift, f: carrier.projected.f }, 1.15)
+      return true
+    }
   }
   const definition = resolveDefinition(id)
   if (!definition) return false
@@ -1323,7 +1341,7 @@ function renderEffects(): void {
   for (const terminal of props.level.map.terminals) {
     const projected = projectObjectPoint(terminal.id, terminal.x, terminal.y)?.point
     const color = terminal.dice ? '#8edbff' : '#66d7ff'
-    if (terminal.rotate) {
+    if (terminal.rotate && Array.isArray(terminal.rotate.bridges)) {
       const turns = terminalTurns(props.state, terminal.id)
       for (const bridge of terminal.rotate.bridges) {
         canvasCell(ctx, { x: bridge.area.x, y: bridge.area.y }, '#77efff', true, bridge.area.size, bridge.area.size)

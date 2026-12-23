@@ -241,8 +241,12 @@ jobs:
 
         Write-Host "Packing Standard Version using 7-Zip..."
         # 禁用可执行文件过滤器，避免旧解压器不支持 ARM/BCJ 压缩方法
-        & 7z.exe a -t7z -mx=9 -mf=off $fileName .
+        # 桌面 EXE 暂时仅作为独立 Release 资产发布，不放入完整包
+        & 7z.exe a -t7z -mx=9 -mf=off $fileName . "-xr!nkas.exe"
         if ($LASTEXITCODE -ne 0) { throw "7-Zip failed with exit code $LASTEXITCODE" }
+        if (& 7z.exe l -ba $fileName | Select-String -Pattern '(^|[\\/\s])nkas\.exe$') {
+          throw "Desktop executable must not be included in $fileName"
+        }
 
         echo "ASSET_STD=$fileName" >> $env:GITHUB_ENV
 
@@ -286,8 +290,12 @@ jobs:
         Write-Host "Packing Full CN Version using 7-Zip..."
         # 排除上一步生成的 Standard 包
         # 禁用可执行文件过滤器，避免旧解压器不支持 ARM/BCJ 压缩方法
-        & 7z.exe a -t7z -mx=9 -mf=off $fileName . "-xr!${env:ASSET_STD}"
+        # 桌面 EXE 暂时仅作为独立 Release 资产发布，不放入完整包
+        & 7z.exe a -t7z -mx=9 -mf=off $fileName . "-xr!${env:ASSET_STD}" "-xr!nkas.exe"
         if ($LASTEXITCODE -ne 0) { throw "7-Zip failed with exit code $LASTEXITCODE" }
+        if (& 7z.exe l -ba $fileName | Select-String -Pattern '(^|[\\/\s])nkas\.exe$') {
+          throw "Desktop executable must not be included in $fileName"
+        }
 
         echo "ASSET_CN=$fileName" >> $env:GITHUB_ENV
 
