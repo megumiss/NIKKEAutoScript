@@ -5,7 +5,7 @@
 """
 
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -310,8 +310,40 @@ class CampaignObserver:
         self._last_root = None
         self._last_expanded = None
 
-    def minimap_closed(self, image_bgr: np.ndarray) -> bool:
-        return is_minimap_closed(image_bgr)
+    def _match_screen_entities(
+        self,
+        pts_world: np.ndarray,
+        pose: FieldCameraPose,
+        dets: Sequence[Detection],
+        max_px: float,
+    ) -> List[Tuple[int, int, np.ndarray]]:
+        """将一组 3D 真值实体投屏并与主场景检测框按屏幕距离执行一对一贪心匹配。
+
+        返回 `[(entity_idx, det_idx, obs_uv), ...]`，避免敌人脚圈、机关与电梯锚点及状态关联各写一份匹配循环。
+        """
+        if len(pts_world) == 0 or not dets:
+            return []
+        uvs, _, ok = self.field_cam.world_to_screen(pts_world, pose)
+        pairs: List[Tuple[float, float, int, int, np.ndarray]] = []
+        for ei, (uv, valid) in enumerate(zip(uvs, ok)):
+            if not valid:
+                continue
+            u, v = float(uv[0]), float(uv[1])
+            for di, det in enumerate(dets):
+                obs_uv = np.array([det.cx, det.cy], dtype=np.float64)
+                err = float(np.hypot(obs_uv[0] - u, obs_uv[1] - v))
+                if err < max_px:
+                    pairs.append((err, -det.confidence, ei, di, obs_uv))
+        pairs.sort(key=lambda item: (item[0], item[1]))
+        used_e, used_d = set(), set()
+        matched: List[Tuple[int, int, np.ndarray]] = []
+        for _, _, ei, di, obs_uv in pairs:
+            if ei in used_e or di in used_d:
+                continue
+            used_e.add(ei)
+            used_d.add(di)
+            matched.append((ei, di, obs_uv))
+        return matched
 
     def observe(
         self,
@@ -519,68 +551,20 @@ class CampaignObserver:
         ring_dets = [d for d in scene_dets if d.label == 'scene_enemy_ring']
         if cand_stages and ring_dets:
             st_pts = np.asarray([s.pos for s in cand_stages], dtype=np.float64)
-            st_uv, _, st_ok = self.field_cam.world_to_screen(st_pts, pose_init)
-            pairs = []
-            for di, det in enumerate(ring_dets):
-                obs_uv = np.array([det.cx, det.cy], dtype=np.float64)
-                for si in range(len(cand_stages)):
-                    if not st_ok[si]:
-                        continue
-                    err = float(np.linalg.norm(st_uv[si] - obs_uv))
-                    if err < 130.0:
-                        pairs.append((err, di, si, obs_uv))
-            pairs.sort(key=lambda item: item[0])
-            used_d, used_s = set(), set()
-            for _, di, si, obs_uv in pairs:
-                if di in used_d or si in used_s:
-                    continue
-                used_d.add(di)
-                used_s.add(si)
+            for si, _, obs_uv in self._match_screen_entities(st_pts, pose_init, ring_dets, 130.0):
                 anchors.append((st_pts[si], obs_uv))
 
         # 2c. 地面机关与传送门作为补充锚点（一对一匹配防邻近实体串扰）
         sw_dets = [d for d in scene_dets if d.label in ('scene_ground_mechanism_off', 'scene_ground_mechanism_on')]
         if world.triggers and sw_dets:
             tr_pts = np.asarray([t.pos for t in world.triggers], dtype=np.float64)
-            tr_uv, _, tr_ok = self.field_cam.world_to_screen(tr_pts, pose_init)
-            pairs = []
-            for di, det in enumerate(sw_dets):
-                obs_uv = np.array([det.cx, det.cy], dtype=np.float64)
-                for ti in range(len(world.triggers)):
-                    if not tr_ok[ti]:
-                        continue
-                    err = float(np.linalg.norm(tr_uv[ti] - obs_uv))
-                    if err < 130.0:
-                        pairs.append((err, di, ti, obs_uv))
-            pairs.sort(key=lambda item: item[0])
-            used_d, used_t = set(), set()
-            for _, di, ti, obs_uv in pairs:
-                if di in used_d or ti in used_t:
-                    continue
-                used_d.add(di)
-                used_t.add(ti)
+            for ti, _, obs_uv in self._match_screen_entities(tr_pts, pose_init, sw_dets, 130.0):
                 anchors.append((tr_pts[ti], obs_uv))
 
         pt_dets = [d for d in scene_dets if d.label in ('scene_elevator_start', 'scene_elevator_end')]
         if world.portals and pt_dets:
             p_pts = np.asarray([p.pos for p in world.portals], dtype=np.float64)
-            p_uv, _, p_ok = self.field_cam.world_to_screen(p_pts, pose_init)
-            pairs = []
-            for di, det in enumerate(pt_dets):
-                obs_uv = np.array([det.cx, det.cy], dtype=np.float64)
-                for pi in range(len(world.portals)):
-                    if not p_ok[pi]:
-                        continue
-                    err = float(np.linalg.norm(p_uv[pi] - obs_uv))
-                    if err < 150.0:
-                        pairs.append((err, di, pi, obs_uv))
-            pairs.sort(key=lambda item: item[0])
-            used_d, used_p = set(), set()
-            for _, di, pi, obs_uv in pairs:
-                if di in used_d or pi in used_p:
-                    continue
-                used_d.add(di)
-                used_p.add(pi)
+            for pi, _, obs_uv in self._match_screen_entities(p_pts, pose_init, pt_dets, 150.0):
                 anchors.append((p_pts[pi], obs_uv))
 
         field_pose = self.field_cam.fit_pose(
@@ -645,24 +629,8 @@ class CampaignObserver:
         if not world.triggers or not sw_dets:
             return []
         pts = np.asarray([t.pos for t in world.triggers], dtype=np.float64)
-        uvs, _, ok = self.field_cam.world_to_screen(pts, pose)
-        pairs = []
-        for ti, (trig, uv, valid) in enumerate(zip(world.triggers, uvs, ok)):
-            if not valid:
-                continue
-            u, v = float(uv[0]), float(uv[1])
-            for di, det in enumerate(sw_dets):
-                d = float(np.hypot(det.cx - u, det.cy - v))
-                if d < SCENE_MATCH_MAX_PX:
-                    pairs.append((d, -det.confidence, ti, di))
-        pairs.sort()
-        used_t, used_d = set(), set()
         results: List[ObservedTrigger] = []
-        for _, _, ti, di in pairs:
-            if ti in used_t or di in used_d:
-                continue
-            used_t.add(ti)
-            used_d.add(di)
+        for ti, di, _ in self._match_screen_entities(pts, pose, sw_dets, SCENE_MATCH_MAX_PX):
             trig = world.triggers[ti]
             det = sw_dets[di]
             state = 'on' if det.label.endswith('_on') else 'off'
@@ -674,25 +642,8 @@ class CampaignObserver:
         if not world.portals or not pt_dets:
             return []
         pts = np.asarray([p.pos for p in world.portals], dtype=np.float64)
-        uvs, _, ok = self.field_cam.world_to_screen(pts, pose)
-        max_px = SCENE_MATCH_MAX_PX + 25.0
-        pairs = []
-        for pi, (portal, uv, valid) in enumerate(zip(world.portals, uvs, ok)):
-            if not valid:
-                continue
-            u, v = float(uv[0]), float(uv[1])
-            for di, det in enumerate(pt_dets):
-                d = float(np.hypot(det.cx - u, det.cy - v))
-                if d < max_px:
-                    pairs.append((d, -det.confidence, pi, di))
-        pairs.sort()
-        used_p, used_d = set(), set()
         results: List[ObservedPortal] = []
-        for _, _, pi, di in pairs:
-            if pi in used_p or di in used_d:
-                continue
-            used_p.add(pi)
-            used_d.add(di)
+        for pi, di, _ in self._match_screen_entities(pts, pose, pt_dets, SCENE_MATCH_MAX_PX + 25.0):
             portal = world.portals[pi]
             det = pt_dets[di]
             results.append(ObservedPortal(portal.id, portal.game_object, (round(det.cx, 1), round(det.cy, 1)), det.confidence))

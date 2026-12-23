@@ -214,14 +214,6 @@ class FieldCamera:
         cam_pos = np.asarray(pose.cam_pos, dtype=np.float64)
         return project_perspective(points_world, cam_pos, self.r_cam, self.focal, self.cx, self.cy)
 
-    def screen_to_world(self, u: float, v: float, pose: FieldCameraPose) -> Tuple[Optional[np.ndarray], bool]:
-        """从主画面像素 (u, v) 反向发射射线与 bg_navi 求交，用于未收录目标或任意点击点反推。"""
-        cam_pos = np.asarray(pose.cam_pos, dtype=np.float64)
-        ray_cam = np.array([(u - self.cx) / self.focal, (self.cy - v) / self.focal, 1.0], dtype=np.float64)
-        ray_world = self.r_cam @ ray_cam
-        pt, _, on_mesh = self.world.navmesh.raycast(cam_pos, ray_world, y_offset=0.0)
-        return pt, on_mesh
-
     def screen_jacobian(self, ground_xyz: Sequence[float], pose: FieldCameraPose, eps: float = 0.25) -> np.ndarray:
         """计算主镜头平移时地面点的 2×2 屏幕雅可比 d(u,v) / d(cam_x, cam_z)。"""
         cam_pos = np.asarray(pose.cam_pos, dtype=np.float64)

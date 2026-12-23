@@ -215,18 +215,33 @@ class NavMesh:
                 return pt, -1, False
         return None, -1, False
 
+    def _inside_triangles_2d(self, x: float, z: float) -> Tuple[np.ndarray, np.ndarray]:
+        """计算 XZ 平面上包含 (x, z) 的全部有效三角面索引及其插值高度 y。"""
+        a = np.where(
+            self._valid_2d,
+            ((self._z1 - self._z2) * (x - self._x2) + (self._x2 - self._x1) * (z - self._z2)) / self._safe_denom,
+            -1.0,
+        )
+        b = np.where(
+            self._valid_2d,
+            ((self._z2 - self._z0) * (x - self._x2) + (self._x0 - self._x2) * (z - self._z2)) / self._safe_denom,
+            -1.0,
+        )
+        c = 1.0 - a - b
+        inside = self._valid_2d & (a >= -1e-3) & (b >= -1e-3) & (c >= -1e-3)
+        if not np.any(inside):
+            return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.float64)
+        idxs = np.flatnonzero(inside)
+        ys = a[idxs] * self.v0[idxs, 1] + b[idxs] * self.v1[idxs, 1] + c[idxs] * self.v2[idxs, 1]
+        return idxs, ys
+
     def point_on_mesh(self, xz: Sequence[float], ref_y: Optional[float] = None, tol_xz: float = 0.8) -> Tuple[bool, float]:
         """判断 XZ 坐标是否位于可行走三角面内，返回 (on_mesh, ground_y)。"""
         if self.num_tris == 0:
             return False, self.median_y
         x, z = float(xz[0]), float(xz[1])
-        a = np.where(self._valid_2d, ((self._z1 - self._z2) * (x - self._x2) + (self._x2 - self._x1) * (z - self._z2)) / self._safe_denom, -1.0)
-        b = np.where(self._valid_2d, ((self._z2 - self._z0) * (x - self._x2) + (self._x0 - self._x2) * (z - self._z2)) / self._safe_denom, -1.0)
-        c = 1.0 - a - b
-        inside = self._valid_2d & (a >= -1e-3) & (b >= -1e-3) & (c >= -1e-3)
-        if np.any(inside):
-            idxs = np.flatnonzero(inside)
-            ys = a[idxs] * self.v0[idxs, 1] + b[idxs] * self.v1[idxs, 1] + c[idxs] * self.v2[idxs, 1]
+        idxs, ys = self._inside_triangles_2d(x, z)
+        if len(idxs):
             if ref_y is not None:
                 pick = int(np.argmin(np.abs(ys - float(ref_y))))
                 return True, float(ys[pick])
@@ -246,13 +261,8 @@ class NavMesh:
         if self.num_tris == 0:
             return -1
         x, y, z = float(xyz[0]), float(xyz[1]), float(xyz[2])
-        a = np.where(self._valid_2d, ((self._z1 - self._z2) * (x - self._x2) + (self._x2 - self._x1) * (z - self._z2)) / self._safe_denom, -1.0)
-        b = np.where(self._valid_2d, ((self._z2 - self._z0) * (x - self._x2) + (self._x0 - self._x2) * (z - self._z2)) / self._safe_denom, -1.0)
-        c = 1.0 - a - b
-        inside = self._valid_2d & (a >= -1e-3) & (b >= -1e-3) & (c >= -1e-3)
-        if np.any(inside):
-            idxs = np.flatnonzero(inside)
-            ys = a[idxs] * self.v0[idxs, 1] + b[idxs] * self.v1[idxs, 1] + c[idxs] * self.v2[idxs, 1]
+        idxs, ys = self._inside_triangles_2d(x, z)
+        if len(idxs):
             best = int(np.argmin(np.abs(ys - y)))
             if abs(float(ys[best]) - y) <= 3.5:
                 return int(idxs[best])
@@ -360,43 +370,74 @@ class NavMesh:
         self._door_cache[cache_key] = result
         return result
 
-    def _straddling_doors_by_tri(
+    @staticmethod
+    def _side_key(
+        straddling: Dict[int, List[Tuple[np.ndarray, np.ndarray, float]]],
+        ti: int,
+        pt2: np.ndarray,
+    ) -> Tuple[int, ...]:
+        """计算点在跨门三角形内相对每扇横穿光幕门的侧别签名。"""
+        dlist = straddling.get(ti)
+        if not dlist:
+            return ()
+        return tuple(_point_side_2d(pt2, b1, b2) for b1, b2, _ in dlist)
+
+    def _iter_state_transitions(
         self,
-        door_segs: Sequence[Tuple[np.ndarray, np.ndarray, float]],
-    ) -> Dict[int, List[Tuple[np.ndarray, np.ndarray, float]]]:
-        """找出被关门线段横穿的三角面，防止单块巨型三角面内部穿门而过。"""
-        if not door_segs:
-            return {}
-        straddling: Dict[int, List[Tuple[np.ndarray, np.ndarray, float]]] = defaultdict(list)
-        for b1, b2, door_y in door_segs:
-            bx0 = min(float(b1[0]), float(b2[0])) - 1e-4
-            bx1 = max(float(b1[0]), float(b2[0])) + 1e-4
-            bz0 = min(float(b1[1]), float(b2[1])) - 1e-4
-            bz1 = max(float(b1[1]), float(b2[1])) + 1e-4
-            cand_tris = np.flatnonzero(
-                (np.abs(self.centers[:, 1] - door_y) <= DOOR_VERTICAL_TOL)
-                & (self._tri_xmax >= bx0) & (self._tri_xmin <= bx1)
-                & (self._tri_zmax >= bz0) & (self._tri_zmin <= bz1)
-            )
-            for ti in cand_tris.tolist():
-                pts2 = self.tris[ti][:, [0, 2]]
-                if (
-                    _segments_intersect_2d(pts2[0], pts2[1], b1, b2)
-                    or _segments_intersect_2d(pts2[1], pts2[2], b1, b2)
-                    or _segments_intersect_2d(pts2[2], pts2[0], b1, b2)
-                ):
-                    straddling[ti].append((b1, b2, door_y))
-        return straddling
+        cur_ti: int,
+        cur_pt: np.ndarray,
+        blocked_edges: Set[Tuple[int, int]],
+        straddling: Dict[int, List[Tuple[np.ndarray, np.ndarray, float]]],
+        portal_edges: Dict[int, List[Tuple[int, PortalPair, bool]]],
+    ):
+        """遍历当前跨门状态的所有合法步行与传送门邻接转移。
 
-    def blocked_edges_for_doors(self, closed_doors: Iterable[DoorObj], margin: float = DOOR_CUT_MARGIN) -> Set[Tuple[int, int]]:
-        """计算关闭状态光幕门在 3D NavMesh 上切断的三角邻接边集合。
-
-        对被某扇门横穿的跨门三角形（straddling），仅切断真正与门相交或紧贴门体的共享边，
-        不对其套用粗粒度的质心连线断边——避免像 Ch24 Normal 出生点三角形那样把门同侧的安全通行边一并封死，
-        跨门三角形内部的穿门隔离交由状态增广 (tri_idx, side_key) 精确处理。
+        统一产出 `(nxt_state, nxt_pt_2d, edge_cost, portal_info, trans_pt_3d)`，
+        避免连通判定、分区计算与 A* 寻路各写一份跨门边过滤逻辑。
         """
-        _, blocked, _ = self._door_topology(closed_doors, margin=margin)
-        return blocked
+        cur_strad = straddling.get(cur_ti)
+        for nxt, edge_cost, _, _, mid in self.adj[cur_ti]:
+            if (cur_ti, nxt) in blocked_edges:
+                continue
+            mid_2d = mid[[0, 2]]
+            if cur_strad and any(_segments_intersect_2d(cur_pt, mid_2d, b1, b2) for b1, b2, _ in cur_strad):
+                continue
+            yield (nxt, self._side_key(straddling, nxt, mid_2d)), mid_2d, edge_cost, None, mid
+
+        for nxt, pair, reverse in portal_edges.get(cur_ti, ()):
+            enter_2d = np.asarray(pair.exit_pos if reverse else pair.enter_pos, dtype=np.float64)[[0, 2]]
+            if cur_strad and any(_segments_intersect_2d(cur_pt, enter_2d, b1, b2) for b1, b2, _ in cur_strad):
+                continue
+            exit_3d = np.asarray(pair.enter_pos if reverse else pair.exit_pos, dtype=np.float64)
+            exit_2d = exit_3d[[0, 2]]
+            yield (nxt, self._side_key(straddling, nxt, exit_2d)), exit_2d, PORTAL_EDGE_COST, (pair, reverse), exit_3d
+
+    def _bfs_reachable_states(
+        self,
+        t_start: int,
+        start_2d: np.ndarray,
+        blocked_edges: Set[Tuple[int, int]],
+        straddling: Dict[int, List[Tuple[np.ndarray, np.ndarray, float]]],
+        portal_edges: Dict[int, List[Tuple[int, PortalPair, bool]]],
+    ) -> Tuple[Set[Tuple[int, Tuple[int, ...]]], Dict[Tuple[int, Tuple[int, ...]], np.ndarray], Set[int]]:
+        """从起始三角面与侧别出发执行单源 BFS，返回可达状态集、落点表与三角面集。"""
+        start_state = (t_start, self._side_key(straddling, t_start, start_2d))
+        visited: Set[Tuple[int, Tuple[int, ...]]] = {start_state}
+        state_pt: Dict[Tuple[int, Tuple[int, ...]], np.ndarray] = {start_state: start_2d}
+        vis_tris: Set[int] = {t_start}
+        q = deque([start_state])
+        while q:
+            cur_state = q.popleft()
+            for nxt_state, nxt_pt, _, _, _ in self._iter_state_transitions(
+                cur_state[0], state_pt[cur_state], blocked_edges, straddling, portal_edges
+            ):
+                if nxt_state in visited:
+                    continue
+                visited.add(nxt_state)
+                state_pt[nxt_state] = nxt_pt
+                vis_tris.add(nxt_state[0])
+                q.append(nxt_state)
+        return visited, state_pt, vis_tris
 
     def path_blocked_by_doors(
         self,
@@ -464,49 +505,9 @@ class NavMesh:
             cur_portals = [ps for ps in portal_sets if ps.id in unlocked_portal_ids]
             _, blocked, straddling = self._door_topology(cur_closed)
             p_adj = self._portal_graph_edges(cur_portals)
-
-            def _side_key(ti: int, pt2: np.ndarray) -> Tuple[int, ...]:
-                dlist = straddling.get(ti)
-                if not dlist:
-                    return ()
-                return tuple(_point_side_2d(pt2, b1, b2) for b1, b2, _ in dlist)
-
-            start_sk = _side_key(t_start, start_2d)
-            vis_states: Set[Tuple[int, Tuple[int, ...]]] = {(t_start, start_sk)}
-            state_pt: Dict[Tuple[int, Tuple[int, ...]], np.ndarray] = {(t_start, start_sk): start_2d}
-            vis_tris: Set[int] = {t_start}
-            q = deque([(t_start, start_sk)])
-            while q:
-                cur, cur_sk = q.popleft()
-                cur_pt = state_pt[(cur, cur_sk)]
-                cur_strad = straddling.get(cur)
-                for nxt, _, _, _, mid in self.adj[cur]:
-                    if (cur, nxt) in blocked:
-                        continue
-                    mid_2d = mid[[0, 2]]
-                    if cur_strad and any(_segments_intersect_2d(cur_pt, mid_2d, b1, b2) for b1, b2, _ in cur_strad):
-                        continue
-                    nxt_sk = _side_key(nxt, mid_2d)
-                    nst = (nxt, nxt_sk)
-                    if nst in vis_states:
-                        continue
-                    vis_states.add(nst)
-                    state_pt[nst] = mid_2d
-                    vis_tris.add(nxt)
-                    q.append(nst)
-                for nxt, pair, reverse in p_adj.get(cur, ()):
-                    enter_p = np.asarray(pair.exit_pos if reverse else pair.enter_pos, dtype=np.float64)[[0, 2]]
-                    if cur_strad and any(_segments_intersect_2d(cur_pt, enter_p, b1, b2) for b1, b2, _ in cur_strad):
-                        continue
-                    exit_p = np.asarray(pair.enter_pos if reverse else pair.exit_pos, dtype=np.float64)[[0, 2]]
-                    nxt_sk = _side_key(nxt, exit_p)
-                    nst = (nxt, nxt_sk)
-                    if nst in vis_states:
-                        continue
-                    vis_states.add(nst)
-                    state_pt[nst] = exit_p
-                    vis_tris.add(nxt)
-                    q.append(nst)
+            vis_states, _, vis_tris = self._bfs_reachable_states(
+                t_start, start_2d, blocked, straddling, p_adj
+            )
 
             for ti in vis_tris:
                 if ti not in tri_zone:
@@ -517,7 +518,10 @@ class NavMesh:
                 if trig_tris.get(tr.id, -1) in vis_tris
                 and (
                     not straddling.get(trig_tris[tr.id])
-                    or (trig_tris[tr.id], _side_key(trig_tris[tr.id], np.asarray(tr.pos, dtype=np.float64)[[0, 2]])) in vis_states
+                    or (
+                        trig_tris[tr.id],
+                        self._side_key(straddling, trig_tris[tr.id], np.asarray(tr.pos, dtype=np.float64)[[0, 2]]),
+                    ) in vis_states
                 )
             }
             new_doors = [
@@ -692,16 +696,10 @@ class NavMesh:
         _, blocked_edges, straddling = self._door_topology(closed_doors)
         portal_edges = self._portal_graph_edges(portal_pairs)
 
-        def _side_key(ti: int, pt2: np.ndarray) -> Tuple[int, ...]:
-            dlist = straddling.get(ti)
-            if not dlist:
-                return ()
-            return tuple(_point_side_2d(pt2, b1, b2) for b1, b2, _ in dlist)
-
         start_2d = start[[0, 2]]
         goal_2d = goal[[0, 2]]
-        start_state = (t_start, _side_key(t_start, start_2d))
-        goal_state = (t_goal, _side_key(t_goal, goal_2d))
+        start_state = (t_start, self._side_key(straddling, t_start, start_2d))
+        goal_state = (t_goal, self._side_key(straddling, t_goal, goal_2d))
         goal_strad = straddling.get(t_goal)
 
         if t_start == t_goal:
@@ -714,39 +712,16 @@ class NavMesh:
 
         while q:
             cur_state = q.popleft()
-            cur_ti = cur_state[0]
-            cur_pt = state_pt[cur_state]
-            cur_strad = straddling.get(cur_ti)
-
-            for nxt, _, _, _, mid in self.adj[cur_ti]:
-                if (cur_ti, nxt) in blocked_edges:
-                    continue
-                mid_2d = mid[[0, 2]]
-                if cur_strad and any(_segments_intersect_2d(cur_pt, mid_2d, b1, b2) for b1, b2, _ in cur_strad):
-                    continue
-                nxt_state = (nxt, _side_key(nxt, mid_2d))
+            for nxt_state, nxt_pt, _, _, _ in self._iter_state_transitions(
+                cur_state[0], state_pt[cur_state], blocked_edges, straddling, portal_edges
+            ):
                 if nxt_state == goal_state and nxt_state != start_state:
-                    if not goal_strad or not any(_segments_intersect_2d(mid_2d, goal_2d, b1, b2) for b1, b2, _ in goal_strad):
+                    if not goal_strad or not any(_segments_intersect_2d(nxt_pt, goal_2d, b1, b2) for b1, b2, _ in goal_strad):
                         return True
                 if nxt_state in visited:
                     continue
                 visited.add(nxt_state)
-                state_pt[nxt_state] = mid_2d
-                q.append(nxt_state)
-
-            for nxt, pair, reverse in portal_edges.get(cur_ti, ()):
-                enter_2d = np.asarray(pair.exit_pos if reverse else pair.enter_pos, dtype=np.float64)[[0, 2]]
-                if cur_strad and any(_segments_intersect_2d(cur_pt, enter_2d, b1, b2) for b1, b2, _ in cur_strad):
-                    continue
-                exit_2d = np.asarray(pair.enter_pos if reverse else pair.exit_pos, dtype=np.float64)[[0, 2]]
-                nxt_state = (nxt, _side_key(nxt, exit_2d))
-                if nxt_state == goal_state and nxt_state != start_state:
-                    if not goal_strad or not any(_segments_intersect_2d(exit_2d, goal_2d, b1, b2) for b1, b2, _ in goal_strad):
-                        return True
-                if nxt_state in visited:
-                    continue
-                visited.add(nxt_state)
-                state_pt[nxt_state] = exit_2d
+                state_pt[nxt_state] = nxt_pt
                 q.append(nxt_state)
 
         return False
@@ -769,48 +744,10 @@ class NavMesh:
         _, blocked_edges, straddling = self._door_topology(closed_doors)
         portal_edges = self._portal_graph_edges(portal_pairs)
 
-        def _side_key(ti: int, pt2: np.ndarray) -> Tuple[int, ...]:
-            dlist = straddling.get(ti)
-            if not dlist:
-                return ()
-            return tuple(_point_side_2d(pt2, b1, b2) for b1, b2, _ in dlist)
-
         start_2d = start[[0, 2]]
-        start_state = (t_start, _side_key(t_start, start_2d))
-        visited: Set[Tuple[int, Tuple[int, ...]]] = {start_state}
-        state_pt: Dict[Tuple[int, Tuple[int, ...]], np.ndarray] = {start_state: start_2d}
-        q = deque([start_state])
-
-        while q:
-            cur_state = q.popleft()
-            cur_ti = cur_state[0]
-            cur_pt = state_pt[cur_state]
-            cur_strad = straddling.get(cur_ti)
-
-            for nxt, _, _, _, mid in self.adj[cur_ti]:
-                if (cur_ti, nxt) in blocked_edges:
-                    continue
-                mid_2d = mid[[0, 2]]
-                if cur_strad and any(_segments_intersect_2d(cur_pt, mid_2d, b1, b2) for b1, b2, _ in cur_strad):
-                    continue
-                nxt_state = (nxt, _side_key(nxt, mid_2d))
-                if nxt_state in visited:
-                    continue
-                visited.add(nxt_state)
-                state_pt[nxt_state] = mid_2d
-                q.append(nxt_state)
-
-            for nxt, pair, reverse in portal_edges.get(cur_ti, ()):
-                enter_2d = np.asarray(pair.exit_pos if reverse else pair.enter_pos, dtype=np.float64)[[0, 2]]
-                if cur_strad and any(_segments_intersect_2d(cur_pt, enter_2d, b1, b2) for b1, b2, _ in cur_strad):
-                    continue
-                exit_2d = np.asarray(pair.enter_pos if reverse else pair.exit_pos, dtype=np.float64)[[0, 2]]
-                nxt_state = (nxt, _side_key(nxt, exit_2d))
-                if nxt_state in visited:
-                    continue
-                visited.add(nxt_state)
-                state_pt[nxt_state] = exit_2d
-                q.append(nxt_state)
+        visited, state_pt, _ = self._bfs_reachable_states(
+            t_start, start_2d, blocked_edges, straddling, portal_edges
+        )
 
         reachable: Set[int] = set()
         for idx, g_xyz in enumerate(goals_xyz):
@@ -820,7 +757,7 @@ class NavMesh:
                 continue
             goal_2d = goal[[0, 2]]
             goal_strad = straddling.get(t_goal)
-            g_state = (t_goal, _side_key(t_goal, goal_2d))
+            g_state = (t_goal, self._side_key(straddling, t_goal, goal_2d))
             if t_start == t_goal:
                 if not goal_strad or not any(_segments_intersect_2d(start_2d, goal_2d, b1, b2) for b1, b2, _ in goal_strad):
                     reachable.add(idx)
@@ -870,16 +807,10 @@ class NavMesh:
                 d = np.linalg.norm(self.centers - ap[None, :], axis=1)
                 tri_penalty = np.where(d < avoid_radius, tri_penalty + 80.0, tri_penalty)
 
-        def _side_key(ti: int, pt2: np.ndarray) -> Tuple[int, ...]:
-            dlist = straddling.get(ti)
-            if not dlist:
-                return ()
-            return tuple(_point_side_2d(pt2, b1, b2) for b1, b2, _ in dlist)
-
         start_2d = start[[0, 2]]
         goal_2d = goal[[0, 2]]
-        start_state = (t_start, _side_key(t_start, start_2d))
-        goal_state = (t_goal, _side_key(t_goal, goal_2d))
+        start_state = (t_start, self._side_key(straddling, t_start, start_2d))
+        goal_state = (t_goal, self._side_key(straddling, t_goal, goal_2d))
 
         # 若起终点位于同一跨门三角形且直线本身穿过关门，禁止直接短接，强制 A* 尝试绕行或判不可达
         if t_start == t_goal:
@@ -926,40 +857,20 @@ class NavMesh:
                     break
             closed_set.add(cur_state)
             cur_g = g_score[cur_state]
-            cur_strad = straddling.get(cur_ti)
 
-            for nxt, edge_cost, _, _, mid in self.adj[cur_ti]:
-                if (cur_ti, nxt) in blocked_edges:
-                    continue
-                mid_2d = mid[[0, 2]]
-                if cur_strad and any(_segments_intersect_2d(cur_pt, mid_2d, b1, b2) for b1, b2, _ in cur_strad):
-                    continue
-                nxt_state = (nxt, _side_key(nxt, mid_2d))
+            for nxt_state, nxt_pt, step_cost, pinfo, trans_pt in self._iter_state_transitions(
+                cur_ti, cur_pt, blocked_edges, straddling, portal_edges
+            ):
                 if nxt_state in closed_set:
                     continue
-                ng = cur_g + edge_cost + float(tri_penalty[nxt])
+                nxt_ti = nxt_state[0]
+                ng = cur_g + step_cost + (0.0 if pinfo is not None else float(tri_penalty[nxt_ti]))
                 if ng < g_score.get(nxt_state, math.inf):
                     g_score[nxt_state] = ng
-                    state_pt[nxt_state] = mid_2d
-                    parent[nxt_state] = (cur_state, None, mid)
-                    h = float(np.linalg.norm(self.centers[nxt] - goal_c)) if use_h else 0.0
+                    state_pt[nxt_state] = nxt_pt
+                    parent[nxt_state] = (cur_state, pinfo, trans_pt)
+                    h = (float(np.linalg.norm(self.centers[nxt_ti] - goal_c)) if (use_h and pinfo is None) else 0.0)
                     heapq.heappush(heap, (ng + h, nxt_state))
-
-            for nxt, pair, reverse in portal_edges.get(cur_ti, ()):
-                enter_2d = np.asarray(pair.exit_pos if reverse else pair.enter_pos, dtype=np.float64)[[0, 2]]
-                if cur_strad and any(_segments_intersect_2d(cur_pt, enter_2d, b1, b2) for b1, b2, _ in cur_strad):
-                    continue
-                exit_3d = np.asarray(pair.enter_pos if reverse else pair.exit_pos, dtype=np.float64)
-                exit_2d = exit_3d[[0, 2]]
-                nxt_state = (nxt, _side_key(nxt, exit_2d))
-                if nxt_state in closed_set:
-                    continue
-                ng = cur_g + PORTAL_EDGE_COST
-                if ng < g_score.get(nxt_state, math.inf):
-                    g_score[nxt_state] = ng
-                    state_pt[nxt_state] = exit_2d
-                    parent[nxt_state] = (cur_state, (pair, reverse), exit_3d)
-                    heapq.heappush(heap, (ng, nxt_state))
 
         if reached_goal is None:
             return None
@@ -974,15 +885,13 @@ class NavMesh:
         chain.append((t_start, None, start))
         chain.reverse()
 
-        blocked_door_segs = door_segs
-
         segments: List[NavSegment] = []
         walk_buf: List[np.ndarray] = [start]
         uses_portal = False
 
         def _pack_walk(buf: List[np.ndarray]) -> List[Tuple[float, float, float]]:
             if simplify:
-                return self._simplify_walk_points(buf, blocked_door_segs, avoid_arr, avoid_radius)
+                return self._simplify_walk_points(buf, door_segs, avoid_arr, avoid_radius)
             return [tuple(float(v) for v in p) for p in buf]
 
         for idx in range(1, len(chain)):
@@ -1082,16 +991,35 @@ class NavMesh:
                 used_locked_portals.append(locked_by_id[seg.portal_id])
         return crossed_doors, used_locked_portals
 
-    def find_blocking_doors(
+    def simplify_path(
         self,
-        start_xyz: Sequence[float],
-        goal_xyz: Sequence[float],
-        closed_doors: Sequence[DoorObj],
-        portal_pairs: Iterable[PortalPair] = (),
-    ) -> List[DoorObj]:
-        """兼容接口：返回阻断路径的光幕门列表。"""
-        plist = list(portal_pairs)
-        doors, _ = self.find_blocking_facilities(
-            start_xyz, goal_xyz, closed_doors, all_portal_sets=plist, active_portal_sets=plist
+        path: NavPath,
+        closed_doors: Iterable[DoorObj] = (),
+        avoid_points: Sequence[Sequence[float]] = (),
+        avoid_radius: float = 0.0,
+    ) -> NavPath:
+        """对 `find_path(..., simplify=False)` 返回的原始路径原地执行步行段视线拉直，避免重复跑 A*。"""
+        door_segs, _, _ = self._door_topology(closed_doors)
+        avoid_arr = np.asarray(avoid_points, dtype=np.float64).reshape(-1, 3) if len(avoid_points) else np.zeros((0, 3))
+        new_segments: List[NavSegment] = []
+        all_pts: List[Tuple[float, float, float]] = []
+        total_dist = 0.0
+        for seg in path.segments:
+            if seg.kind == 'walk':
+                buf = [np.asarray(p, dtype=np.float64) for p in seg.points]
+                pts = tuple(self._simplify_walk_points(buf, door_segs, avoid_arr, avoid_radius))
+                new_seg = NavSegment(kind='walk', points=pts)
+                for i in range(len(pts) - 1):
+                    total_dist += float(np.linalg.norm(np.asarray(pts[i + 1]) - np.asarray(pts[i])))
+            else:
+                new_seg = seg
+            new_segments.append(new_seg)
+            for pt in new_seg.points:
+                if not all_pts or all_pts[-1] != pt:
+                    all_pts.append(pt)
+        return NavPath(
+            points=tuple(all_pts),
+            segments=tuple(new_segments),
+            distance=round(total_dist, 2),
+            uses_portal=path.uses_portal,
         )
-        return doors

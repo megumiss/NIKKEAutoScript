@@ -12,7 +12,14 @@ import numpy as np
 
 from module.campaign.navigation.camera_pan import _choose_pan_endpoints
 from module.campaign.vision.camera import ARROW_GROUND_OFFSET_PX
-from module.campaign.vision.frame import CLIENT_H, CLIENT_W, crop_panel, extract_road_and_valid, minimap_state
+from module.campaign.vision.frame import (
+    CLIENT_H,
+    CLIENT_W,
+    crop_panel,
+    extract_road_and_valid,
+    minimap_closed,
+    minimap_state,
+)
 from module.campaign.vision.localizer import COMPACT_MIN_ROAD_PIXELS
 from module.campaign.vision.observer import FrameObservation
 from module.logger import logger
@@ -152,21 +159,15 @@ def _recenter_camera_to_squad(
                 use_warm_start=False,
                 expected_camera_xz=expected_cam_xz,
             )
-        if new_obs.accepted:
-            session.merge_observation(new_obs)
+        if new_obs.accepted or pan_usable_observation(new_obs):
+            if new_obs.accepted:
+                session.merge_observation(new_obs)
             cur_obs = new_obs
             cur_fallback = None
-            if cur_obs.squad_xyz is not None:
+            if new_obs.accepted and cur_obs.squad_xyz is not None:
                 logger.info(f'镜头回正成功，已重新找回小队 3D {np.round(cur_obs.squad_xyz, 1).tolist()}。')
                 return cur_obs
             # 若拖屏几乎未产生位移（仍在播聚焦过场或抵边），稍等片刻再试下一次
-            new_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
-            if float(np.linalg.norm(new_root[[0, 2]] - cur_root[[0, 2]])) < 1.0:
-                session.pause(0.6)
-        elif pan_usable_observation(new_obs):
-            # 低特征路段高精度 needs_review 不写入 WorldState，仅推进拖屏位姿继续向小队靠拢
-            cur_obs = new_obs
-            cur_fallback = None
             new_root = np.asarray(cur_obs.localization.root_xyz, dtype=np.float64)
             if float(np.linalg.norm(new_root[[0, 2]] - cur_root[[0, 2]])) < 1.0:
                 session.pause(0.6)
@@ -219,7 +220,8 @@ def ensure_localized_frame(
         return initial_obs
 
     session.observer.reset_tracking()
-    if session.owner.minimap_state() != 'compact':
+    probe = session.capture_field()
+    if minimap_state(probe) == 'expanded' or minimap_closed(probe):
         session.win.reset_minimap(expanded=False, reset=False)
     field = wait_minimap_settled(session, timeout=settle_timeout)
     if field is None:

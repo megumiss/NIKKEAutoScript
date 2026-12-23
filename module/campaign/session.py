@@ -6,15 +6,14 @@ from pathlib import Path
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
-import cv2
 import numpy as np
 
 from module.base.utils import publish_preview_frame
 from module.campaign.navigation.interact import (
-    BattleFailed,
     activate_trigger,
     collect_item,
     engage_enemy,
+    finish_battle_takeover,
     scout_target,
 )
 from module.campaign.navigation.navigator import Navigator
@@ -23,27 +22,21 @@ from module.campaign.planning.planner import EX_AVOID_RADIUS, GoalPlanner, Plann
 from module.campaign.planning.state import WorldState
 from module.campaign.report import GOAL_REASONS, LOCALIZATION, MINIMAP_MODES, label, points_text
 from module.campaign.scene_session import (
-    CampaignBattleActions,
-    CampaignInput,
+    CampaignBaseSession,
     DEFEAT_BACK_POINT,
     DEFEAT_RETRY_POINT,
     ENTRY_CLOSE_POINT,
     SETTLE_TAP_INTERVAL,
 )
-from module.campaign.trace import CampaignTrace
 from module.campaign.vision import battle
+from module.campaign.vision.frame import CLIENT_H, CLIENT_W
 from module.campaign.vision.observer import CampaignObserver, FrameObservation
-from module.campaign.window import CampaignWindow, WindowChanged
 from module.campaign.world.canvas import get_chapter_canvas
 from module.campaign.world.catalog import load_chapter_world
 from module.campaign.world.navmesh import NavPath, NavSegment
 from module.campaign.world.schema import ChapterWorld
-from module.config.config import TaskEnd
 from module.logger import logger
 
-# 调度器假死计时续期间隔（秒）：推图全程使用 3D 视觉循环，需定期续期防 GameStuckError。
-# 定时续期设备 stuck_timer 的间隔（秒）：必须明显小于设备默认 60s 卡死阈值，防止长战斗/重试误抛 Wait too long
-STUCK_REFRESH_SECONDS = 25.0
 # 战斗轮询间隔与最长等待（秒）。battle_state 使用 ROI 后单帧 <20ms，缩短轮询间隔加快弹窗与结算响应。
 BATTLE_POLL_SECONDS = 0.35
 BATTLE_TIMEOUT_SECONDS = 600.0
@@ -262,7 +255,6 @@ def _cached_chapter_route_base(chapter: int, difficulty: str) -> Optional[dict]:
             'label': step.label,
             'category': step.category,
             'position': list(w2c(step.pos)),
-            'via_portal': step.via_portal,
             'segments': segs_2d,
         })
         cur_pos = step.pos
@@ -416,7 +408,6 @@ def build_webui_snapshot(
         {
             'kind': e.kind,
             'position': list(w2c(e.world_xyz)),
-            'confidence': e.confidence,
         }
         for e in obs.enemies
     ]
@@ -428,25 +419,24 @@ def build_webui_snapshot(
             'size': [int(obs.panel_size[0]), int(obs.panel_size[1])],
             'squad': [round(obs.squad_panel_px[0], 1), round(obs.squad_panel_px[1], 1)] if obs.squad_panel_px else None,
             'enemies': [
-                {'kind': e.kind, 'position': [round(e.panel_px[0], 1), round(e.panel_px[1], 1)], 'confidence': e.confidence}
+                {'kind': e.kind, 'position': [round(e.panel_px[0], 1), round(e.panel_px[1], 1)]}
                 for e in obs.enemies
             ],
-            'mode': obs.minimap_mode,
         }
 
-    # 静态真值设施（机关与传送门直接从游戏解包数据投影；若存在运行态则同步动态翻转方向与锁定态）
-    ann_points = [
+    # 3D 章节真值设施（机关与传送门直接从游戏解包数据投影；若存在运行态则同步动态翻转方向与锁定态）
+    facility_points = [
         {'id': t.id, 'label': t.game_object, 'category': 'ground_mechanism', 'position': list(w2c(t.pos))}
         for t in world.triggers
     ] + [
         {'id': p.id, 'label': p.game_object, 'category': 'ground_elevator', 'position': list(w2c(p.pos))}
         for p in world.portals
     ]
-    ann_transfers = []
+    facility_transfers = []
     for ps in world.portal_sets:
         rec = state.portal_sets.get(ps.id) if state is not None else None
         eff = ps.flipped() if (rec is not None and rec.reversed) else ps
-        ann_transfers.append({
+        facility_transfers.append({
             'id': ps.game_object,
             'entry': list(w2c(eff.enter_pos)),
             'exit': list(w2c(eff.exit_pos)),
@@ -460,12 +450,12 @@ def build_webui_snapshot(
         'chapter': world.chapter,
         'difficulty': world.difficulty,
         'captured_at': obs.captured_at,
-        'map': {'size': [canvas.width, canvas.height], 'image_sha256': world.digest},
+        'map': {'size': [canvas.width, canvas.height], 'digest': world.digest},
         'minimap': minimap_payload,
         'localization': obs.localization.status if obs.localization else 'rejected',
         'squad': squad_2d,
         'enemies': enemies_2d,
-        'annotations': {'points': ann_points, 'transfers': ann_transfers},
+        'facilities': {'points': facility_points, 'transfers': facility_transfers},
         'chapter_route': chapter_route,
     }
 
@@ -479,7 +469,6 @@ def build_webui_snapshot(
                     'kind': st.category_name if st.category_name in ('normal', 'ex', 'boss') else 'normal',
                     'position': list(w2c(st.pos)),
                     'status': 'engaged' if rec.status == 'engaged' else 'pending',
-                    'confirmed': True,
                     'visible': rec.last_seen_tick == state.tick,
                 })
         blocks = []
@@ -487,29 +476,21 @@ def build_webui_snapshot(
             p1, p2 = door.segment_3d()
             blocks.append({
                 'id': door.game_object,
-                'kind': 'curtain',
                 'point': list(w2c(door.pos)),
                 'segment': [list(w2c(p1)), list(w2c(p2))],
-                'status': 'active',
             })
         mechanisms = [
-            {
-                'id': tid,
-                'state': rec.status,
-                'completed': rec.status == 'on',
-            }
+            {'id': tid, 'state': rec.status}
             for tid, rec in state.triggers.items()
         ]
         memory: Dict[str, object] = {
-            'tick': state.tick,
-            'enemy_confirmation': 'current_turn',
             'enemies': remembered,
             'blocks': blocks,
             'mechanisms': mechanisms,
         }
         if action is not None and action.target_xyz is not None and action.kind not in ('done', 'none'):
             goal_dict = {
-                'kind': 'mechanism' if action.kind == 'trigger' else action.kind,
+                'kind': action.kind,
                 'id': action.label,
                 'enemy_kind': action.enemy_kind,
                 'reason_text': label(GOAL_REASONS, action.reason),
@@ -523,16 +504,13 @@ def build_webui_snapshot(
                 and action.destination_label != action.label
             )
             if has_separate_dest:
-                dest_goal = {
+                memory['route_goal'] = {
                     'kind': action.destination_kind or 'enemy',
                     'id': action.destination_label,
                     'enemy_kind': action.destination_enemy_kind,
                     'reason_text': label(GOAL_REASONS, action.reason),
                     'position': list(w2c(action.destination_xyz)),
                 }
-                memory['route_goal'] = dest_goal
-            else:
-                memory['route_goal'] = goal_dict
 
             routes_payload: Dict[str, object] = {}
             if action.path is not None and len(action.path.points) >= 2:
@@ -560,42 +538,28 @@ def build_webui_snapshot(
     return {'campaign': snapshot}
 
 
-class CampaignSession(CampaignBattleActions):
+class CampaignSession(CampaignBaseSession):
     """单章 3D 推图运行会话：统一封装安全输入、观测、战斗接管与目标循环。"""
 
     def __init__(self, owner, world: ChapterWorld, state: WorldState, purpose: str = 'story'):
-        self.owner = owner
         self.world = world
         self.state = state
         self.purpose = purpose
         self.observer: CampaignObserver = owner.observer
         self.observer.bind(world.chapter, world.difficulty)
 
-        self.win = CampaignWindow(owner, require_foreground=True)
-        self.debug_mode = getattr(owner.config, 'CampaignSettings_DebugMode', False)
-        self.trace = CampaignTrace(
+        super().__init__(
+            owner,
             Path(__file__).resolve().parents[2] / 'log/campaign/runs',
             dict(
                 instance=getattr(owner.config, 'config_name', None),
                 task=owner.config.task.command,
                 chapter=world.chapter,
                 difficulty=world.difficulty,
-                client_size=[1776, 999],
+                client_size=[CLIENT_W, CLIENT_H],
                 purpose=purpose,
             ),
         )
-        self.win.trace = self.trace
-        self.raw_handler = self.win.handler
-        self.handler = CampaignInput(self, self.raw_handler) if self.raw_handler is not None else None
-        self.win.handler = self.handler
-        self.inputs = 0
-        self.gestures = 0
-        self.tap_times: Dict[Tuple[float, float], float] = {}
-        self.auto_taps: Dict[str, int] = {key: 0 for key in battle.AUTO_CONTROLS}
-        self.auto_off_frames: Dict[str, int] = {key: 0 for key in battle.AUTO_CONTROLS}
-        self.auto_skip_logged: set = set()
-        self.auto_last_points: Dict[str, Sequence[float]] = {}
-        self._stuck_clear_at = time.monotonic() + STUCK_REFRESH_SECONDS
         self.last_obs: Optional[FrameObservation] = None
         self.last_action: Optional[PlannedAction] = None
         self._last_dest_action_id: Optional[int] = None
@@ -604,52 +568,11 @@ class CampaignSession(CampaignBattleActions):
         self.planner = GoalPlanner(state, purpose=purpose)
 
     def start(self):
-        self.win.stop_check = self.check_stop
         self.win.input_check = self.before_input
         self.win.pause = self.pause
         if self.debug_mode:
             self.trace.start()
         self.win.focus()
-
-    def close(self):
-        try:
-            if self.raw_handler is not None:
-                self.raw_handler.mouse_up()
-        finally:
-            self.trace.finish(inputs=self.inputs, gestures=self.gestures)
-            self.win.close()
-
-    def check_stop(self):
-        if self.owner.config.stop_event is not None and self.owner.config.stop_event.is_set():
-            raise TaskEnd
-
-    def check(self):
-        self.check_stop()
-        self.win.check()
-        now = time.monotonic()
-        if now >= self._stuck_clear_at:
-            self.owner.device.stuck_record_clear()
-            self._stuck_clear_at = now + STUCK_REFRESH_SECONDS
-
-    def before_input(self):
-        self.check()
-
-    def pause(self, seconds: float):
-        deadline = time.monotonic() + float(seconds)
-        while True:
-            self.check_stop()
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                return
-            time.sleep(min(0.2, rem))
-
-    def record(self, event: str, field=None, force: bool = False, **payload):
-        self.trace.record(event, field=field, force=force, **payload)
-
-    def count_input(self, scene: bool = True, moves_squad: bool = False):
-        self.inputs += 1
-        if scene:
-            self.gestures += 1
 
     def capture_field(self) -> np.ndarray:
         return self.win.client()
@@ -675,31 +598,6 @@ class CampaignSession(CampaignBattleActions):
             if hit is not None and hit.stage_id not in prev_boost:
                 logger.warning(f'触发 EX 关卡 {hit.game_object} 准备弹窗，已关闭并扩大绕行避让半径。')
             self.tap(ENTRY_CLOSE_POINT, SETTLE_TAP_INTERVAL)
-
-    def click_client(self, cx, cy=None, *, camera_only: bool = False):
-        """发送客户区点击；兼容 (cx, cy) 两参数与 (point,) 单元组两种调用方式。"""
-        if cy is None:
-            px, py = float(cx[0]), float(cx[1])
-        else:
-            px, py = float(cx), float(cy)
-        self.before_input()
-        ox, oy = self.win.origin
-        sx, sy = int(round(ox + px)), int(round(oy + py))
-        if self.handler is not None:
-            options = {'_campaign_camera_only': True} if camera_only else {}
-            self.handler.mouse_click(sx, sy, **options)
-        else:
-            self.owner.device.click_xy(int(round(px)), int(round(py)))
-
-    def drag_client(self, p1: Sequence[float], p2: Sequence[float], speed: float = 1.2):
-        self.before_input()
-        ox, oy = self.win.origin
-        s1 = (int(round(ox + p1[0])), int(round(oy + p1[1])))
-        s2 = (int(round(ox + p2[0])), int(round(oy + p2[1])))
-        if self.handler is not None:
-            self.handler.mouse_swipe(s1, s2, speed=speed)
-        else:
-            self.owner.device.drag_xy((int(round(p1[0])), int(round(p1[1]))), (int(round(p2[0])), int(round(p2[1]))))
 
     def observe(
         self,
@@ -742,11 +640,10 @@ class CampaignSession(CampaignBattleActions):
         self.last_obs = enriched
         return enriched
 
-    def merge_observation(self, obs: FrameObservation) -> Dict[str, object]:
-        changes = self.state.update(obs)
-        if obs.accepted:
+    def merge_observation(self, obs: FrameObservation, *, publish: bool = True) -> None:
+        self.state.update(obs)
+        if publish and obs.accepted:
             self.publish_webui(obs, self.last_action)
-        return changes
 
     def clear_active_action(self):
         """清空已完成或失效的当前动作与目的地预览缓存，防止转场/战后界面闪回旧路线。"""
@@ -860,7 +757,7 @@ class CampaignSession(CampaignBattleActions):
                         return 'lost'
                     continue
                 consecutive_lost = 0
-                self.merge_observation(obs)
+                self.merge_observation(obs, publish=False)
 
             action = self.planner.plan(obs.squad_xyz)
             self.last_action = action
@@ -888,11 +785,7 @@ class CampaignSession(CampaignBattleActions):
                 outcome = self.navigator.move_along_path(action.path, obs, arrival_tol=4.5, max_steps=4)
                 obs = outcome.observation or obs
                 if outcome.status == 'triggered_battle':
-                    won = self.run_battle_loop()
-                    if not won:
-                        raise BattleFailed('推进途中遇敌战败达到上限。')
-                    self.observer.reset_tracking()
-                    obs = self.relocalize_after_transition()
+                    obs = finish_battle_takeover(self, '推进途中遇敌战败达到上限。')
 
             obs_fresh = (
                 obs is not None

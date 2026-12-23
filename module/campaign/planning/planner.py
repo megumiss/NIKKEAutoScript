@@ -83,6 +83,18 @@ class GoalPlanner:
             simplify=simplify,
         )
 
+    def _simplify_route(self, path: NavPath, *, avoid_ex: bool = True) -> NavPath:
+        """对初筛未拉直的 NavPath 执行原地视线拉直，避免重复运行 A*。"""
+        closed_doors = self.state.blocking_doors()
+        avoid_pts = self.state.alive_ex_positions() if avoid_ex else ()
+        avoid_rad = self.state.ex_avoid_radius(EX_AVOID_RADIUS) if avoid_ex else 0.0
+        return self.navmesh.simplify_path(
+            path,
+            closed_doors=closed_doors,
+            avoid_points=avoid_pts,
+            avoid_radius=avoid_rad,
+        )
+
     def _route_to_trigger(
         self,
         squad_xyz: Sequence[float],
@@ -118,7 +130,6 @@ class GoalPlanner:
         self,
         squad_xyz: Sequence[float],
         goal_xyz: Sequence[float],
-        reason_prefix: str,
         tried_triggers: Optional[set] = None,
         *,
         dest_kind: Optional[str] = None,
@@ -137,17 +148,17 @@ class GoalPlanner:
             active_portal_sets=active_portals,
         )
 
-        # 统一组织待解锁设施候选：(facility_id, facility_name, bind_trigger_ids, allow_repeat)
+        # 统一组织待解锁设施候选：(facility_id, bind_trigger_ids, allow_repeat)
         facilities = [
-            (door.id, door.game_object, door.bind_trigger_ids, door.repeatable)
+            (door.id, door.bind_trigger_ids, door.repeatable)
             for door in culprit_doors
         ] + [
-            (ps.id, ps.game_object, ps.bind_trigger_ids, False)
+            (ps.id, ps.bind_trigger_ids, False)
             for ps in culprit_portals
         ]
 
         dest_xyz = tuple(float(v) for v in goal_xyz) if dest_label is not None else None
-        for fac_id, fac_name, bind_tids, allow_repeat in facilities:
+        for fac_id, bind_tids, allow_repeat in facilities:
             for tid in bind_tids:
                 if tried_triggers is not None and tid in tried_triggers:
                     continue
@@ -168,7 +179,7 @@ class GoalPlanner:
                         label=trig.game_object,
                         target_xyz=trig.pos,
                         path=path,
-                        reason=f'{reason_prefix}_unlock_{fac_name}',
+                        reason='unlock_blocked_facility',
                         blocking_door_id=fac_id,
                         destination_kind=dest_kind,
                         destination_id=dest_id,
@@ -233,7 +244,7 @@ class GoalPlanner:
             # 小队已身处更高分区时，绝不倒退回踩旧分区的机关；互斥可重复机关亦绝不回踩已推进过的历史分区
             if step.zone < squad_zone:
                 continue
-            if has_repeatable and step.zone < self.state._highest_squad_zone:
+            if has_repeatable and step.zone < self.state.highest_squad_zone:
                 continue
 
             tpath = self._route_to_trigger(squad_xyz, trig.pos, related_door_ids=door_ids)
@@ -329,7 +340,7 @@ class GoalPlanner:
 
         candidates: List[Tuple[int, int, StageNode]] = []
         for st in self.state.unobserved_combat_stages():
-            if st.stage_type_name != 'main' or st.stage_id in self.state.scouted_clusters:
+            if st.stage_type_name != 'main' or st.stage_id in self.state.scouted_stages:
                 continue
             s_order = route.stage_order.get(st.stage_id, 10**9)
             s_zone = route.stage_zone.get(st.stage_id, 0)
@@ -391,7 +402,7 @@ class GoalPlanner:
             if path is not None:
                 # 仅对未拉直距离接近极近门槛的候选做精确拉直，保证 near_bucket 判定严格一致
                 if path.distance <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0:
-                    path = self._route(squad_xyz, st.pos, simplify=True) or path
+                    path = self._simplify_route(path)
                 zone = route.stage_zone.get(st.stage_id, 0) if route is not None else 0
                 order = route.stage_order.get(st.stage_id, 10**6 + st.stage_id) if route is not None else st.stage_id
                 prio = 0 if st.stage_type_name == 'main' else 1
@@ -421,8 +432,8 @@ class GoalPlanner:
             trig_action = self._plan_route_trigger(squad_xyz, best_enemy, bool(blocked))
             if trig_action is not None:
                 return trig_action
-            # 仅对最终选中的执行目标执行完整路径拉直
-            final_path = path if best_dist <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0 else (self._route(squad_xyz, st.pos, simplify=True) or path)
+            # 仅对最终选中的执行目标执行原地路径拉直，不重复跑 A*
+            final_path = path if best_dist <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0 else self._simplify_route(path)
             return PlannedAction(
                 kind='enemy',
                 target_id=str(st.stage_id),
@@ -451,7 +462,6 @@ class GoalPlanner:
                 unlock = self._plan_unlock_for_blocked(
                     squad_xyz,
                     st.pos,
-                    'enemy',
                     tried_triggers=tried_triggers,
                     dest_kind='enemy',
                     dest_id=str(st.stage_id),
@@ -466,7 +476,7 @@ class GoalPlanner:
             if trig_action is not None:
                 return trig_action
 
-        # 4. 当前无已知可达活敌 -> 沿静态路线定点侦察未观测关卡集群，或向目标方向推进
+        # 4. 当前无已知可达活敌 -> 沿静态路线定点侦察未观测关卡，或向目标方向推进
         scout = choose_scout_target(self.state, squad_xyz)
         recheck_triggered = False
         if scout is None:
@@ -475,7 +485,7 @@ class GoalPlanner:
                 recheck_triggered = True
                 scout = choose_scout_target(self.state, squad_xyz)
         if scout is not None:
-            if scout.cluster_id not in self.state.scouted_clusters:
+            if scout.stage_id not in self.state.scouted_stages:
                 return PlannedAction(
                     kind='scout',
                     target_id=f'scout_{scout.stage_id}',
@@ -499,7 +509,6 @@ class GoalPlanner:
             unlock = self._plan_unlock_for_blocked(
                 squad_xyz,
                 scout.world_xyz,
-                'advance',
                 dest_kind='advance',
                 dest_id=f'advance_{scout.stage_id}',
                 dest_label=scout.label,
@@ -553,7 +562,7 @@ class GoalPlanner:
         if reachable:
             reachable.sort(key=lambda item: item[0])
             _, it, path = reachable[0]
-            final_path = self._route(squad_xyz, it.pos, simplify=True) or path
+            final_path = self._simplify_route(path)
             return PlannedAction(
                 kind='collectible',
                 target_id=it.id,
@@ -568,7 +577,6 @@ class GoalPlanner:
             unlock = self._plan_unlock_for_blocked(
                 squad_xyz,
                 it.pos,
-                'collectible',
                 tried_triggers=tried_triggers,
                 dest_kind='collectible',
                 dest_id=it.id,

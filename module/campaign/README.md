@@ -27,7 +27,7 @@
 ## 观测、规划与导航
 
 - **定位与观测**：`MinimapLocalizer` 在已知章节 `yaw` 下执行 Warm-Start 或单角度粗搜 + 等距单纯形 Nelder-Mead 精配准（兼容战争迷雾双门槛）；小地图 YOLO 检出的目标通过 `MiniMapCamera` 射线求交 `bg_navi` 并直接关联游戏 `StageNode` ID。紧凑态下再由 `FieldCamera` 拟合位姿并锁定本章视距，将已知光幕门、地面机关与传送门正向投屏关联实时状态；展开态严格跳过 `scene.onnx`。
-- **分波与状态机**：`WorldState` 按游戏原生 `StageSpawner._isAwakeLoad` 与 `_spawnObjectsFromDead` 维护 6 态关卡生命期（`dormant / unknown / empty / alive / engaged / cleared`），路过未刷出空地不误标已清；光幕门由关闭翻开需连续 4 帧阴性确认且绑定机关不得为 `off`。
+- **分波与状态机**：`WorldState` 按游戏原生 `StageSpawner._isAwakeLoad` 与 `_spawnObjectsFromDead` 维护 6 态关卡生命期（`dormant / unknown / empty / alive / engaged / cleared`），路过未刷出空地不误标已清；光幕门与传送门状态由机关触发与实体拓扑直接驱动（含单向翻转与互斥双光幕切换）。
 - **目标规划与执行**：`GoalPlanner` 结合 `routes.json` 静态分区/顺序与实时 `NavMesh` 寻路，按「身旁或前置解封机关 → 可达普通敌/主线剧情点 → 关底 Boss → 关门反查绑定机关 → 展开小地图前向多集群连扫 / 沿路推进」依次决策；Boss 未清空前支持单次兜底复核防止提前结束。
 - **拖屏与恢复**：`CameraPan` 通过 `FieldCamera` 解析屏幕雅可比与在线 `pan_gain` EMA 微调控制拖屏，起点自动避开小队脚部；切章或战后通过 `wait_minimap_settled` 等待小地图插值停稳后再定位，必要时自动展开大地图回正重定位。
 
@@ -49,6 +49,5 @@
 ## 相关文档
 
 - [自动推图架构说明](../../doc/campaign.md)
-- [视觉开发与评估工具](../../dev_tools/campaign/README.md)
 - [YOLO 模型契约与验证范围](vision/models.md)
 - [自动战斗横屏模板说明](vision/assets/README.md)

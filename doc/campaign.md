@@ -17,7 +17,7 @@
 
 - **`module/campaign/world/`（3D 世界层）**
   - `schema.py` / `catalog.py`：数据包 Schema、校验、加载与章节名称表（`chapter_names.json`）。
-  - `navmesh.py`：`NavMesh` 3D 空间哈希焊接三角网（按 3D 坐标焊接以隔离立体立交层）、向量化 Möller–Trumbore 射线求交、精确 3D `Door` 线段边切割、`PortalPair` 传送边图构建、3D A* 与 LOS 路径拉直、以及 `find_blocking_doors()` 阻挡光幕反查。
+  - `navmesh.py`：`NavMesh` 3D 空间哈希焊接三角网（按 3D 坐标焊接以隔离立体立交层）、向量化 Möller–Trumbore 射线求交、精确 3D `Door` 线段边切割与跨门状态增广、`PortalPair` 传送边图构建、3D A* 与 LOS 路径拉直、以及 `find_blocking_facilities()` 阻挡光幕/未通电电梯反查。
   - `canvas.py`：`ChapterCanvas` 按 `-yaw_deg` 旋转并带高差着色的内存 PNG 正交投影渲染，为 WebUI `/api/{name}/campaign/map/{chapter}` 按需出图（LRU 缓存，无需静态 `map.png`）。
 - **`module/campaign/vision/`（3D 视觉层）**
   - `frame.py`：1776×999 逻辑坐标下的小地图区域常量、状态判定、蓝色道路提取（`B - R > 89.25`）与 HUD 遮罩。

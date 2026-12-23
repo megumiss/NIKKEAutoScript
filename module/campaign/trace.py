@@ -62,12 +62,12 @@ if(e.code==='Space'){e.preventDefault();toggle();}});show(0);
 
 
 def trace_value(value):
-    """转换定位／操作元数据为 JSON，剔除内嵌预览图，避免重复保存大段 Base64。
+    """转换定位／操作元数据为 JSON。
 
     仅供诊断归档使用，不修改业务对象；数组保留数值，未知对象只记录类型，不展开配置或设备内容。
     """
     if isinstance(value, dict):
-        return {str(key): trace_value(item) for key, item in value.items() if key != 'image'}
+        return {str(key): trace_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [trace_value(item) for item in value]
     if isinstance(value, np.ndarray):
@@ -229,7 +229,7 @@ class CampaignTrace:
             data = json.dumps(events, ensure_ascii=False, allow_nan=False).replace('<', '\\u003c')
             (self.folder / 'events.js').write_text(f'const events = {data};\n', encoding='utf-8')
             summary = dict(metadata=self.metadata, frames=self.frames, image_bytes=self.bytes,
-                           image_limit_reached=False, elapsed=round(time.monotonic() - self.started, 3),
+                           elapsed=round(time.monotonic() - self.started, 3),
                            error=failure, **trace_value(details))
             (self.folder / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2),
                                                     encoding='utf-8')

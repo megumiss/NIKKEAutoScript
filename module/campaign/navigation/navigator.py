@@ -19,8 +19,6 @@ from module.logger import logger
 STEP_FALLBACK_WORLD = 18.0
 # 到达目标点的 3D 判定半径（世界单位）
 ARRIVAL_TOL_WORLD = 2.6
-# 步进途经普通中间路点的通过半径
-WAYPOINT_TOL_WORLD = 3.5
 # 进入传送门/电梯前的步行靠近容差（世界单位）
 PORTAL_APPROACH_TOL_WORLD = 2.2
 # 判定小队已停稳的相邻帧位移门槛（世界单位）
@@ -43,18 +41,11 @@ class MoveOutcome:
 
     status: str                                 # 'arrived' | 'triggered_battle' | 'blocked' | 'stalled' | 'lost'
     observation: Optional[FrameObservation]
-    distance_remaining: Optional[float] = None
-    steps_taken: int = 0
     reason: str = ''
 
 
-def _pick_step_point(points: Sequence[Tuple[float, float, float]], squad_xyz: np.ndarray, max_step: float) -> Tuple[float, float, float]:
-    """将小队投影到折线最近分段，再严格沿剩余前方折线截取不超过 max_step 的落点。"""
-    if len(points) == 1:
-        return points[0]
-    pts = [np.asarray(p, dtype=np.float64) for p in points]
-    sq = np.asarray(squad_xyz, dtype=np.float64)
-
+def _closest_segment(pts: Sequence[np.ndarray], sq: np.ndarray) -> Tuple[int, np.ndarray]:
+    """将小队坐标投影到折线最近分段，返回 (分段下标, 投影点 3D 坐标)。"""
     best_dist2 = float('inf')
     best_seg = 0
     best_proj = pts[0]
@@ -69,6 +60,16 @@ def _pick_step_point(points: Sequence[Tuple[float, float, float]], squad_xyz: np
             best_dist2 = d2
             best_seg = i
             best_proj = proj
+    return best_seg, best_proj
+
+
+def _pick_step_point(points: Sequence[Tuple[float, float, float]], squad_xyz: np.ndarray, max_step: float) -> Tuple[float, float, float]:
+    """将小队投影到折线最近分段，再严格沿剩余前方折线截取不超过 max_step 的落点。"""
+    if len(points) == 1:
+        return points[0]
+    pts = [np.asarray(p, dtype=np.float64) for p in points]
+    sq = np.asarray(squad_xyz, dtype=np.float64)
+    best_seg, best_proj = _closest_segment(pts, sq)
 
     acc = 0.0
     prev = best_proj
@@ -89,18 +90,7 @@ def _remaining_points(points: Sequence[Tuple[float, float, float]], squad_xyz: n
         return [tuple(float(v) for v in squad_xyz)] + list(points)
     pts = [np.asarray(p, dtype=np.float64) for p in points]
     sq = np.asarray(squad_xyz, dtype=np.float64)
-    best_dist2 = float('inf')
-    best_seg = 0
-    for i in range(len(pts) - 1):
-        a, b = pts[i], pts[i + 1]
-        ab = b - a
-        ab2 = float(np.dot(ab, ab))
-        t = 0.0 if ab2 < 1e-9 else float(np.clip(np.dot(sq - a, ab) / ab2, 0.0, 1.0))
-        proj = a + ab * t
-        d2 = float(np.dot(sq - proj, sq - proj))
-        if d2 <= best_dist2:
-            best_dist2 = d2
-            best_seg = i
+    best_seg, _ = _closest_segment(pts, sq)
     return [tuple(float(v) for v in sq)] + list(points[best_seg + 1:])
 
 
@@ -155,7 +145,7 @@ class Navigator:
         self.observer = session.observer
         self.pan = CameraPan(self.observer.field_cam, self.observer.mm_cam)
 
-    def _wait_settled(
+    def wait_settled(
         self,
         expected_root: Optional[Sequence[float]] = None,
         timeout: float = 6.5,
@@ -213,7 +203,27 @@ class Navigator:
             last_obs = self.session.enrich_scene(last_field, last_obs)
         return 'timeout', last_obs
 
-    def _bring_into_view(
+    def _project_clamped_click(
+        self,
+        target_xyz: Sequence[float],
+        obs: FrameObservation,
+    ) -> Optional[Tuple[float, float]]:
+        """将 3D 目标投影到主画面宽松非 HUD 安全区，供镜头抵边或拖屏耗尽时直接点击。"""
+        if obs.field_camera is None:
+            return None
+        uv, _, ok = self.observer.field_cam.world_to_screen(
+            np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
+            obs.field_camera,
+        )
+        if (
+            ok[0]
+            and inside_bounds(uv[0], FIELD_CLAMPED_BOUNDS)
+            and not is_hud_point(float(uv[0, 0]), float(uv[0, 1]))
+        ):
+            return (float(uv[0, 0]), float(uv[0, 1]))
+        return None
+
+    def bring_into_view(
         self,
         target_xyz: Sequence[float],
         obs: FrameObservation,
@@ -266,9 +276,9 @@ class Navigator:
                     use_warm_start=False,
                     expected_camera_xz=expected_cam_xz,
                 )
+            cam_moved = float('inf')
             if new_obs.accepted:
                 self.session.merge_observation(new_obs)
-                cam_moved = float('inf')
                 if new_obs.field_camera is not None:
                     if new_obs.field_camera.method != 'zero_fit':
                         act_dcam = np.asarray(new_obs.field_camera.target_xz, dtype=np.float64) - prev_xz
@@ -281,50 +291,44 @@ class Navigator:
                             self.pan.update_gain(exp_dcam, act_dcam)
                         cam_moved = float(np.linalg.norm(act_dcam))
                 cur_obs = new_obs
-                # 镜头已抵地图边界无法继续拖动时，若目标已在非 HUD 可点击画面内直接放行
-                if cam_moved < 1.0 and cur_obs.field_camera is not None:
-                    uv_c, _, ok_c = self.observer.field_cam.world_to_screen(
-                        np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
-                        cur_obs.field_camera,
-                    )
-                    if (
-                        ok_c[0]
-                        and inside_bounds(uv_c[0], FIELD_CLAMPED_BOUNDS)
-                        and not is_hud_point(float(uv_c[0, 0]), float(uv_c[0, 1]))
-                    ):
-                        return (float(uv_c[0, 0]), float(uv_c[0, 1])), cur_obs
             elif pan_usable_observation(new_obs):
                 # 跨屏经过低特征空白路段出现高精度 needs_review 时，不写入 WorldState，但推进位姿避免原地踏步
-                cam_moved = float('inf')
                 if prev_root is not None and new_obs.localization is not None and new_obs.localization.root_xyz is not None:
                     new_root = np.asarray(new_obs.localization.root_xyz, dtype=np.float64)
                     cam_moved = float(np.linalg.norm(new_root[[0, 2]] - prev_root[[0, 2]]))
                 cur_obs = new_obs
-                if cam_moved < 1.0 and cur_obs.field_camera is not None:
-                    uv_c, _, ok_c = self.observer.field_cam.world_to_screen(
-                        np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
-                        cur_obs.field_camera,
-                    )
-                    if (
-                        ok_c[0]
-                        and inside_bounds(uv_c[0], FIELD_CLAMPED_BOUNDS)
-                        and not is_hud_point(float(uv_c[0, 0]), float(uv_c[0, 1]))
-                    ):
-                        return (float(uv_c[0, 0]), float(uv_c[0, 1])), cur_obs
+            else:
+                continue
+
+            # 镜头已抵地图边界无法继续拖动时，若目标已在非 HUD 可点击画面内直接放行
+            if cam_moved < 1.0:
+                clamped = self._project_clamped_click(target_xyz, cur_obs)
+                if clamped is not None:
+                    return clamped, cur_obs
 
         # 拖屏次数耗尽时，若目标已落入非 HUD 宽松画面区直接点击，避免白白回正再重拖
-        if pan_usable_observation(cur_obs) and cur_obs.field_camera is not None:
-            uv_f, _, ok_f = self.observer.field_cam.world_to_screen(
-                np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
-                cur_obs.field_camera,
-            )
-            if (
-                ok_f[0]
-                and inside_bounds(uv_f[0], FIELD_CLAMPED_BOUNDS)
-                and not is_hud_point(float(uv_f[0, 0]), float(uv_f[0, 1]))
-            ):
-                return (float(uv_f[0, 0]), float(uv_f[0, 1])), cur_obs
+        if pan_usable_observation(cur_obs):
+            clamped = self._project_clamped_click(target_xyz, cur_obs)
+            if clamped is not None:
+                return clamped, cur_obs
         return None, cur_obs
+
+    def _try_heal_stalled_portal(
+        self,
+        portal_set_id: Optional[str],
+        obs: FrameObservation,
+        context: str,
+    ) -> Optional[MoveOutcome]:
+        """电梯受阻或点击无跃迁时统一执行未通电标回 / 单向翻转电梯方向自愈。"""
+        if portal_set_id is None:
+            return None
+        if self.session.state.mark_portal_locked(portal_set_id):
+            logger.warning(f'电梯 {portal_set_id} {context}，已标回未通电状态并重算先踩绑定机关。')
+            return MoveOutcome(status='blocked', observation=obs, reason='portal_locked_recheck')
+        if self.session.state.mark_portal_stalled_flip(portal_set_id):
+            logger.warning(f'单向翻转电梯 {portal_set_id} {context}，已翻转有效方向并重新规划。')
+            return MoveOutcome(status='blocked', observation=obs, reason='portal_direction_flipped')
+        return None
 
     def _try_heal_stalled_door(self, squad_xyz: np.ndarray, step_target: Tuple[float, float, float]) -> Optional[str]:
         """步行连续停滞时，检查前进方向或身旁是否存在标为 open 的门挡路；命中则标回 closed 自愈。"""
@@ -394,19 +398,13 @@ class Navigator:
 
             # 步行段：若下一段是传送门，收紧靠近容差至 2.2u 确保可直接点击入口
             seg_goal = np.asarray(seg.points[-1], dtype=np.float64)
-            is_final_seg = (seg_idx == len(path.segments) - 1)
             next_seg = path.segments[seg_idx + 1] if seg_idx + 1 < len(path.segments) else None
             next_is_portal = next_seg is not None and next_seg.kind == 'portal'
-            if is_final_seg:
-                seg_tol = arrival_tol
-            elif next_is_portal:
-                seg_tol = PORTAL_APPROACH_TOL_WORLD
-            else:
-                seg_tol = WAYPOINT_TOL_WORLD
+            seg_tol = PORTAL_APPROACH_TOL_WORLD if next_is_portal else arrival_tol
 
             while steps < max_steps:
                 if not obs.accepted or obs.squad_xyz is None:
-                    return MoveOutcome(status='lost', observation=obs, steps_taken=steps, reason='lost_localization')
+                    return MoveOutcome(status='lost', observation=obs, reason='lost_localization')
                 sq = np.asarray(obs.squad_xyz, dtype=np.float64)
                 if next_is_portal and next_seg is not None:
                     d_exit = _teleported_to_portal_exit(sq, next_seg)
@@ -428,10 +426,7 @@ class Navigator:
                 if closed_doors:
                     rem_pts = _remaining_points(seg.points, sq)
                     if self.session.world.navmesh.path_blocked_by_doors(rem_pts, closed_doors):
-                        return MoveOutcome(
-                            status='blocked', observation=obs, distance_remaining=rem,
-                            steps_taken=steps, reason='blocked_by_closed_door',
-                        )
+                        return MoveOutcome(status='blocked', observation=obs, reason='blocked_by_closed_door')
 
                 # 优先先拖屏移动视角直点本段终点（若直连经过 EX 避让区则取绕行拐点）；仅在远距直点未移动时回退近距步进
                 if stalls > 0 and rem > STEP_FALLBACK_WORLD:
@@ -441,10 +436,9 @@ class Navigator:
                     avoid_rad = self.session.state.ex_avoid_radius(EX_AVOID_RADIUS)
                     step_target = _pick_direct_target(seg.points, sq, avoid_pts, avoid_rad)
 
-                click_uv, obs = self._bring_into_view(step_target, obs)
+                click_uv, obs = self.bring_into_view(step_target, obs)
                 if click_uv is None:
-                    return MoveOutcome(status='stalled', observation=obs, distance_remaining=rem,
-                                       steps_taken=steps, reason='target_cannot_pan_into_view')
+                    return MoveOutcome(status='stalled', observation=obs, reason='target_cannot_pan_into_view')
 
                 # 防止点在小队脚下过近被忽略
                 if obs.squad_screen_foot is not None:
@@ -460,13 +454,13 @@ class Navigator:
                     f'点击 ({click_uv[0]:.0f}, {click_uv[1]:.0f})'
                 )
                 self.session.click_client(click_uv[0], click_uv[1])
-                wait_state, new_obs = self._wait_settled(
+                wait_state, new_obs = self.wait_settled(
                     expected_root=obs.localization.root_xyz if obs.localization else None,
                     timeout=wait_timeout,
                     stop_on_battle=stop_on_battle,
                 )
                 if wait_state == 'triggered_battle':
-                    return MoveOutcome(status='triggered_battle', observation=new_obs or obs, steps_taken=steps)
+                    return MoveOutcome(status='triggered_battle', observation=new_obs or obs)
                 if wait_state == 'offscreen' or (new_obs is not None and new_obs.accepted and new_obs.squad_xyz is None):
                     # 跨屏直点后若镜头未自动切回小队，主动把视角拉回小队再判定实际位移
                     recentered = ensure_localized_frame(self.session)
@@ -474,7 +468,7 @@ class Navigator:
                         new_obs = recentered
                 if new_obs is None or not new_obs.accepted or new_obs.squad_xyz is None:
                     self.observer.reset_tracking()
-                    return MoveOutcome(status='lost', observation=new_obs or obs, steps_taken=steps, reason='lost_after_click')
+                    return MoveOutcome(status='lost', observation=new_obs or obs, reason='lost_after_click')
 
                 moved = float(np.linalg.norm(np.asarray(new_obs.squad_xyz) - sq))
                 obs = new_obs
@@ -482,31 +476,16 @@ class Navigator:
                     stalls += 1
                     if stalls >= MAX_STALL_STEPS:
                         sq_now = np.asarray(obs.squad_xyz, dtype=np.float64)
-                        if next_is_portal and next_seg is not None and next_seg.portal_id is not None and rem <= 8.0:
-                            if self.session.state.mark_portal_locked(next_seg.portal_id):
-                                logger.warning(f'小队在电梯 {next_seg.portal_id} 入口旁连续停滞，已标回未通电状态并重算先踩机关。')
-                                return MoveOutcome(
-                                    status='blocked', observation=obs,
-                                    distance_remaining=float(np.linalg.norm(goal_xyz - sq_now)),
-                                    steps_taken=steps, reason='portal_locked_recheck',
-                                )
-                            if self.session.state.mark_portal_stalled_flip(next_seg.portal_id):
-                                logger.warning(f'小队在单向翻转电梯 {next_seg.portal_id} 入口旁连续停滞（入口可能已闭合），已翻转其方向重新规划。')
-                                return MoveOutcome(
-                                    status='blocked', observation=obs,
-                                    distance_remaining=float(np.linalg.norm(goal_xyz - sq_now)),
-                                    steps_taken=steps, reason='portal_direction_flipped',
-                                )
+                        if next_is_portal and next_seg is not None and rem <= 8.0:
+                            healed_portal = self._try_heal_stalled_portal(
+                                next_seg.portal_id, obs, '入口旁连续停滞'
+                            )
+                            if healed_portal is not None:
+                                return healed_portal
                         healed = self._try_heal_stalled_door(sq_now, step_target)
                         if healed is not None:
-                            return MoveOutcome(
-                                status='blocked', observation=obs,
-                                distance_remaining=float(np.linalg.norm(goal_xyz - sq_now)),
-                                steps_taken=steps, reason=f'stalled_at_door_{healed}',
-                            )
-                        return MoveOutcome(status='stalled', observation=obs,
-                                           distance_remaining=float(np.linalg.norm(goal_xyz - sq_now)),
-                                           steps_taken=steps, reason='squad_stalled')
+                            return MoveOutcome(status='blocked', observation=obs, reason=f'stalled_at_door_{healed}')
+                        return MoveOutcome(status='stalled', observation=obs, reason='squad_stalled')
                 else:
                     stalls = 0
 
@@ -515,7 +494,7 @@ class Navigator:
             if obs and obs.squad_xyz is not None else None
         )
         status = 'arrived' if (final_rem is not None and final_rem <= arrival_tol + 1.0) else 'stalled'
-        return MoveOutcome(status=status, observation=obs, distance_remaining=final_rem, steps_taken=steps)
+        return MoveOutcome(status=status, observation=obs)
 
     def _observed_portal_click(
         self,
@@ -558,7 +537,7 @@ class Navigator:
         for attempt in range(1, 3):
             click_uv = self._observed_portal_click(portal_set_id, enter_pos, cur_obs)
             if click_uv is None:
-                click_uv, cur_obs = self._bring_into_view(enter_pos, cur_obs)
+                click_uv, cur_obs = self.bring_into_view(enter_pos, cur_obs)
             if click_uv is None:
                 return MoveOutcome(status='stalled', observation=cur_obs, reason='portal_not_in_view')
 
@@ -589,10 +568,7 @@ class Navigator:
                         return MoveOutcome(status='arrived', observation=new_obs)
 
         # 若两次点击均未传送：优先对机关绑定电梯标回 locked，否则对 portal_type=1 单向翻转电梯翻转朝向
-        if portal_set_id is not None and self.session.state.mark_portal_locked(portal_set_id):
-            logger.warning(f'传送门 {portal_set_id} 两次点击未触发跃迁，已标回未通电状态并重算先踩绑定机关。')
-            return MoveOutcome(status='blocked', observation=cur_obs, reason='portal_locked_recheck')
-        if portal_set_id is not None and self.session.state.mark_portal_stalled_flip(portal_set_id):
-            logger.warning(f'单向翻转电梯 {portal_set_id} 两次点击未触发跃迁，已翻转有效方向并重新规划。')
-            return MoveOutcome(status='blocked', observation=cur_obs, reason='portal_direction_flipped')
+        healed_portal = self._try_heal_stalled_portal(portal_set_id, cur_obs, '两次点击未触发跃迁')
+        if healed_portal is not None:
+            return healed_portal
         return MoveOutcome(status='stalled', observation=cur_obs, reason='portal_transfer_timeout')

@@ -46,11 +46,8 @@ class OnnxYoloDetector:
             raise FileNotFoundError(f'缺少推图 YOLO 模型或元数据：{self.path}')
 
         self.meta = json.loads(meta_path.read_text(encoding='utf-8'))
-        labels = self.meta.get('labels') or self.meta.get('names') or []
-        if isinstance(labels, list):
-            self.names: Dict[int, str] = {i: str(name) for i, name in enumerate(labels)}
-        else:
-            self.names = {int(k): str(v) for k, v in labels.items()}
+        labels = self.meta.get('labels') or []
+        self.names: Dict[int, str] = {i: str(name) for i, name in enumerate(labels)}
         self.thresholds: Dict[str, float] = {
             str(k): float(v) for k, v in self.meta.get('thresholds', {}).items()
         }
@@ -64,7 +61,7 @@ class OnnxYoloDetector:
         self.session = ort.InferenceSession(str(self.path), sess_options=opts, providers=['CPUExecutionProvider'])
         self.input_name = self.session.get_inputs()[0].name
 
-    def detect(self, image_bgr: np.ndarray, conf_override: Optional[float] = None) -> List[Detection]:
+    def detect(self, image_bgr: np.ndarray) -> List[Detection]:
         """对 BGR 图像执行 Letterbox 预处理、ONNX 推理与按类别 NMS，返回 Detection 列表。"""
         h, w = image_bgr.shape[:2]
         scale = min(self.in_w / w, self.in_h / h)
@@ -87,14 +84,11 @@ class OnnxYoloDetector:
         cls_ids = np.argmax(scores, axis=1)
         confs = scores[np.arange(len(scores)), cls_ids]
 
-        if conf_override is not None:
-            keep = confs >= float(conf_override)
-        else:
-            per_cls = np.array(
-                [self.thresholds.get(self.names.get(int(c), ''), 0.5) for c in range(scores.shape[1])],
-                dtype=np.float32,
-            )
-            keep = confs >= per_cls[cls_ids]
+        per_cls = np.array(
+            [self.thresholds.get(self.names.get(int(c), ''), 0.5) for c in range(scores.shape[1])],
+            dtype=np.float32,
+        )
+        keep = confs >= per_cls[cls_ids]
 
         if not np.any(keep):
             return []

@@ -39,8 +39,6 @@ class StageRecord:
     last_seen_tick: int = 0
     absent_confirm: int = 0
     failures: int = 0
-    confidence: float = 0.0
-    observed_xyz: Optional[Tuple[float, float, float]] = None
     rechecked_empty: bool = False
 
 
@@ -50,7 +48,6 @@ class DoorRecord:
 
     door_id: str
     status: str = 'closed'          # 'closed' | 'open'
-    last_seen_tick: int = 0
 
 
 @dataclass
@@ -72,7 +69,6 @@ class TriggerRecord:
 
     trigger_id: str
     status: str = 'unknown'         # 'unknown' | 'on'
-    last_seen_tick: int = 0
     failures: int = 0
 
 
@@ -93,7 +89,6 @@ class WorldState:
         self.chapter = world.chapter
         self.difficulty = world.difficulty
         self.tick = 0
-        self.unlocated_ticks = 0
         self.last_squad_xyz: Optional[Tuple[float, float, float]] = None
 
         self.stages: Dict[int, StageRecord] = {
@@ -121,10 +116,7 @@ class WorldState:
         self.items: Dict[str, ItemRecord] = {
             it.id: ItemRecord(item_id=it.id) for it in world.items
         }
-        # 小地图检出但未能匹配到已知 StageSpawner 的兜底游离敌人（通常为空）
-        self.unmatched_enemies: Dict[str, Tuple[str, Tuple[float, float, float], int]] = {}
-        self.observed_stage_ids: Set[int] = set()
-        self.scouted_clusters: Set[int] = set()
+        self.scouted_stages: Set[int] = set()
         # 误触 EX 准备弹窗后记录的强化避让半径（stage_id -> radius），防止路线反复擦边弹窗
         self.ex_avoid_boost: Dict[int, float] = {}
 
@@ -135,11 +127,11 @@ class WorldState:
             else (world.stages[0].pos if world.stages else None)
         )
         if start_pos is not None:
-            self._tri_zones, self._zone_count = world.navmesh.compute_tri_zones(
+            self._tri_zones, _ = world.navmesh.compute_tri_zones(
                 start_pos, world.doors, world.triggers, world.portal_sets
             )
         else:
-            self._tri_zones, self._zone_count = {}, 1
+            self._tri_zones = {}
 
         self._trigger_zones: Dict[str, int] = {}
         for tr in world.triggers:
@@ -150,6 +142,11 @@ class WorldState:
                 ti = world.navmesh.locate_triangle(tr.pos)
                 self._trigger_zones[tr.id] = self._tri_zones.get(ti, 0)
         self._highest_squad_zone: int = 0
+
+    @property
+    def highest_squad_zone(self) -> int:
+        """返回小队已抵达过的最高拓扑分区编号。"""
+        return self._highest_squad_zone
 
     def squad_zone(self, squad_xyz: Sequence[float]) -> int:
         """按小队当前所处 NavMesh 三角面返回精确拓扑分区编号（隔墙/贴门绝不误判高分区）。"""
@@ -209,7 +206,7 @@ class WorldState:
                 child_rec.status = 'unknown'
                 child_rec.absent_confirm = 0
                 child_rec.rechecked_empty = False
-                self.scouted_clusters.discard(child_sid)
+                self.scouted_stages.discard(child_sid)
                 spawned.append(child_node.game_object)
         return spawned
 
@@ -237,29 +234,21 @@ class WorldState:
             spawned.extend(self._wake_children(pid, from_combat_clear=False))
         return spawned
 
-    def update(self, obs: FrameObservation) -> Dict[str, object]:
-        """并入单帧 3D 观测，返回本帧状态变更摘要供日志输出。
+    def update(self, obs: FrameObservation) -> None:
+        """并入单帧 3D 观测，更新关卡存活/清空状态与小队所在拓扑分区。
 
         光幕门与地面机关不再由 YOLO 视觉分类改写状态，避免个别视角/遮挡误判污染拓扑。
         """
         self.tick += 1
-        changes: Dict[str, object] = {}
         if not obs.accepted:
-            self.unlocated_ticks += 1
-            return {'skipped': 'localization'}
+            return
 
-        self.unlocated_ticks = 0
         if obs.squad_xyz is not None:
             self.last_squad_xyz = obs.squad_xyz
-            synced = self.sync_facilities_for_squad(obs.squad_xyz)
-            if synced:
-                changes['facilities_synced'] = synced
+            self.sync_facilities_for_squad(obs.squad_xyz)
 
         # 1. 更新小地图检出的存活敌人（阳性证据）
         seen_stage_ids: Set[int] = set()
-        added_enemies: List[str] = []
-        spawned_names: List[str] = []
-        refreshed = 0
         for enemy in obs.enemies:
             if enemy.stage_id is not None and enemy.stage_id in self.stages:
                 seen_stage_ids.add(enemy.stage_id)
@@ -268,49 +257,25 @@ class WorldState:
                 rec.status = 'alive'
                 rec.last_seen_tick = self.tick
                 rec.absent_confirm = 0
-                rec.confidence = enemy.confidence
-                rec.observed_xyz = enemy.world_xyz
-                self.observed_stage_ids.add(enemy.stage_id)
                 if not was_alive:
-                    added_enemies.append(enemy.stage_name or str(enemy.stage_id))
-                    spawned_names.extend(self._sync_ancestors_on_alive(enemy.stage_id))
-                else:
-                    refreshed += 1
-            else:
-                key = f'{enemy.kind}_{int(round(enemy.world_xyz[0] / 3.0))}_{int(round(enemy.world_xyz[2] / 3.0))}'
-                self.unmatched_enemies[key] = (enemy.kind, enemy.world_xyz, self.tick)
-
-        if added_enemies:
-            changes['enemies_added'] = added_enemies
-        if refreshed:
-            changes['enemies_refreshed'] = refreshed
+                    self._sync_ancestors_on_alive(enemy.stage_id)
 
         # 2. 更新落在小地图可靠视野内却未检出的已知关卡（dormant 跳过，unknown -> empty，alive/engaged -> cleared）
-        cleared_names: List[str] = []
         for sid in obs.visible_stage_ids:
-            self.observed_stage_ids.add(sid)
             if sid in seen_stage_ids:
                 continue
             rec = self.stages.get(sid)
             if rec is None or rec.status in ('dormant', 'cleared', 'empty'):
                 continue
-            node = self.world.stage_by_id[sid]
             needed = 1 if rec.status == 'engaged' else CLEAR_CONFIRM_FRAMES
             rec.absent_confirm += 1
             if rec.absent_confirm >= needed:
                 if rec.status in ('alive', 'engaged'):
                     rec.status = 'cleared'
-                    cleared_names.append(node.game_object)
-                    spawned_names.extend(self._wake_children(sid, from_combat_clear=True))
+                    self._wake_children(sid, from_combat_clear=True)
                 else:
                     rec.status = 'empty'
-                    spawned_names.extend(self._wake_children(sid, from_combat_clear=False))
-        if cleared_names:
-            changes['enemies_cleared'] = cleared_names
-        if spawned_names:
-            changes['stages_spawned'] = list(dict.fromkeys(spawned_names))
-
-        return changes
+                    self._wake_children(sid, from_combat_clear=False)
 
     def mark_stage_engaged(self, stage_id: int):
         """战斗触发或完成后标记该关卡已交战，重置阴性确认计数等待战后复核。"""
@@ -339,7 +304,6 @@ class WorldState:
         if rec is not None:
             rec.status = 'on'
             rec.failures = 0
-            rec.last_seen_tick = self.tick
         affected: List[str] = []
         for door_id in self.world.doors_by_trigger.get(trigger_id, ()):
             dobj = self.world.door_by_id.get(door_id)
@@ -361,7 +325,7 @@ class WorldState:
                     affected.append(f'{pobj.game_object}:active')
         for sid, srec in self.stages.items():
             if srec.status == 'unknown':
-                self.scouted_clusters.discard(sid)
+                self.scouted_stages.discard(sid)
         return affected
 
     def mark_door_closed(self, door_id: str) -> bool:
@@ -402,13 +366,8 @@ class WorldState:
         return True
 
     def mark_portal_stalled_flip(self, portal_set_id: str) -> bool:
-        """单向翻转电梯入口受阻自愈：若当前入口已闭合无法乘坐，翻转朝向避免死磕闭合底座。"""
-        pobj = self.world.portal_set_by_id.get(portal_set_id)
-        prec = self.portal_sets.get(portal_set_id)
-        if pobj is None or prec is None or pobj.portal_type != 1:
-            return False
-        prec.reversed = not prec.reversed
-        return True
+        """单向翻转电梯入口受阻自愈：复用方向翻转逻辑避免死磕闭合底座。"""
+        return self.mark_portal_used(portal_set_id)
 
     def mark_trigger_failed(self, trigger_id: str):
         rec = self.triggers.get(trigger_id)
@@ -452,14 +411,6 @@ class WorldState:
             self.effective_portal_pair(self.world.portal_set_by_id[pid])
             for pid, rec in self.portal_sets.items()
             if rec.status == 'active'
-        ]
-
-    def locked_portal_sets(self) -> List[PortalPair]:
-        """返回当前绑定机关尚未激活的电梯/传送门列表（按当前有效方向输出）。"""
-        return [
-            self.effective_portal_pair(self.world.portal_set_by_id[pid])
-            for pid, rec in self.portal_sets.items()
-            if rec.status == 'locked'
         ]
 
     def alive_combat_stages(self) -> List[StageNode]:
@@ -571,7 +522,7 @@ class WorldState:
                 rec.status = 'unknown'
                 rec.absent_confirm = 0
                 rec.rechecked_empty = True
-                self.scouted_clusters.discard(st.stage_id)
+                self.scouted_stages.discard(st.stage_id)
             return batch
 
         max_cleared_order = -1
@@ -597,7 +548,7 @@ class WorldState:
             rec.status = 'unknown'
             rec.absent_confirm = 0
             rec.rechecked_empty = True
-            self.scouted_clusters.discard(st.stage_id)
+            self.scouted_stages.discard(st.stage_id)
         return empty_after
 
     def summary_text(self) -> str:

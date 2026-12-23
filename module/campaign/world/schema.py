@@ -249,9 +249,7 @@ class ChapterWorld:
     stage_by_id: Dict[int, StageNode] = field(init=False, repr=False)
     door_by_id: Dict[str, DoorObj] = field(init=False, repr=False)
     trigger_by_id: Dict[str, TriggerObj] = field(init=False, repr=False)
-    portal_by_id: Dict[str, PortalObj] = field(init=False, repr=False)
     portal_set_by_id: Dict[str, PortalPair] = field(init=False, repr=False)
-    item_by_id: Dict[str, ItemObj] = field(init=False, repr=False)
     doors_by_trigger: Dict[str, Tuple[str, ...]] = field(init=False, repr=False)
     portals_by_trigger: Dict[str, Tuple[str, ...]] = field(init=False, repr=False)
     spawns_by_stage: Dict[int, Tuple[int, ...]] = field(init=False, repr=False)
@@ -262,9 +260,7 @@ class ChapterWorld:
         self.stage_by_id = {item.stage_id: item for item in self.stages}
         self.door_by_id = {item.id: item for item in self.doors}
         self.trigger_by_id = {item.id: item for item in self.triggers}
-        self.portal_by_id = {item.id: item for item in self.portals}
         self.portal_set_by_id = {item.id: item for item in self.portal_sets}
-        self.item_by_id = {item.id: item for item in self.items}
         mapping: Dict[str, List[str]] = {}
         for door in self.doors:
             for tid in door.bind_trigger_ids:
@@ -290,15 +286,3 @@ class ChapterWorld:
 
             self._navmesh = NavMesh(self.triangles)
         return self._navmesh
-
-    def match_stage(self, world_xyz, max_dist: float = 4.5, *, combat_only: bool = False) -> Optional[Tuple[StageNode, float]]:
-        """按 3D 欧氏距离查找最近的关卡节点；超出 max_dist 返回 None。"""
-        p = np.asarray(world_xyz, dtype=np.float64)
-        best_node, best_dist = None, float(max_dist)
-        for node in self.stages:
-            if combat_only and not node.is_combat:
-                continue
-            dist = float(np.linalg.norm(p - np.asarray(node.pos, dtype=np.float64)))
-            if dist <= best_dist:
-                best_node, best_dist = node, dist
-        return (best_node, best_dist) if best_node is not None else None

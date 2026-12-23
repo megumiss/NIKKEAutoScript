@@ -5,7 +5,7 @@ import numpy as np
 GOAL_REASONS = {
     'reachable_main_enemy': '可达存活主线/普通敌人中路径最优',
     'reachable_boss': '所有普通敌人已清，前往关底 Boss',
-    'opportunistic_nearby_trigger': '身旁发现未开启解封机关，顺路优先踩下',
+    'unlock_blocked_facility': '踩下绑定机关解除挡路设施',
     'route_scheduled_trigger': '按静态推算路线先踩解封机关，避免绕回头路',
     'route_unlock_blocked_zone': '按静态推算路线踩机关解封后续主线分区',
     'scout_unobserved_stage': '展开小地图定点核验未观测战斗关卡',

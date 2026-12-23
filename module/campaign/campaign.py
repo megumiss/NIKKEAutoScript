@@ -15,7 +15,11 @@ from module.campaign.scene_session import CampaignSceneSession
 from module.campaign.session import CampaignSession, build_webui_snapshot, describe_observation
 from module.campaign.timing import Stopwatch
 from module.campaign.vision.chapter import CLIENT_SIZE, chapter_identity
-from module.campaign.vision.frame import EXPANDED_ROI, minimap_state as detect_minimap_state
+from module.campaign.vision.frame import (
+    EXPANDED_ROI,
+    minimap_closed as is_minimap_closed,
+    minimap_state as detect_minimap_state,
+)
 from module.campaign.vision.observer import CampaignObserver
 from module.campaign.window import WindowChanged
 from module.campaign.world.catalog import DEFAULT_CAMPAIGN_DATA_ROOT, load_chapter_world, verify_package
@@ -116,25 +120,23 @@ class Campaign(ModuleBase):
                 return False
             wait(min(0.2, rem))
 
-    def reopen_minimap_if_closed(self, image=None, check=None, pause=None, input_sent=None):
+    def reopen_minimap_if_closed(self, image=None, check=None, pause=None):
         """小地图处于关闭态时点击左上角水滴箭头重开。"""
         if image is None:
             image = cv2.cvtColor(self.device.image, cv2.COLOR_RGB2BGR)
-        if not self.observer.minimap_closed(image):
+        if not is_minimap_closed(image):
             return False
         if check is not None:
             check()
         logger.warning('检测到小地图已被关闭，点击左上角箭头重新打开。')
         self.device.click_xy(*MINIMAP_TOGGLE_POSITION)
-        if input_sent is not None:
-            input_sent(MINIMAP_TOGGLE_POSITION)
         return self._wait_minimap_state(
-            lambda img: not self.observer.minimap_closed(img),
+            lambda img: not is_minimap_closed(img),
             check=check,
             pause=pause,
         )
 
-    def expand_minimap(self, check=None, pause=None, input_sent=None):
+    def expand_minimap(self, check=None, pause=None):
         """最多尝试三次将小地图展开，未知状态禁止点击。"""
         for attempt in range(3):
             if check is not None:
@@ -147,8 +149,6 @@ class Campaign(ModuleBase):
             if attempt:
                 logger.warning(f'展开大地图未生效，重试（第 {attempt + 1} 次）。')
             self.device.click_xy(*MINIMAP_TOGGLE_POSITION)
-            if input_sent is not None:
-                input_sent(MINIMAP_TOGGLE_POSITION)
             if self._wait_minimap_state(
                 lambda img: detect_minimap_state(img) == 'expanded',
                 check=check,
@@ -157,7 +157,7 @@ class Campaign(ModuleBase):
                 return True
         return self.minimap_state() == 'expanded'
 
-    def collapse_minimap(self, check=None, pause=None, input_sent=None):
+    def collapse_minimap(self, check=None, pause=None):
         """将展开的大地图收起回紧凑形态。"""
         for _ in range(2):
             if check is not None:
@@ -168,8 +168,6 @@ class Campaign(ModuleBase):
             if state != 'expanded':
                 raise RuntimeError('小地图状态未知，禁止点击收起控件。')
             self.device.click_xy(*MINIMAP_COLLAPSE_POSITION)
-            if input_sent is not None:
-                input_sent(MINIMAP_COLLAPSE_POSITION)
             if self._wait_minimap_state(
                 lambda img: detect_minimap_state(img) == 'compact',
                 check=check,
@@ -177,6 +175,21 @@ class Campaign(ModuleBase):
             ):
                 return True
         return self.minimap_state() == 'compact'
+
+    def _observe_confirmed_chapter(self, identity, image, captured_at: float):
+        """确认章节身份后重开被关小地图、执行首帧 3D 观测并推送 WebUI 初始快照。"""
+        self.current_chapter, self.current_difficulty = identity
+        if self.reopen_minimap_if_closed(image):
+            image = cv2.cvtColor(self.device.image, cv2.COLOR_RGB2BGR)
+            captured_at = time.time()
+        obs = self.observer.observe(image, identity, captured_at, use_warm_start=False, encode_panel=True)
+        self.last_observation = obs
+        world = load_chapter_world(identity[0], identity[1])
+        publish_preview_frame(
+            self.device.image, interval=0, source=build_webui_snapshot(world, obs)
+        )
+        logger.info(f'章节首帧观测：{describe_observation(obs)}')
+        return self.current_chapter
 
     def detect_current_chapter(self, confirmed_identity=None, confirmed_image=None):
         """确认当前章节与 NORMAL/HARD 难度并执行首帧 3D 观测。
@@ -189,22 +202,8 @@ class Campaign(ModuleBase):
             and confirmed_identity[1] in ('normal', 'hard')
             and confirmed_image is not None
         ):
-            identity = confirmed_identity
-            image = confirmed_image
-            captured_at = time.time()
-            self.current_chapter, self.current_difficulty = identity
-            logger.info(f'复用场景接管确认章节：{identity[1].upper()} 第 {identity[0]} 章')
-            if self.reopen_minimap_if_closed(image):
-                image = cv2.cvtColor(self.device.image, cv2.COLOR_RGB2BGR)
-                captured_at = time.time()
-            obs = self.observer.observe(image, identity, captured_at, use_warm_start=False, encode_panel=True)
-            self.last_observation = obs
-            world = load_chapter_world(identity[0], identity[1])
-            publish_preview_frame(
-                self.device.image, interval=0, source=build_webui_snapshot(world, obs)
-            )
-            logger.info(f'章节首帧观测：{describe_observation(obs)}')
-            return self.current_chapter
+            logger.info(f'复用场景接管确认章节：{confirmed_identity[1].upper()} 第 {confirmed_identity[0]} 章')
+            return self._observe_confirmed_chapter(confirmed_identity, confirmed_image, time.time())
 
         logger.hr('确认主线章节与难度', level=2)
         self.current_chapter = self.current_difficulty = None
@@ -239,19 +238,8 @@ class Campaign(ModuleBase):
                     stable += 1
                 previous = identity
                 if stable >= 3:
-                    self.current_chapter, self.current_difficulty = identity
                     logger.info(f'已确认当前主线章节：{identity[1].upper()} 第 {identity[0]} 章')
-                    if self.reopen_minimap_if_closed(image):
-                        image = cv2.cvtColor(self.device.image, cv2.COLOR_RGB2BGR)
-                        captured_at = time.time()
-                    obs = self.observer.observe(image, identity, captured_at, use_warm_start=False, encode_panel=True)
-                    self.last_observation = obs
-                    world = load_chapter_world(identity[0], identity[1])
-                    publish_preview_frame(
-                        self.device.image, interval=0, source=build_webui_snapshot(world, obs)
-                    )
-                    logger.info(f'章节首帧观测：{describe_observation(obs)}')
-                    return self.current_chapter
+                    return self._observe_confirmed_chapter(identity, image, captured_at)
             self.device.sleep(MAIN_STORY_PAGE_INTERVAL)
 
     def run(self):

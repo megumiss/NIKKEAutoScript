@@ -4,9 +4,9 @@ import { t } from '../i18n'
 import CampaignMarker from './CampaignMarker.vue'
 
 export type Point = [number, number]
-export type Enemy = { kind: 'normal' | 'ex' | 'boss'; position: Point; confidence: number }
-export type RememberedEnemy = { id: string; kind: 'normal' | 'ex' | 'boss' | null; position: Point; status: 'pending' | 'engaged' | 'unreachable'; confirmed?: boolean; visible?: boolean }
-export type Block = { id: string; kind?: string; point: Point; segment: [Point, Point]; status?: 'active' | 'stale' }
+export type Enemy = { kind: 'normal' | 'ex' | 'boss'; position: Point }
+export type RememberedEnemy = { id: string; kind: 'normal' | 'ex' | 'boss' | null; position: Point; status: 'pending' | 'engaged'; visible?: boolean }
+export type Block = { id: string; point: Point; segment: [Point, Point] }
 export type RouteSegmentData = { kind: 'walk' | 'portal'; points: Point[]; portal_id?: string }
 export type RoutePath = { target_id: string; points: Point[]; segments?: RouteSegmentData[]; distance: number; uses_portal?: boolean }
 export type PlannedRoutes = { execution?: RoutePath; destination?: RoutePath }
@@ -23,10 +23,10 @@ export type ChapterRouteStep = {
 }
 export type ChapterRouteData = { zone_count: number; steps: ChapterRouteStep[] }
 export type Goal = { kind: string; id: string; position: Point; reason_text?: string; enemy_kind?: 'normal' | 'boss' | null }
-export type AnnotatedPoint = { id: string; label: string; category: 'ground_mechanism' | 'ground_elevator'; position: Point }
+export type FacilityPoint = { id: string; label: string; category: 'ground_mechanism' | 'ground_elevator'; position: Point }
 export type ElevatorTransfer = { id: string; entry: Point; exit: Point; directed: boolean; status?: 'active' | 'locked' }
-export type MechanismState = 'on' | 'off' | 'unknown'
-export type MapAnnotations = { points: AnnotatedPoint[]; transfers: ElevatorTransfer[] }
+export type MechanismState = 'on' | 'unknown'
+export type ChapterFacilities = { points: FacilityPoint[]; transfers: ElevatorTransfer[] }
 
 type Chevron = { x: number; y: number; angle: number }
 type RenderedWalkSegment = {
@@ -55,13 +55,12 @@ type RenderedRoute = {
 const props = withDefaults(defineProps<{
   image: string; size: Point; squad?: Point | null; enemies: Enemy[]
   remembered?: RememberedEnemy[]
-  confirmationAware?: boolean
   blocks?: Block[]
   goal?: Goal | null
   routeGoal?: Goal | null
   routes?: PlannedRoutes
   chapterRoute?: ChapterRouteData | null
-  annotations?: MapAnnotations | null
+  facilities?: ChapterFacilities | null
   mechanismStates?: Record<string, MechanismState>
   interactive?: boolean
   label: string
@@ -72,7 +71,7 @@ const props = withDefaults(defineProps<{
   routeGoal: null,
   routes: () => ({}),
   chapterRoute: null,
-  annotations: null,
+  facilities: null,
   mechanismStates: () => ({}),
   interactive: false,
 })
@@ -382,7 +381,7 @@ const renderedRoutes = computed<RenderedRoute[]>(() => {
 
   return (['destination', 'execution'] as const).flatMap((kind): RenderedRoute[] => {
     const route = props.routes[kind]
-    const target = kind === 'execution' ? props.goal : props.routeGoal
+    const target = kind === 'execution' ? props.goal : (props.routeGoal ?? props.goal)
     if (!route || !target || route.target_id !== target.id) return []
     const rawSegs = normalizeSegments(route)
     if (!rawSegs.length) return []
@@ -468,13 +467,13 @@ const activeRouteHud = computed(() => {
   return null
 })
 
-const statusLabels: Record<RememberedEnemy['status'], string> = { pending: '待处理', engaged: '已交战', unreachable: '暂时走不到' }
+const statusLabels: Record<RememberedEnemy['status'], string> = { pending: '待处理', engaged: '已交战' }
 
-/** 按后端 3D 真值状态展示已确认敌人；小地图面板无 memory 时直接展示当前帧检测。 */
+/** 按后端 3D 真值状态展示存活/交战敌人；小地图面板无 memory 时直接展示当前帧检测。 */
 const enemyMarkers = computed(() => {
   if (props.remembered.length) {
-    return props.remembered.filter(enemy => enemy.confirmed !== false).map(enemy => ({
-      ...enemy, visible: enemy.visible ?? false, confidence: null as number | null,
+    return props.remembered.map(enemy => ({
+      ...enemy, visible: enemy.visible ?? false,
     }))
   }
   return props.enemies.map((enemy, index) => ({
@@ -482,12 +481,9 @@ const enemyMarkers = computed(() => {
   }))
 })
 
-/** 历史位置仅用线索圆点展示，不与已确认敌人共享三角形标记。 */
-const enemyHints = computed(() => props.remembered.filter(enemy => enemy.confirmed === false))
-
-/** 已完成的机关状态由调用方归一为 on；没有状态证据时明确显示未知，不使用绿色已开启外观。 */
-function mechanismState(point: AnnotatedPoint) { return props.mechanismStates[point.id] ?? 'unknown' }
-const mechanismLabels: Record<MechanismState, string> = { on: '已开启', off: '未开启', unknown: '未检测到状态' }
+/** 已触发的机关状态由后端真值归一为 on；未观测到触发证据时保持 unknown。 */
+function mechanismState(point: FacilityPoint): MechanismState { return props.mechanismStates[point.id] ?? 'unknown' }
+const mechanismLabels: Record<MechanismState, string> = { on: '已开启', unknown: '未检测到状态' }
 
 /** 展示实际敌人类型；Boss 和 EX 不映射成普通敌人。 */
 function enemyLabel(kind: Enemy['kind'] | null) {
@@ -542,7 +538,7 @@ function transferAngle(transfer: ElevatorTransfer) {
       </g>
 
       <!-- 2. 电梯/传送门设施拓扑连线（区分可用与未通电锁定态，箭头居中对齐） -->
-      <g v-for="transfer in annotations?.transfers ?? []" :key="transfer.id" class="elevator-transfer" :class="transfer.status ?? 'active'">
+      <g v-for="transfer in facilities?.transfers ?? []" :key="transfer.id" class="elevator-transfer" :class="transfer.status ?? 'active'">
         <line :x1="transfer.entry[0]" :y1="transfer.entry[1]" :x2="transfer.exit[0]" :y2="transfer.exit[1]" vector-effect="non-scaling-stroke" />
         <g :transform="`translate(${((transfer.entry[0] + transfer.exit[0]) / 2).toFixed(1)} ${((transfer.entry[1] + transfer.exit[1]) / 2).toFixed(1)}) rotate(${transferAngle(transfer).toFixed(1)})`">
           <path
@@ -617,26 +613,21 @@ function transferAngle(transfer: ElevatorTransfer) {
       </g>
 
       <!-- 4. 设施标记、封锁光幕、敌人、目标与小队 -->
-      <g v-for="point in annotations?.points ?? []" :key="point.id" :transform="`translate(${point.position.join(' ')})`" :class="['annotation', point.category, mechanismState(point)]">
+      <g v-for="point in facilities?.points ?? []" :key="point.id" :transform="`translate(${point.position.join(' ')})`" :class="['facility', point.category, mechanismState(point)]">
         <CampaignMarker :kind="point.category === 'ground_mechanism' ? 'mechanism' : 'elevator'" :state="mechanismState(point)" :size="marker * 2.6" :x="-marker * 1.3" :y="-marker * 1.3" />
-        <title>{{ t('已标注') }} · {{ point.category === 'ground_mechanism' ? t('地面机关') : t('电梯') }} · {{ point.label || point.id }}<template v-if="point.category === 'ground_mechanism'"> · {{ t(mechanismLabels[mechanismState(point)]) }}</template> · {{ point.position.join(', ') }}</title>
+        <title>{{ point.category === 'ground_mechanism' ? t('地面机关') : t('电梯') }} · {{ point.label || point.id }}<template v-if="point.category === 'ground_mechanism'"> · {{ t(mechanismLabels[mechanismState(point)]) }}</template> · {{ point.position.join(', ') }}</title>
       </g>
 
-      <g v-for="block in blocks" :key="block.id" :class="['block', block.status]">
+      <g v-for="block in blocks" :key="block.id" class="block">
         <line class="block-outline" :x1="block.segment[0][0]" :y1="block.segment[0][1]" :x2="block.segment[1][0]" :y2="block.segment[1][1]" vector-effect="non-scaling-stroke" />
         <line :x1="block.segment[0][0]" :y1="block.segment[0][1]" :x2="block.segment[1][0]" :y2="block.segment[1][1]" vector-effect="non-scaling-stroke" />
         <rect v-for="(end, index) in block.segment" :key="index" :x="end[0] - marker * .35" :y="end[1] - marker * .35" :width="marker * .7" :height="marker * .7" :rx="marker * .1" vector-effect="non-scaling-stroke" />
-        <title>{{ t('道路封锁') }} · {{ block.point.join(', ') }}<template v-if="block.status === 'stale'"> · {{ t('待复核') }}</template></title>
+        <title>{{ t('道路封锁') }} · {{ block.point.join(', ') }}</title>
       </g>
 
       <g v-for="enemy in enemyMarkers" :key="enemy.id" :transform="`translate(${enemy.position.join(' ')})`" :class="['enemy-marker', enemy.kind, enemy.status, { visible: enemy.visible }]">
         <CampaignMarker :kind="enemy.kind === 'boss' ? 'boss' : enemy.kind === 'ex' ? 'ex' : 'enemy'" :state="enemy.status === 'pending' ? enemy.visible ? 'visible' : 'remembered' : enemy.status" :size="marker * (enemy.kind === 'boss' ? 3.2 : 2.5)" :x="-marker * (enemy.kind === 'boss' ? 1.6 : 1.25)" :y="-marker * (enemy.kind === 'boss' ? 1.6 : 1.25)" />
         <title>{{ enemy.visible ? t('当前可见') : t('本轮确认的敌人') }} · {{ enemyLabel(enemy.kind) }} · {{ enemy.id }} · {{ t(statusLabels[enemy.status]) }} · {{ enemy.position.join(', ') }}</title>
-      </g>
-
-      <g v-for="hint in enemyHints" :key="`hint-${hint.id}`" :transform="`translate(${hint.position.join(' ')})`" class="enemy-hint">
-        <CampaignMarker kind="hint" :size="marker * 1.4" :x="-marker * .7" :y="-marker * .7" />
-        <title>{{ t('历史敌人线索') }} · {{ enemyLabel(hint.kind) }} · {{ hint.position.join(', ') }} · {{ t('需重新观察，不直接执行') }}</title>
       </g>
 
       <g v-if="showDistinctRouteGoal && routeGoal" class="route-goal" :transform="`translate(${routeGoal.position.join(' ')})`">
@@ -739,8 +730,6 @@ function transferAngle(transfer: ElevatorTransfer) {
 .block line { stroke:#ff718e; stroke-width:4px; stroke-linecap:round; }
 .block line.block-outline { stroke:#101b27; stroke-width:7px; }
 .block rect { fill:#1e2c39; stroke:#ff718e; stroke-width:1.5px; }
-.block.stale line:not(.block-outline) { stroke:#a6b5c4; stroke-dasharray:5 4; }
-.block.stale rect { stroke:#a6b5c4; }
 
 .elevator-transfer { fill:none; stroke:#64e5ff; stroke-width:1.5px; opacity:.72; }
 .elevator-transfer line { stroke-dasharray:5 4; }

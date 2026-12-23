@@ -4,7 +4,7 @@ from typing import Optional
 
 import numpy as np
 
-from module.campaign.navigation.camera_pan import CameraPan, FIELD_SAFE_BOUNDS, inside_bounds
+from module.campaign.navigation.camera_pan import FIELD_SAFE_BOUNDS, inside_bounds
 from module.campaign.navigation.navigator import Navigator
 from module.campaign.noncombat import SceneRequired
 from module.campaign.planning.planner import PlannedAction
@@ -16,14 +16,35 @@ MAX_BATTLE_RETRIES = 2
 # 踩机关步行到位与最终 3D 确认半径（世界单位）：不依赖 YOLO 猜 off/on，纯以小队 3D 坐标踩中为准
 TRIGGER_ARRIVAL_TOL = 1.5
 TRIGGER_CONFIRM_RADIUS = 1.8
-# 单次展开小地图连扫最多连续核验的未观测目标集群数与总拖拽步数
-MAX_SCOUT_CLUSTERS = 5
+# 单次展开小地图连扫最多连续核验的未观测目标数与总拖拽步数
+MAX_SCOUT_STAGES = 5
 MAX_SCOUT_TOTAL_PANS = 10
-MAX_SCOUT_PANS_PER_CLUSTER = 4
+MAX_SCOUT_PANS_PER_STAGE = 4
 
 
 class BattleFailed(RuntimeError):
     """连续战败达到重试上限，立即停止交人工处理（不触发主页重启）。"""
+
+
+def finish_battle_takeover(
+    session,
+    *,
+    fail_message: str,
+    stage_id: Optional[int] = None,
+    stage_label: str = '',
+) -> FrameObservation:
+    """接管战斗弹窗至结算并重定位野外，可选更新关卡已清与唤醒后续波次。"""
+    if stage_id is not None:
+        session.state.mark_stage_engaged(stage_id)
+    won = session.run_battle_loop(max_retries=MAX_BATTLE_RETRIES)
+    if not won:
+        raise BattleFailed(fail_message)
+    if stage_id is not None:
+        spawned = session.state.mark_stage_cleared(stage_id)
+        if spawned:
+            logger.info(f'关卡 {stage_label} 已清，唤醒后续波次 {len(spawned)} 个：{", ".join(spawned[:6])}')
+    session.observer.reset_tracking()
+    return session.relocalize_after_transition()
 
 
 def engage_enemy(session, navigator: Navigator, action: PlannedAction, obs: FrameObservation) -> FrameObservation:
@@ -39,33 +60,32 @@ def engage_enemy(session, navigator: Navigator, action: PlannedAction, obs: Fram
     cur_obs = outcome.observation or obs
 
     if outcome.status == 'triggered_battle' or session.battle_popup_visible(session.capture_field()):
-        session.state.mark_stage_engaged(action.stage_id)
-        won = session.run_battle_loop(max_retries=MAX_BATTLE_RETRIES)
-        if not won:
-            raise BattleFailed(f'关卡 {action.label}（{action.stage_id}）战败达到上限，停止自动推图。')
-        spawned = session.state.mark_stage_cleared(action.stage_id)
-        if spawned:
-            logger.info(f'关卡 {action.label} 已清，唤醒后续波次 {len(spawned)} 个：{", ".join(spawned[:6])}')
-        session.observer.reset_tracking()
-        return session.relocalize_after_transition()
+        return finish_battle_takeover(
+            session,
+            stage_id=action.stage_id,
+            stage_label=action.label,
+            fail_message=f'关卡 {action.label}（{action.stage_id}）战败达到上限，停止自动推图。',
+        )
 
     if outcome.status == 'arrived' and cur_obs.field_camera is not None and action.target_xyz is not None:
         # 已走到附近但未自动弹战斗窗时，先确保落点在安全点击区内再补点一次敌人 3D 坐标
-        click_uv, cur_obs = navigator._bring_into_view(action.target_xyz, cur_obs)
+        click_uv, cur_obs = navigator.bring_into_view(action.target_xyz, cur_obs)
         if click_uv is not None:
             session.click_client(click_uv[0], click_uv[1])
             session.pause(1.2)
             field = session.capture_field()
             if session.battle_popup_visible(field):
+                return finish_battle_takeover(
+                    session,
+                    stage_id=action.stage_id,
+                    stage_label=action.label,
+                    fail_message=f'关卡 {action.label}（{action.stage_id}）战败达到上限，停止自动推图。',
+                )
+            try:
+                session.raise_if_nonfield(field)
+            except SceneRequired:
                 session.state.mark_stage_engaged(action.stage_id)
-                won = session.run_battle_loop(max_retries=MAX_BATTLE_RETRIES)
-                if not won:
-                    raise BattleFailed(f'关卡 {action.label}（{action.stage_id}）战败达到上限。')
-                spawned = session.state.mark_stage_cleared(action.stage_id)
-                if spawned:
-                    logger.info(f'关卡 {action.label} 已清，唤醒后续波次 {len(spawned)} 个：{", ".join(spawned[:6])}')
-                session.observer.reset_tracking()
-                return session.relocalize_after_transition()
+                raise
 
     if outcome.status != 'blocked':
         session.state.mark_stage_failed(action.stage_id)
@@ -92,11 +112,10 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
 
     # 踩机关途中若撞到拦路小怪触发战斗，先正常打完，不误判机关失败也不提前标已踩
     if outcome.status == 'triggered_battle' or session.battle_popup_visible(session.capture_field()):
-        won = session.run_battle_loop(max_retries=MAX_BATTLE_RETRIES)
-        if not won:
-            raise BattleFailed(f'前往机关 {action.label} 途中遇敌战败达到上限，停止自动推图。')
-        session.observer.reset_tracking()
-        return session.relocalize_after_transition()
+        return finish_battle_takeover(
+            session,
+            fail_message=f'前往机关 {action.label} 途中遇敌战败达到上限，停止自动推图。',
+        )
 
     trig_arr = np.asarray(action.target_xyz, dtype=np.float64)
     dist = (
@@ -108,21 +127,20 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
     if outcome.status != 'blocked' and TRIGGER_CONFIRM_RADIUS < dist <= 5.5:
         click_uv = _observed_trigger_click(action.target_id, cur_obs)
         if click_uv is None:
-            click_uv, cur_obs = navigator._bring_into_view(action.target_xyz, cur_obs)
+            click_uv, cur_obs = navigator.bring_into_view(action.target_xyz, cur_obs)
         if click_uv is not None:
             logger.info(f'机关 {action.label} 距中心 {dist:.1f}，补点精准落点 ({click_uv[0]:.0f}, {click_uv[1]:.0f}) 踩实。')
             session.click_client(click_uv[0], click_uv[1])
-            wait_state, new_obs = navigator._wait_settled(
+            wait_state, new_obs = navigator.wait_settled(
                 expected_root=cur_obs.localization.root_xyz if cur_obs.localization else None,
                 timeout=4.5,
                 stop_on_battle=True,
             )
             if wait_state == 'triggered_battle':
-                won = session.run_battle_loop(max_retries=MAX_BATTLE_RETRIES)
-                if not won:
-                    raise BattleFailed(f'补踩机关 {action.label} 时遇敌战败达到上限，停止自动推图。')
-                session.observer.reset_tracking()
-                return session.relocalize_after_transition()
+                return finish_battle_takeover(
+                    session,
+                    fail_message=f'补踩机关 {action.label} 时遇敌战败达到上限，停止自动推图。',
+                )
             if new_obs is not None and new_obs.accepted and new_obs.squad_xyz is not None:
                 cur_obs = new_obs
                 dist = float(np.linalg.norm(np.asarray(cur_obs.squad_xyz, dtype=np.float64) - trig_arr))
@@ -208,7 +226,7 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
         if obs.squad_xyz is not None
         else (session.state.last_squad_xyz or action.target_xyz)
     )
-    pan = CameraPan(session.observer.field_cam, session.observer.mm_cam)
+    pan = session.navigator.pan
     session.win.reset_minimap(expanded=True, reset=True)
     session.observer.reset_tracking()
 
@@ -217,20 +235,20 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
     cur_xyz = action.target_xyz
     visited_ids = set()
     total_pans = 0
-    clusters_done = 0
+    stages_done = 0
     first_obs = True
 
     try:
-        while clusters_done < MAX_SCOUT_CLUSTERS and total_pans <= MAX_SCOUT_TOTAL_PANS:
+        while stages_done < MAX_SCOUT_STAGES:
             logger.info(
-                f'展开连扫第 {clusters_done + 1} 站：目标 {cur_label}'
+                f'展开连扫第 {stages_done + 1} 站：目标 {cur_label}'
                 f'（3D {np.round(cur_xyz, 1).tolist()}）'
             )
-            cluster_pans = 0
+            stage_pans = 0
             covered = False
             last_root = None
 
-            while cluster_pans <= MAX_SCOUT_PANS_PER_CLUSTER and total_pans <= MAX_SCOUT_TOTAL_PANS:
+            while stage_pans <= MAX_SCOUT_PANS_PER_STAGE:
                 field = session.capture_field()
                 exp_obs = session.observe(field, use_warm_start=(not first_obs))
                 first_obs = False
@@ -250,7 +268,7 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
 
                 dist_xz = float(np.hypot(last_root[0] - cur_xyz[0], last_root[2] - cur_xyz[2]))
                 if (cur_stage_id is not None and cur_stage_id in exp_obs.visible_stage_ids) or dist_xz <= 12.0:
-                    logger.info(f'展开连扫已覆盖 {cur_label}（本站拖拽 {cluster_pans} 次），补采一帧复核阴性状态。')
+                    logger.info(f'展开连扫已覆盖 {cur_label}（本站拖拽 {stage_pans} 次），补采一帧复核阴性状态。')
                     session.pause(0.35)
                     confirm_obs = session.observe(session.capture_field(), use_warm_start=True)
                     if confirm_obs.accepted:
@@ -258,22 +276,27 @@ def scout_target(session, action: PlannedAction, obs: FrameObservation) -> Frame
                     covered = True
                     break
 
-                if cluster_pans >= MAX_SCOUT_PANS_PER_CLUSTER or total_pans >= MAX_SCOUT_TOTAL_PANS:
+                if stage_pans >= MAX_SCOUT_PANS_PER_STAGE or total_pans >= MAX_SCOUT_TOTAL_PANS:
                     break
                 p1, p2 = pan.compute_expanded_pan(last_root, cur_xyz)
                 session.drag_client(p1, p2, speed=1.2)
                 session.pause(0.55)
-                cluster_pans += 1
+                stage_pans += 1
                 total_pans += 1
 
-            # 仅在真正覆盖目标后才写入 scouted_clusters，避免定位失败导致跳过侦察
+            # 仅在真正覆盖目标后才写入 scouted_stages，避免定位失败导致跳过侦察
             if cur_stage_id is not None and covered:
-                session.state.scouted_clusters.add(cur_stage_id)
+                session.state.scouted_stages.add(cur_stage_id)
             if cur_stage_id is not None:
                 visited_ids.add(cur_stage_id)
-            clusters_done += 1
+            stages_done += 1
 
-            if _reachable_combat_stages(session, squad_xyz) or not covered or last_root is None:
+            if (
+                _has_route_ready_combat_target(session, squad_xyz, cur_stage_id) > 0
+                or not covered
+                or last_root is None
+                or total_pans >= MAX_SCOUT_TOTAL_PANS
+            ):
                 break
 
             next_target = choose_scout_target(

@@ -109,12 +109,6 @@ def load_chapter_triangles(chapter: int, root: Path = DEFAULT_CAMPAIGN_DATA_ROOT
     return archive[key]
 
 
-def available_chapters(root: Path = DEFAULT_CAMPAIGN_DATA_ROOT) -> List[int]:
-    """返回本地数据包内可用的全部章节号升序列表。"""
-    manifest = load_manifest(Path(root))
-    return sorted(int(item['chapter']) for item in manifest.get('chapters', []))
-
-
 @lru_cache(maxsize=4)
 def _load_routes_archive(root: Path = DEFAULT_CAMPAIGN_DATA_ROOT) -> Optional[dict]:
     """加载并缓存静态推图路线文件 routes.json；缺失时返回 None 降级为无预设路线模式。"""
@@ -276,7 +270,7 @@ def load_chapter_world(
             game_object=str(t['game_object']),
             position_id=str(t['position_id']),
             pos=tuple(float(v) for v in t['pos']),
-            switch_type=int(t.get('switch_type', t.get('trigger_type', 0))),
+            switch_type=int(t.get('switch_type', 0)),
             repeatable=bool(t.get('repeatable', False)),
         )
         for t in diff_data.get('triggers', [])

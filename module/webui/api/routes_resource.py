@@ -6,16 +6,7 @@ import json
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from module.webui.api.deps import InstanceNotFound, validate_instance
 from module.webui.resource import resource_manager
-
-
-def _repository(request: Request):
-    """读取部署配置中的资源仓库地址；兼容带实例名路径时校验实例存在。"""
-    name = request.path_params.get('name')
-    if name:
-        validate_instance(name)
-    return resource_manager.configured_repository()
 
 
 async def _read_json_body(request: Request) -> dict:
@@ -36,10 +27,7 @@ async def status(request: Request):
     """查询扩展资源的本地安装状态、远端版本与后台同步进度。"""
     # check=0 只读本地与缓存的远端信息，供同步过程中的轮询使用，避免每次都访问远端。
     check = request.query_params.get('check', '1') != '0'
-    try:
-        repository = _repository(request)
-    except InstanceNotFound as exc:
-        return JSONResponse({'error': str(exc)}, status_code=404)
+    repository = resource_manager.configured_repository()
     result = await asyncio.to_thread(resource_manager.status, check, repository)
     return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
@@ -52,11 +40,9 @@ async def sync(request: Request):
     - mode: 'add'（默认，在已装模块基础上追加）或 'set'（精确同步给定集合）
     - repository: 本次同时保存并使用的全局资源仓库地址
     """
+    repository = resource_manager.configured_repository()
     try:
-        repository = _repository(request)
         body = await _read_json_body(request)
-    except InstanceNotFound as exc:
-        return JSONResponse({'error': str(exc)}, status_code=404)
     except ValueError as exc:
         return JSONResponse({'status': 'error', 'message': str(exc)}, status_code=400)
 

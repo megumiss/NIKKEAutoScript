@@ -20,11 +20,9 @@ FRONTIER_ANCHOR_RADIUS = 16.0
 class ScoutTarget:
     """一次展开小地图定点侦察目标。"""
 
-    cluster_id: int
     stage_id: int
     label: str
     world_xyz: Tuple[float, float, float]
-    distance: float
 
 
 def _stage_rank(state: WorldState, stage_id: int) -> int:
@@ -100,11 +98,9 @@ def choose_scout_target(
         scored.append((key, dist, st))
 
     scored.sort(key=lambda item: item[0])
-    _, dist, st = scored[0]
+    _, _, st = scored[0]
     return ScoutTarget(
-        cluster_id=st.stage_id,
         stage_id=st.stage_id,
         label=st.game_object,
         world_xyz=st.pos,
-        distance=round(dist, 2),
     )
