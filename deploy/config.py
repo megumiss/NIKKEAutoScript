@@ -20,6 +20,7 @@ class ExecutionError(Exception):
 
 class ConfigModel:
     Repository: str = "https://github.com/megumiss/NIKKEAutoScript"
+    ResourceRepository: str = "https://github.com/megumiss/NIKKEAutoScriptResource"
     Branch: str = "master"
     GitExecutable: str = "./toolkit/Git/cmd/git.exe"
     GitProxy: Optional[str] = None

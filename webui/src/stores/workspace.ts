@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api } from '../api/client'
 import { JsonSocket } from '../api/ws'
+import { checkResourceUpdate } from '../features/resourceCheck'
 import { t } from '../i18n'
 import router from '../router'
 import type { Field, LogEntry } from '../types'
@@ -420,6 +421,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } catch (exception: any) { toast.error = exception.message } finally { serialDevicesBusy.value = false }
   }
   async function startTool() {
+    if (selectedTask.value === 'AutoMainStory') {
+      try {
+        const localStatus: any = await api.get('/api/resource?check=0')
+        const mod = localStatus?.local?.modules?.campaign
+        const installed = mod ? Boolean(mod.installed) : Boolean(localStatus?.local?.exists)
+        if (!installed) {
+          toast.notify(t('尚未下载剧情自动推图资源，请前往「资源」页下载'), 'error', 0, {
+            label: t('前往资源管理'),
+            run: () => router.push('/resources?component=campaign'),
+          })
+          return
+        }
+      } catch {
+        // 状态接口异常时不误拦，由后端 ensure_resources 兜底校验。
+      }
+      // 本地资源已就绪：正常启动任务，同时后台仅检查远端是否有更新、不自动下载。
+      void checkResourceUpdate('campaign', { force: true })
+    }
     try {
       await api.post(`/api/${selectedName.value}/tool/${selectedTask.value}/start`)
       useInstancesStore().recommendHeadlessLauncher()

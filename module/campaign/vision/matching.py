@@ -191,7 +191,10 @@ class MapMatcher:
             raise ValueError('Map hash differs from metadata.')
         if meta.get('coordinate_model') is not None:
             raise ValueError('只支持平面地图包。')
-        if meta.get('capture', {}).get('registration', {}).get('status') != 'joint_grid_road':
+        if meta.get('capture', {}).get('registration', {}).get('status') not in {
+            'joint_grid_road',
+            'extracted_minimap_mesh',
+        }:
             raise ValueError('Map package lacks accepted road registration.')
         self.projection = np.asarray(meta['transforms']['projection'], float)
         cache_path = self.package / 'source/map_data.npz'

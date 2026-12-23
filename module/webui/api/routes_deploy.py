@@ -22,8 +22,9 @@ from module.config.utils import nkas_instance
 from module.logger import logger
 from module.webui.setting import State
 
-# Runtime state written by the announcement center, not a user setting.
-# StartupNoticeDismissedId and ResourceRepository may remain in old deploy.yaml files.
+# ReadNoticeIds is runtime state written by the announcement center;
+# ResourceRepository is persisted in deploy.yaml but edited on the Resources page;
+# StartupNoticeDismissedId may remain in old deploy.yaml files.
 EXCLUDED_KEYS = {'ReadNoticeIds', 'StartupNoticeDismissedId', 'ResourceRepository'}
 # Path/URL values that benefit from a full-row input instead of the standard
 # narrow control.
@@ -700,6 +701,9 @@ async def deploy_reset(request: Request):
             updater.check_error = ''
             updater.update_error = ''
             updater.source_info = {}
+            from module.webui.resource import resource_manager
+            with resource_manager.lock:
+                resource_manager.remote = None
             return JSONResponse({'status': 'success', 'theme': config.Theme, 'language': config.Language})
     except UpdateBusyError:
         return _json_error('更新期间不能重置部署配置。', 409)

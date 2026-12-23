@@ -1,8 +1,9 @@
-"""资源仓库（章节地图等运行数据）的本地同步：独立于主项目更新，按需检查并拉取最新版本。
+"""资源仓库（章节地图、模型与迷失地区等运行数据）的本地同步与按模块管理。
 
 本地副本固定在 data/resources，布局与远端仓库一致：version.json 记录整体版本与各类数据的版本，
-maps/ 存放章节地图，后续新增的数据以同级目录加入。更新源为 Mirror酱时下载增量或完整资源包，
-否则有 git 时按分支浅克隆或快进到远端，没有 git 时退化为下载 GitHub 分支压缩包；
+maps/ 与 models/campaign/ 存放自动推图数据，lost-sector/ 存放迷失地区攻略与地图资源。
+更新源为 Mirror酱时按完整包或增量包统一同步全部资源；更新源为 Git 时支持按功能模块稀疏检出
+（sparse-checkout + partial clone 按需拉取）与单独卸载；无 Git 时退化为下载 GitHub 分支完整压缩包。
 同步在后台线程执行，界面轮询状态。
 """
 
@@ -21,7 +22,6 @@ from pathlib import Path, PurePosixPath
 
 from deploy.mirrorchyan import RESOURCE_RID, MirrorError, download, latest, read_cdk
 from module.campaign.map.paths import RESOURCE_ROOT
-from module.config.config_generated import GeneratedConfig
 from module.logger import logger
 from module.webui.setting import State
 
@@ -32,12 +32,79 @@ CHECK_CACHE_SECONDS = 60
 GITHUB_URL = re.compile(r'^https?://github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$')
 SYNC_ERRORS = (OSError, subprocess.SubprocessError, ValueError, zipfile.BadZipFile)
 
+DEFAULT_REPOSITORY_OPTIONS = (
+    'https://github.com/megumiss/NIKKEAutoScriptResource',
+    'https://git.megumiss.top/megumiss/NIKKEAutoScriptResource',
+    'https://gitee.com/megumiss/NIKKEAutoScriptResource',
+)
+DEFAULT_REPOSITORY = DEFAULT_REPOSITORY_OPTIONS[0]
+
+RESOURCE_MODULES = (
+    {
+        'key': 'campaign',
+        'paths': ('maps', 'models/campaign'),
+        'version_keys': ('maps', 'models'),
+        'check_paths': ('maps', 'models/campaign/bundle.json'),
+        'approx_size_mb': 70,
+    },
+    {
+        'key': 'lost-sector',
+        'paths': ('lost-sector',),
+        'version_keys': ('lost-sector',),
+        'check_paths': ('lost-sector/catalog.json',),
+        'approx_size_mb': 23,
+    },
+)
+RESOURCE_MODULE_MAP = {item['key']: item for item in RESOURCE_MODULES}
+
+
+def _path_size(target: Path) -> int:
+    """递归统计文件或目录占用的字节数；不存在或中途被替换时安全返回 0。"""
+    if not target.exists():
+        return 0
+    if target.is_file():
+        try:
+            return target.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    stack = [target]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _check_path_ready(rel_path: str) -> bool:
+    """判断资源模块的关键校验路径是否实际存在且非空。"""
+    target = RESOURCE_ROOT / rel_path
+    if not target.exists():
+        return False
+    if target.is_file():
+        return True
+    try:
+        with os.scandir(target) as entries:
+            return any(True for _ in entries)
+    except OSError:
+        return False
+
 
 class ResourceManager:
-    """进程内唯一的资源仓库管理器：查询版本、在后台线程同步本地副本。
+    """进程内唯一的资源仓库管理器：查询版本、按模块稀疏同步或卸载本地副本。
 
-    状态（state/error/log）要被界面轮询和同步线程同时读写，统一用 self.lock 保护；同步本体在
-    daemon 线程里跑，调用方只能通过 status 观察进度，不要直接 join。
+    状态（state/error/log/active_modules）要被界面轮询和同步线程同时读写，统一用 self.lock 保护；
+    同步本体在 daemon 线程里跑，调用方只能通过 status 观察进度，不要直接 join。
     远端信息有 CHECK_CACHE_SECONDS 的缓存，避免界面轮询把远端打满。
     """
 
@@ -49,11 +116,37 @@ class ResourceManager:
         self.log = []
         self.remote = None
         self.thread = None
+        self.active_modules = []
 
     @property
     def use_mirror(self):
         """是否按部署页的统一更新源使用 Mirror酱同步资源。"""
         return getattr(State.deploy_config, 'UpdateSource', 'git') == 'mirrorchyan'
+
+    def configured_repository(self, repository=None):
+        """读取部署配置中的资源仓库地址；调用方显式指定时使用传入值。"""
+        if repository is not None and str(repository).strip():
+            return str(repository).strip()
+        value = str(getattr(State.deploy_config, 'ResourceRepository', '') or '').strip()
+        return value or DEFAULT_REPOSITORY
+
+    def set_repository(self, repository):
+        """保存资源仓库地址到部署配置（config/deploy.yaml）并清空远端版本缓存。"""
+        value = str(repository or '').strip()
+        if not value or not re.match(r'^(https?://|git@)', value):
+            raise ValueError('资源仓库地址必须以 http://、https:// 或 git@ 开头。')
+        config = State.deploy_config
+        before = getattr(config, 'ResourceRepository', DEFAULT_REPOSITORY)
+        try:
+            config.ResourceRepository = value
+        except OSError:
+            object.__setattr__(config, 'ResourceRepository', before)
+            if 'ResourceRepository' in config.config:
+                config.config['ResourceRepository'] = before
+            raise
+        with self.lock:
+            self.remote = None
+        return value
 
     @staticmethod
     def _mirror_version(data):
@@ -116,60 +209,157 @@ class ResourceManager:
         Windows 上加 CREATE_NO_WINDOW，否则每条 git 命令都会闪一个控制台窗口。
         超时由调用方按操作量级给：ls-remote 几十秒，克隆和下载需要上千秒。
         """
-        completed = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding='utf-8', errors='replace',
-                                   timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        completed = subprocess.run(
+            args,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=timeout,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        )
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout).strip().splitlines()
-            raise ValueError(f'{Path(args[0]).name} {args[-2] if len(args) > 2 else ""} 失败：{detail[-1] if detail else completed.returncode}')
+            label = args[-2] if len(args) > 2 else ''
+            raise ValueError(f'{Path(args[0]).name} {label} 失败：{detail[-1] if detail else completed.returncode}')
         return completed.stdout
 
-    # ---- 本地与远端信息 ----
-    def local(self):
-        """本地资源副本的信息：版本、各类数据的版本、来源分支与上次同步时间。
+    # ---- 模块校验与本地信息 ----
+    @staticmethod
+    def _normalize_modules(modules):
+        """校验并按固定注册顺序去重模块键列表；含未知模块键时抛 ValueError。"""
+        if modules is None:
+            return None
+        if not isinstance(modules, (list, tuple, set)):
+            raise ValueError('modules 参数必须是字符串列表。')
+        unknown = [key for key in modules if key not in RESOURCE_MODULE_MAP]
+        if unknown:
+            raise ValueError(f'未知资源模块：{", ".join(str(x) for x in unknown)}')
+        selected = set(modules)
+        return [item['key'] for item in RESOURCE_MODULES if item['key'] in selected]
 
-        以 version.json 是否存在作为「有本地资源」的判据；它来自仓库本身，记录版本与组件。
-        .resource_state.json 是同步时本地写的，记录来源仓库、分支、提交和时间，可能缺失（手工
-        拷贝的副本）或损坏，所以单独读、读坏了就当没有，不影响 exists 与版本号。
-        version.json 读不出来时在 error 里留信息而不抛错，让界面能提示「资源已损坏」。
+    @staticmethod
+    def _inspect_modules(components_meta):
+        """按磁盘文件实际存在性检查各资源模块的安装状态、版本、元数据与磁盘占用。"""
+        modules = {}
+        installed_modules = []
+        total_size = 0
+        for item in RESOURCE_MODULES:
+            key = item['key']
+            installed = all(_check_path_ready(rel) for rel in item['check_paths'])
+            version = None
+            meta = {}
+            for vkey in item['version_keys']:
+                entry = components_meta.get(vkey) if isinstance(components_meta, dict) else None
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get('version') and (version is None or str(entry['version']) > str(version)):
+                    version = str(entry['version'])
+                for mkey in ('chapters', 'levels', 'bundle_version'):
+                    if mkey in entry:
+                        meta[mkey] = entry[mkey]
+                if 'roles' in entry and isinstance(entry['roles'], list):
+                    meta['models'] = len(entry['roles'])
+            size_bytes = sum(_path_size(RESOURCE_ROOT / rel) for rel in item['paths']) if installed else 0
+            total_size += size_bytes
+            if installed:
+                installed_modules.append(key)
+            modules[key] = {
+                'key': key,
+                'installed': installed,
+                'version': version if installed else None,
+                'paths': list(item['paths']),
+                'full_paths': [str((RESOURCE_ROOT / rel).resolve()) for rel in item['paths']],
+                'size_bytes': size_bytes,
+                'approx_size_mb': item['approx_size_mb'],
+                'meta': meta,
+            }
+        return modules, installed_modules, total_size
+
+    def local(self):
+        """本地资源副本的信息：整体版本、各模块安装状态与体积、来源分支与上次同步时间。
+
+        以 version.json 是否存在作为「有本地资源」的判据，并结合磁盘文件逐模块校验实际安装情况，
+        避免旧版全量副本缺少新模块或手工删目录后状态失真。
         """
-        info = dict(path=str(RESOURCE_ROOT), exists=False, version=None, sha=None, branch=None, updated_at=None,
-                    synced_at=None, components={}, source=None)
+        info = dict(
+            path=str(RESOURCE_ROOT),
+            exists=False,
+            version=None,
+            sha=None,
+            branch=None,
+            updated_at=None,
+            synced_at=None,
+            components={},
+            source=None,
+            mode=None,
+            installed_modules=[],
+            modules={},
+            total_size_bytes=0,
+        )
         version_file = RESOURCE_ROOT / VERSION_FILE
-        if not version_file.is_file():
-            return info
-        info['exists'] = True
-        try:
-            data = json.loads(version_file.read_text(encoding='utf-8'))
-            info.update(version=data.get('version'), updated_at=data.get('updated_at'),
-                        components=data.get('components', {}))
-        except (OSError, ValueError) as exc:
-            info['error'] = f'version.json 无法读取：{exc}'
+        components_meta = {}
+        if version_file.is_file():
+            info['exists'] = True
+            try:
+                data = json.loads(version_file.read_text(encoding='utf-8'))
+                components_meta = data.get('components', {}) if isinstance(data.get('components'), dict) else {}
+                info.update(
+                    version=data.get('version'),
+                    updated_at=data.get('updated_at'),
+                    components=components_meta,
+                )
+            except (OSError, ValueError) as exc:
+                info['error'] = f'version.json 无法读取：{exc}'
+
         state_file = RESOURCE_ROOT / STATE_FILE
         if state_file.is_file():
             try:
                 saved = json.loads(state_file.read_text(encoding='utf-8'))
-                info.update(sha=saved.get('sha'), branch=saved.get('branch'), source=saved.get('source'),
-                            synced_at=saved.get('synced_at'))
+                info.update(
+                    sha=saved.get('sha'),
+                    branch=saved.get('branch'),
+                    source=saved.get('source'),
+                    synced_at=saved.get('synced_at'),
+                    mode=saved.get('mode'),
+                )
             except (OSError, ValueError):
                 pass
+
+        modules, installed_modules, total_size = self._inspect_modules(components_meta)
+        info['modules'] = modules
+        info['installed_modules'] = installed_modules
+        info['total_size_bytes'] = total_size
+        if info['exists'] and not info['mode']:
+            all_installed = len(installed_modules) == len(RESOURCE_MODULES)
+            info['mode'] = 'full' if all_installed else 'partial'
         return info
 
     def remote_info(self, force=False, repository=None):
-        """按更新源查询指定任务仓库或 Mirror酱的版本；未指定仓库时使用任务默认值。
-
-        仓库地址由调用方从实例配置读取，缓存按资源源区分，不读取部署配置中的旧仓库地址。
-        """
-        repository = str(repository if repository is not None
-                         else GeneratedConfig.CampaignSettings_ResourceRepository).strip()
+        """按更新源查询指定仓库或 Mirror酱的版本；未指定仓库时使用全局资源仓库配置。"""
+        repository = self.configured_repository(repository)
         mirror = self.use_mirror
         source = RESOURCE_RID if mirror else repository
         with self.lock:
             cached = self.remote
-        if (cached and not force and cached.get('source') == source
-                and time.time() - cached['checked_at'] < CHECK_CACHE_SECONDS):
+        if (
+            cached
+            and not force
+            and cached.get('source') == source
+            and time.time() - cached['checked_at'] < CHECK_CACHE_SECONDS
+        ):
             return cached
-        result = dict(repository=repository, source=source, checked_at=time.time(), sha=None, branch=None, version=None,
-                      error=None, method=None)
+        result = dict(
+            repository=repository,
+            source=source,
+            checked_at=time.time(),
+            sha=None,
+            branch=None,
+            version=None,
+            error=None,
+            method=None,
+        )
         try:
             if mirror:
                 result['method'] = 'mirrorchyan'
@@ -180,8 +370,18 @@ class ResourceManager:
                 git = self.git_executable()
                 if git:
                     result['method'] = 'git'
-                    output = self._run([git, *self.git_options(), 'ls-remote', '--symref', repository, 'HEAD',
-                                        *[f'refs/heads/{name}' for name in DEFAULT_BRANCHES]], timeout=60)
+                    output = self._run(
+                        [
+                            git,
+                            *self.git_options(),
+                            'ls-remote',
+                            '--symref',
+                            repository,
+                            'HEAD',
+                            *[f'refs/heads/{name}' for name in DEFAULT_BRANCHES],
+                        ],
+                        timeout=60,
+                    )
                     result.update(zip(('branch', 'sha'), self._parse_ls_remote(output)))
                 else:
                     result['method'] = 'zip'
@@ -197,12 +397,7 @@ class ResourceManager:
 
     @staticmethod
     def _parse_ls_remote(output):
-        """从 `ls-remote --symref` 的输出里解出（默认分支, 提交）。
-
-        带 `ref:` 的那行才是 HEAD 指向的真实默认分支，优先采用；仓库没给 symref 时退回按
-        DEFAULT_BRANCHES 的顺序挑一个存在的分支。一个分支都解不出来通常是空仓库或地址写错，
-        这种情况必须报错，否则后面会拿着空分支名去克隆。
-        """
+        """从 `ls-remote --symref` 的输出里解出（默认分支, 提交）。"""
         branch, heads = None, {}
         for line in output.splitlines():
             parts = line.split()
@@ -220,22 +415,14 @@ class ResourceManager:
 
     @staticmethod
     def _github_parts(repository):
-        """从仓库地址里解出 (owner, name)，供拼接 raw 与压缩包下载地址使用。
-
-        只有没装 git 时才会走到这里，而退化路径依赖 GitHub 的 raw/codeload 接口，所以非
-        GitHub 地址直接报错说明原因，而不是拼出一个必然 404 的地址。
-        """
+        """从仓库地址里解出 (owner, name)，供拼接 raw 与压缩包下载地址使用。"""
         match = GITHUB_URL.match(repository)
         if not match:
             raise ValueError('没有可用的 git 时，只支持 GitHub 地址的资源仓库。')
         return match.group(1), match.group(2)
 
     def _opener(self):
-        """按部署配置构造带代理与 SSL 设置的 urllib opener。
-
-        与 git 路径共用同一份配置，避免「git 能连、压缩包下载连不上」。只有 http(s) 代理能给
-        urllib 用，socks 代理会被忽略（装了 git 的机器走不到这条路径）。
-        """
+        """按部署配置构造带代理与 SSL 设置的 urllib opener。"""
         handlers = []
         proxy = getattr(State.deploy_config, 'GitProxy', None)
         if proxy and str(proxy).startswith('http'):
@@ -245,12 +432,7 @@ class ResourceManager:
         return urllib.request.build_opener(*handlers)
 
     def _fetch_remote_version(self, repository):
-        """没有 git 时，从 GitHub raw 读远端 version.json，返回（分支, 文档）。
-
-        raw 地址必须带分支名，而此时无法查询默认分支，只能按 DEFAULT_BRANCHES 依次试；
-        全部失败才报错，并带上最后一次的原因（多为 404 或网络不可达）。
-        这条路径拿不到提交号，所以版本比较只能按 version 字段做。
-        """
+        """没有 git 时，从 GitHub raw 读远端 version.json，返回（分支, 文档）。"""
         owner, name = self._github_parts(repository)
         opener = self._opener()
         last = None
@@ -264,15 +446,8 @@ class ResourceManager:
         raise ValueError(f'读取远端 version.json 失败：{last}')
 
     def status(self, check=True, repository=None):
-        """汇总本地、远端与同步状态，供界面展示。
-
-        condition 是给调用方的结论：missing（本地没有）、outdated（有新版本）、latest（最新）、
-        unknown（无法比较）。比较优先用提交号，只有 zip 路径没有提交号时才退回 version 字段；
-        任一端缺少可比字段就是 unknown。check=False 只读缓存的远端信息，用于同步过程中的高频轮询。
-        repository 由实例推图设置传入；未指定时使用任务默认值，不复用其他实例的远端缓存。
-        """
-        repository = str(repository if repository is not None
-                         else GeneratedConfig.CampaignSettings_ResourceRepository).strip()
+        """汇总本地、远端、模块安装情况与同步状态，供资源管理页和功能页展示。"""
+        repository = self.configured_repository(repository)
         local = self.local()
         if check:
             remote = self.remote_info(repository=repository)
@@ -288,40 +463,73 @@ class ResourceManager:
                 up_to_date = remote['sha'] == local['sha']
             elif remote.get('version') and local.get('version'):
                 up_to_date = remote['version'] == local['version']
-        if not local['exists']:
+        if not local['exists'] or not local['installed_modules']:
             condition = 'missing'
         elif up_to_date is None:
             condition = 'unknown'
         else:
             condition = 'latest' if up_to_date else 'outdated'
+        has_git = bool(self.git_executable())
+        update_source = 'mirrorchyan' if self.use_mirror else 'git'
         with self.lock:
-            return dict(state=self.state, syncing=self.state == 'syncing', condition=condition, local=local,
-                        remote=remote, error=self.error, log=list(self.log[-20:]), repository=repository,
-                        git=bool(self.git_executable()))
+            return dict(
+                state=self.state,
+                syncing=self.state == 'syncing',
+                condition=condition,
+                local=local,
+                remote=remote,
+                error=self.error,
+                log=list(self.log[-20:]),
+                repository=repository,
+                repository_options=list(DEFAULT_REPOSITORY_OPTIONS),
+                git=has_git,
+                update_source=update_source,
+                can_selective=(not self.use_mirror) and has_git,
+                module_order=[item['key'] for item in RESOURCE_MODULES],
+                active_modules=list(self.active_modules),
+            )
 
-    # ---- 同步 ----
-    def start_sync(self, repository=None):
+    # ---- 同步与卸载 ----
+    def start_sync(self, repository=None, modules=None, mode='add'):
         """启动后台同步线程；已有同步在跑时返回 False 而不排队。
 
-        状态切换和起线程必须在同一把锁内完成，否则多个调用方可能同时判断为空闲、起两个线程
-        去写同一个资源目录。返回 False 的调用方应改为等待当前同步结束。
-        仓库地址在启动线程时冻结，之后切换实例或编辑配置不会改变本次同步目标。
+        modules 仅在 Git 更新源下用于按需稀疏检出：
+        - mode='add'：在现有已装模块基础上追加下载指定模块并更新到远端最新；
+        - mode='set'：精确同步指定的模块集合；
+        - modules=None：若已有已装模块则更新当前已装集合，否则下载全部模块。
+        Mirror酱与无 Git 压缩包模式始终执行全量/增量统一同步。
         """
+        normalized = self._normalize_modules(modules)
+        if mode not in ('add', 'set'):
+            raise ValueError(f'不支持的同步模式：{mode}')
+        target_repo = self.configured_repository(repository)
         with self.lock:
             if self.state == 'syncing':
                 return False
             self.state, self.error, self.log = 'syncing', '', []
-            self.thread = threading.Thread(target=self._sync, args=(repository,), name='resource-sync', daemon=True)
+            self.active_modules = list(normalized) if normalized else []
+            self.thread = threading.Thread(
+                target=self._sync,
+                args=(target_repo, normalized, mode),
+                name='resource-sync',
+                daemon=True,
+            )
             self.thread.start()
         return True
 
-    def _sync(self, repository=None):
-        """同步线程主体：按更新源选择 Mirror酱完整包、Git 克隆/快进或 GitHub 压缩包。
+    def _resolve_target_modules(self, requested, mode):
+        """在后台线程内结合当前磁盘已装状态计算 Git 模式本次需要检出的模块列表。"""
+        all_keys = [item['key'] for item in RESOURCE_MODULES]
+        installed = self.local()['installed_modules']
+        if requested is None:
+            return installed if installed else all_keys
+        if mode == 'set':
+            return requested if requested else all_keys
+        merged = set(installed) | set(requested)
+        return [key for key in all_keys if key in merged]
 
-        强制刷新一次远端信息，不能用缓存——同步前必须确认远端版本。完成后把 remote 缓存清掉，
-        让下一次 status 重新查询，否则界面会拿旧的远端信息和新的本地版本比较出「仍需更新」。
-        预期错误记进 error 字段，线程不向外抛；Mirror 异常不打印可能含凭据的请求帧。
-        """
+    def _sync(self, repository=None, modules=None, mode='add'):
+        """同步线程主体：按更新源选择 Mirror酱统一包、Git 稀疏按需检出或 GitHub 完整压缩包。"""
         try:
             self._log('开始同步资源…')
             remote = self.remote_info(force=True, repository=repository)
@@ -329,45 +537,131 @@ class ResourceManager:
                 raise ValueError(remote['error'])
             RESOURCE_ROOT.parent.mkdir(parents=True, exist_ok=True)
             if remote['method'] == 'mirrorchyan':
+                with self.lock:
+                    self.active_modules = [item['key'] for item in RESOURCE_MODULES]
                 self._sync_with_mirror()
-                self._write_state(f'mirrorchyan:{RESOURCE_RID}', None, None)
+                self._write_state(
+                    f'mirrorchyan:{RESOURCE_RID}',
+                    None,
+                    None,
+                    mode='mirrorchyan',
+                    installed_modules=[item['key'] for item in RESOURCE_MODULES],
+                )
             else:
                 branch = remote.get('branch') or DEFAULT_BRANCHES[0]
                 git = self.git_executable()
                 if git:
-                    sha = self._sync_with_git(git, remote['repository'], branch)
+                    target_modules = self._resolve_target_modules(modules, mode)
+                    with self.lock:
+                        self.active_modules = list(target_modules)
+                    sha = self._sync_with_git(git, remote['repository'], branch, target_modules)
+                    sync_mode = 'git-full' if len(target_modules) == len(RESOURCE_MODULES) else 'git-sparse'
+                    self._write_state(
+                        remote['repository'],
+                        branch,
+                        sha,
+                        mode=sync_mode,
+                        installed_modules=target_modules,
+                    )
                 else:
+                    with self.lock:
+                        self.active_modules = [item['key'] for item in RESOURCE_MODULES]
                     sha = self._sync_with_zip(remote['repository'], branch)
-                self._write_state(remote['repository'], branch, sha)
+                    self._write_state(
+                        remote['repository'],
+                        branch,
+                        sha,
+                        mode='zip',
+                        installed_modules=[item['key'] for item in RESOURCE_MODULES],
+                    )
             self._log('资源同步完成。')
             with self.lock:
-                self.state, self.remote = 'finish', None
+                self.state, self.remote, self.active_modules = 'finish', None, []
         except MirrorError as exc:
             logger.warning(f'[Resource] Mirror酱同步失败：{exc}')
             with self.lock:
-                self.state, self.error = 'failed', str(exc)
+                self.state, self.error, self.active_modules = 'failed', str(exc), []
         except SYNC_ERRORS as exc:
             if self.use_mirror:
                 logger.warning(f'[Resource] Mirror酱同步失败：{exc}')
             else:
                 logger.exception(exc)
             with self.lock:
-                self.state, self.error = 'failed', str(exc)
+                self.state, self.error, self.active_modules = 'failed', str(exc), []
+
+    def uninstall_modules(self, modules):
+        """卸载指定资源模块并释放磁盘空间；全部卸载时直接清理 data/resources 目录。
+
+        在 Git 仓库下同步更新 sparse-checkout 列表，确保后续更新不会把已卸载模块重新检出；
+        在非 Git 副本下删除目录并将模式标记为 partial，保证切回 Mirror酱时拉取完整包补齐。
+        """
+        remove_list = self._normalize_modules(modules)
+        if not remove_list:
+            raise ValueError('请至少选择一个要卸载的资源模块。')
+        with self.lock:
+            if self.state == 'syncing':
+                raise ValueError('资源同步正在进行，请稍后再卸载。')
+        local = self.local()
+        installed = local['installed_modules']
+        remove_set = set(remove_list)
+        remaining = [key for key in installed if key not in remove_set]
+        if not remaining:
+            if RESOURCE_ROOT.exists():
+                shutil.rmtree(RESOURCE_ROOT)
+            with self.lock:
+                self.remote = None
+            return self.status(check=False)
+
+        git = self.git_executable()
+        if git and (RESOURCE_ROOT / '.git').is_dir():
+            remaining_paths = [p for key in remaining for p in RESOURCE_MODULE_MAP[key]['paths']]
+            base = [git, *self.git_options(), '-C', str(RESOURCE_ROOT)]
+            self._run([*base, 'sparse-checkout', 'init', '--cone'], timeout=60)
+            self._run([*base, 'sparse-checkout', 'set', '--cone', *remaining_paths], timeout=120)
+
+        for key in remove_list:
+            for rel in RESOURCE_MODULE_MAP[key]['paths']:
+                target = RESOURCE_ROOT / rel
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
+            # 若移除 models/campaign 后父目录 models 为空，一并清理
+            for rel in RESOURCE_MODULE_MAP[key]['paths']:
+                parent = (RESOURCE_ROOT / rel).parent
+                if parent != RESOURCE_ROOT and parent.is_dir():
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        pass
+
+        new_mode = 'git-sparse' if (RESOURCE_ROOT / '.git').is_dir() else 'partial'
+        self._write_state(
+            local.get('source'),
+            local.get('branch'),
+            local.get('sha'),
+            mode=new_mode,
+            installed_modules=remaining,
+        )
+        with self.lock:
+            self.remote = None
+        return self.status(check=False)
 
     @staticmethod
     def _resource_path(name):
-        """校验资源 ZIP 与 changes.json 使用的 POSIX 相对路径并返回路径对象。
-
-        拒绝绝对路径、盘符、反斜杠、空段和 `..`，同时禁止包修改 Git 元数据与本地同步状态；
-        所有路径先经过这里，再映射到本次新建的临时目录，防止写出资源目录。
-        """
+        """校验资源 ZIP 与 changes.json 使用的 POSIX 相对路径并返回路径对象。"""
         if not isinstance(name, str) or not name or '\x00' in name:
             raise ValueError(f'资源包含非法路径：{name}')
         parts = name.split('/')
         path = PurePosixPath(name)
-        if (path.is_absolute() or '\\' in name or ':' in name
-                or any(part in ('', '.', '..') for part in parts)
-                or parts[0].lower() == '.git' or name == STATE_FILE):
+        if (
+            path.is_absolute()
+            or '\\' in name
+            or ':' in name
+            or any(part in ('', '.', '..') for part in parts)
+            or parts[0].lower() == '.git'
+            or name == STATE_FILE
+        ):
             raise ValueError(f'资源包含非法路径：{name}')
         return path
 
@@ -397,11 +691,7 @@ class ResourceManager:
 
     @classmethod
     def _apply_incremental(cls, archive, temporary):
-        """在旧资源副本上应用 changes.json，返回可原子替换的新目录。
-
-        删除文件和目录后再写入新增、修改文件，未变更文件从旧副本保留。所有操作只发生在
-        临时目录；复制时排除 .git 与同步状态，使 Mirror 更新和后续状态写入保持独立。
-        """
+        """在旧资源副本上应用 changes.json，返回可原子替换的新目录。"""
         extracted = temporary / 'incremental'
         cls._extract_resource_bundle(archive, extracted)
         changes_file = extracted / 'changes.json'
@@ -452,12 +742,13 @@ class ResourceManager:
     def _sync_with_mirror(self):
         """从 Mirror酱下载并安装本次响应指定的增量包或完整包。
 
-        有本地版本时按 Mirror 的 `v` 标签格式查询增量；已是最新但用户仍点击同步时，重新
-        请求完整包以保留修复资源的能力。安装前核对包内版本，最终原子替换资源目录，CDK
-        和签名 URL 仅存在于共享 Mirror 客户端的调用内，不进入界面状态或日志。
+        若本地副本之前是 Git 稀疏按需检出或已被部分卸载（非完整安装），禁止按 current_version
+        请求增量包，强制下载完整包以补齐所有模块文件。
         """
         local = self.local()
-        current_version = local.get('version') if local['exists'] else None
+        all_installed = len(local['installed_modules']) == len(RESOURCE_MODULES)
+        is_complete = local['exists'] and all_installed and local.get('mode') not in ('git-sparse', 'partial')
+        current_version = local.get('version') if is_complete else None
         if not isinstance(current_version, str):
             current_version = None
         data = self._mirror_latest(current_version)
@@ -487,40 +778,72 @@ class ResourceManager:
             shutil.move(str(updated), str(staged))
         self._replace_root(staged)
 
-    def _sync_with_git(self, git, repository, branch):
-        """用 git 同步并返回同步后的提交号：已有仓库就快进，否则浅克隆。
+    def _sync_with_git(self, git, repository, branch, target_modules):
+        """用 Git 按选中模块稀疏同步并返回同步后的提交号。
 
-        已有仓库直接以远端版本覆盖本地改动与提交。快进用 reset --hard 到 FETCH_HEAD 而不是 pull，
-        浅克隆历史下 merge 容易失败；clean 时排除 STATE_FILE，它是本地同步记录而不是仓库内容。
-        新建副本先克隆到 .part 目录再整体替换，避免中途失败留下半个资源目录。
+        新建副本优先使用 `--filter=blob:none --sparse --no-checkout`，真正只下载选中模块的对象；
+        若远端镜像禁用 partial clone，则自动降级为 `--sparse --no-checkout`。
         """
+        sparse_paths = [p for key in target_modules for p in RESOURCE_MODULE_MAP[key]['paths']]
         base = [git, *self.git_options()]
         root = str(RESOURCE_ROOT)
+        module_desc = '、'.join(target_modules)
         if (RESOURCE_ROOT / '.git').is_dir():
-            self._log(f'更新已有仓库（{branch}）…')
+            self._log(f'更新已有仓库（{branch} · 模块：{module_desc}）…')
             self._run([*base, '-C', root, 'remote', 'set-url', 'origin', repository], timeout=30)
+            self._run([*base, '-C', root, 'sparse-checkout', 'init', '--cone'], timeout=60)
+            self._run([*base, '-C', root, 'sparse-checkout', 'set', '--cone', *sparse_paths], timeout=120)
             self._run([*base, '-C', root, 'fetch', '--depth=1', 'origin', branch], timeout=1800)
             self._run([*base, '-C', root, 'reset', '--hard', 'FETCH_HEAD'], timeout=600)
             self._run([*base, '-C', root, 'clean', '-fdq', '-e', STATE_FILE], timeout=600)
         else:
             staged = RESOURCE_ROOT.with_name(RESOURCE_ROOT.name + '.part')
             shutil.rmtree(staged, ignore_errors=True)
-            self._log(f'克隆 {repository}（{branch}）…')
-            self._run([*base, 'clone', '--depth=1', '--branch', branch, repository, str(staged)], timeout=3600)
+            self._log(f'按需克隆 {repository}（{branch} · 模块：{module_desc}）…')
+            try:
+                self._run(
+                    [
+                        *base,
+                        'clone',
+                        '--depth=1',
+                        '--filter=blob:none',
+                        '--sparse',
+                        '--no-checkout',
+                        '--branch',
+                        branch,
+                        repository,
+                        str(staged),
+                    ],
+                    timeout=3600,
+                )
+            except ValueError:
+                shutil.rmtree(staged, ignore_errors=True)
+                self._log('远端不支持部分克隆过滤，改用普通稀疏克隆…')
+                self._run(
+                    [
+                        *base,
+                        'clone',
+                        '--depth=1',
+                        '--sparse',
+                        '--no-checkout',
+                        '--branch',
+                        branch,
+                        repository,
+                        str(staged),
+                    ],
+                    timeout=3600,
+                )
+            self._log(f'检出模块目录：{", ".join(sparse_paths)}…')
+            self._run([*base, '-C', str(staged), 'sparse-checkout', 'set', '--cone', *sparse_paths], timeout=1800)
+            self._run([*base, '-C', str(staged), 'checkout'], timeout=1800)
             self._replace_root(staged)
         return self._run([*base, '-C', root, 'rev-parse', 'HEAD'], timeout=30).strip()
 
     def _sync_with_zip(self, repository, branch):
-        """没有 git 时下载 GitHub 分支压缩包替换本地副本；这条路径拿不到提交号，返回 None。
-
-        解压前逐个检查成员路径，拒绝绝对路径和 `..`，否则压缩包可以写到资源目录之外。
-        压缩包顶层是 `仓库名-分支` 目录，要剥掉一层；缺少 version.json 说明下载到的不是资源
-        仓库（常见于把主项目地址填成了资源地址），此时报错而不是装上一个用不了的目录。
-        临时目录开在 RESOURCE_ROOT 的同级，保证解压完是同盘移动而不是跨盘复制。
-        """
+        """没有 git 时下载 GitHub 分支完整压缩包替换本地副本；这条路径拿不到提交号，返回 None。"""
         owner, name = self._github_parts(repository)
         url = f'https://codeload.github.com/{owner}/{name}/zip/refs/heads/{branch}'
-        self._log(f'没有可用的 git，下载压缩包 {url} …')
+        self._log(f'没有可用的 git，下载完整压缩包 {url} …')
         with tempfile.TemporaryDirectory(prefix='resources-', dir=RESOURCE_ROOT.parent) as temporary:
             temporary = Path(temporary)
             archive = temporary / 'resource.zip'
@@ -543,11 +866,7 @@ class ResourceManager:
         return None
 
     def _download(self, url, target):
-        """流式下载到文件，并按 20MB 的步长报告进度。
-
-        资源包有几百 MB，必须分块写盘而不是一次读进内存；进度按已下载量的增量报，不按次数报，
-        否则日志缓冲会被刷满。压缩包不提供可靠的 Content-Length，所以只报已下载量不报百分比。
-        """
+        """流式下载到文件，并按 20MB 的步长报告进度。"""
         opener = self._opener()
         with opener.open(url, timeout=120) as response, open(target, 'wb') as stream:
             total, reported = 0, 0
@@ -576,21 +895,26 @@ class ResourceManager:
             raise
         shutil.rmtree(old, ignore_errors=True)
 
-    def _write_state(self, repository, branch, sha):
-        """把来源仓库、分支、提交和时间写进资源目录里的 .resource_state.json。
-
-        必须在替换完目录之后写，文件要落在新目录里；version 顺带从新同步的 version.json 读一份，
-        读不到就留空——状态文件只是辅助信息，不该因为它让整次同步失败。
-        """
+    def _write_state(self, repository, branch, sha, mode=None, installed_modules=None):
+        """把来源仓库、分支、提交、同步模式、已装模块与时间写进 .resource_state.json。"""
         version = None
         try:
             version = json.loads((RESOURCE_ROOT / VERSION_FILE).read_text(encoding='utf-8')).get('version')
         except (OSError, ValueError):
             pass
-        state = dict(source=repository, branch=branch, sha=sha, version=version,
-                     synced_at=time.strftime('%Y-%m-%d %H:%M:%S'))
-        (RESOURCE_ROOT / STATE_FILE).write_text(json.dumps(state, ensure_ascii=False, indent=2) + '\n',
-                                                encoding='utf-8')
+        state = dict(
+            source=repository,
+            branch=branch,
+            sha=sha,
+            version=version,
+            mode=mode,
+            installed_modules=installed_modules,
+            synced_at=time.strftime('%Y-%m-%d %H:%M:%S'),
+        )
+        (RESOURCE_ROOT / STATE_FILE).write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + '\n',
+            encoding='utf-8',
+        )
 
 
 resource_manager = ResourceManager()

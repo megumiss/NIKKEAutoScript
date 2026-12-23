@@ -22,6 +22,7 @@ export default defineConfig({
     proxy: {
       '/api': 'http://127.0.0.1:12271',
       '/ws': { target: 'ws://127.0.0.1:12271', ws: true },
+      '/static': 'http://127.0.0.1:12271',
     },
   },
 })

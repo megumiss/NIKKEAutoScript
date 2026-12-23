@@ -12,7 +12,7 @@ import { useSystemStore } from '../stores/system'
 import { useUiStore } from '../stores/ui'
 
 const router = useRouter()
-const { isDashboard, isManage, isSettings, isDeploy, isLogs, isTools, isLinks, isAbout, selectedName } = useRouteInfo()
+const { isDashboard, isManage, isSettings, isResources, isDeploy, isLogs, isHelpers, isTools, isLinks, isAbout, selectedName } = useRouteInfo()
 const instancesStore = useInstancesStore()
 const { instances } = storeToRefs(instancesStore)
 const { displayStatus, displayStatusClass, initials, avatarUrl } = instancesStore
@@ -49,10 +49,12 @@ function onBrandMouseDown(event: MouseEvent) { onWindowDragAreaMouseDown(event, 
       <button class="side-item" :class="{ active: isDeploy }" @click="router.push('/deploy')"><span class="sicon" style="color:#ff7a3d"><AppIcon name="box" :size="18" /></span><span class="side-text">{{ t('部署') }}</span></button>
       <button class="side-item" :class="{ active: isLogs }" @click="router.push('/logs')"><span class="sicon" style="color:#22c55e"><AppIcon name="file-text" :size="18" /></span><span class="side-text">{{ t('日志') }}</span></button>
       <button class="side-item" :class="{ active: isSettings }" @click="router.push('/settings')"><span class="sicon" style="color:#ff5577"><AppIcon name="square-top-up" :size="18" /></span><span class="side-text">{{ t('更新') }}</span></button>
+      <button class="side-item" :class="{ active: isResources }" @click="router.push('/resources')"><span class="sicon" style="color:#0099ff"><AppIcon name="download" :size="18" /></span><span class="side-text">{{ t('资源') }}</span></button>
       <button class="side-item" :class="{ active: isAbout }" @click="router.push('/about')"><span class="sicon" style="color:#0099ff"><AppIcon name="info-circle" :size="18" /></span><span class="side-text">{{ t('关于') }}</span></button>
     </div>
     <div class="side-section">
       <div class="side-label">{{ t('其他') }}</div>
+      <button class="side-item" :class="{ active: isHelpers }" @click="router.push('/helpers')"><span class="sicon" style="color:#22c55e"><AppIcon name="gamepad" :size="18" /></span><span class="side-text">{{ t('游戏助手') }}</span></button>
       <button class="side-item" :class="{ active: isTools }" @click="router.push('/tools')"><span class="sicon" style="color:#d44df0"><AppIcon name="designtools" :size="18" /></span><span class="side-text">{{ t('常用工具') }}</span></button>
       <button class="side-item" :class="{ active: isLinks }" @click="router.push('/links')"><span class="sicon" style="color:#6a4cf5"><AppIcon name="globe" :size="18" /></span><span class="side-text">{{ t('常用链接') }}</span></button>
     </div>
