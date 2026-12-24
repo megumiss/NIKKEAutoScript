@@ -430,11 +430,14 @@ export function isPlateBroken(state: RuntimeState, plate: PlateDefinition): bool
   return Boolean(plate.broken) && !state.latchActivated.includes(`repaired:${plate.id}`)
 }
 
-/** 判断踏板当前是否处于激活状态；按住式踏板按实时承重阈值计算。 */
+/** 判断踏板当前是否处于激活状态；带人数要求的大踏板需精确相等，普通按住式踏板承重 ≥ 1。 */
 export function isPlateActive(level: LevelDefinition, state: RuntimeState, plate: PlateDefinition): boolean {
   if (isPlateBroken(state, plate)) return false
   if (state.latchActivated.includes(plate.id)) return true
-  if (plate.kind === 'hold') return plateWeight(level, state, plate) >= (plate.requiredMembers || 1)
+  if (plate.kind === 'hold') {
+    const w = plateWeight(level, state, plate)
+    return plate.requiredMembers ? w === plate.requiredMembers : w >= 1
+  }
   return false
 }
 
