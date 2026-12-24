@@ -242,9 +242,11 @@ class GoalPlanner:
                 continue
 
             # 小队已身处更高分区时，绝不倒退回踩旧分区的机关；互斥可重复机关亦绝不回踩已推进过的历史分区
-            if step.zone < squad_zone:
+            # 与 squad_zone / highest_squad_zone 比较时统一使用同源 NavMesh 分区号，避免和静态路线 zone 错位
+            trig_nav_zone = self.state.trigger_zone(trig.id)
+            if trig_nav_zone < squad_zone:
                 continue
-            if has_repeatable and step.zone < self.state.highest_squad_zone:
+            if has_repeatable and trig_nav_zone < self.state.highest_squad_zone:
                 continue
 
             tpath = self._route_to_trigger(squad_xyz, trig.pos, related_door_ids=door_ids)
@@ -293,7 +295,7 @@ class GoalPlanner:
             )
             if (
                 not passed_non_main
-                and step.zone == squad_zone
+                and trig_nav_zone == squad_zone
                 and step.order >= frontier_rank
                 and (after_done or step.after_stage_id is None)
                 and best_enemy is not None
@@ -311,7 +313,7 @@ class GoalPlanner:
                 )
 
             # 条件 3：无可达敌人且精确反查失败时的兜底，踩下当前分区对应主线解封机关
-            if best_enemy is None and has_blocked and step.blocks_main and step.zone == squad_zone:
+            if best_enemy is None and has_blocked and step.blocks_main and trig_nav_zone == squad_zone:
                 return PlannedAction(
                     kind='trigger',
                     target_id=trig.id,

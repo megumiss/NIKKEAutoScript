@@ -137,20 +137,30 @@ class WorldState:
         else:
             self._tri_zones = {}
 
+        # 所有机关分区与 _tri_zones 严格同源（均出自 NavMesh BFS），禁止混用静态路线 zone 编号导致跨门误解锁
         self._trigger_zones: Dict[str, int] = {}
         for tr in world.triggers:
-            route = world.route
-            if route is not None and tr.id in route.trigger_zone:
-                self._trigger_zones[tr.id] = route.trigger_zone[tr.id]
-            else:
-                ti = world.navmesh.locate_triangle(tr.pos)
-                self._trigger_zones[tr.id] = self._tri_zones.get(ti, 0)
+            ti = world.navmesh.locate_triangle(tr.pos)
+            self._trigger_zones[tr.id] = self._tri_zones.get(ti, 0)
         self._highest_squad_zone: int = 0
+        # 仅记录本会话中由小队脚下 3D 坐标确认踩实的机关，供门旁卡阻自愈优先区分“实踩开门”与“跨区推断开门”
+        self._activated_triggers: Set[str] = set()
 
     @property
     def highest_squad_zone(self) -> int:
         """返回小队已抵达过的最高拓扑分区编号。"""
         return self._highest_squad_zone
+
+    def trigger_zone(self, trigger_id: str) -> int:
+        """返回机关所在 NavMesh 拓扑分区编号（与 squad_zone / highest_squad_zone 同源）。"""
+        return self._trigger_zones.get(trigger_id, 0)
+
+    def is_door_physically_opened(self, door_id: str) -> bool:
+        """判断指定光幕门是否已有任一绑定机关在本会话中被小队实际踩实。"""
+        dobj = self.world.door_by_id.get(door_id)
+        if dobj is None or not dobj.bind_trigger_ids:
+            return False
+        return any(tid in self._activated_triggers for tid in dobj.bind_trigger_ids)
 
     def squad_zone(self, squad_xyz: Sequence[float]) -> int:
         """按小队当前所处 NavMesh 三角面返回精确拓扑分区编号（隔墙/贴门绝不误判高分区）。"""
@@ -316,6 +326,7 @@ class WorldState:
 
     def mark_trigger_activated(self, trigger_id: str) -> List[str]:
         """3D 坐标确认小队已踩到机关后调用：永久解锁普通门与绑定电梯，翻转互斥可重复门。"""
+        self._activated_triggers.add(trigger_id)
         rec = self.triggers.get(trigger_id)
         if rec is not None:
             rec.status = 'on'
@@ -352,6 +363,7 @@ class WorldState:
             return False
         drec.status = 'closed'
         for tid in dobj.bind_trigger_ids:
+            self._activated_triggers.discard(tid)
             trec = self.triggers.get(tid)
             if trec is not None:
                 trec.status = 'unknown'

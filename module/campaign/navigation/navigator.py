@@ -84,6 +84,14 @@ def _pick_step_point(points: Sequence[Tuple[float, float, float]], squad_xyz: np
     return points[-1]
 
 
+def _polyline_length(points: Sequence[Tuple[float, float, float]]) -> float:
+    """计算 3D 折线的累计欧氏长度。"""
+    if len(points) < 2:
+        return 0.0
+    arr = np.asarray(points, dtype=np.float64)
+    return float(np.linalg.norm(arr[1:] - arr[:-1], axis=1).sum())
+
+
 def _remaining_points(points: Sequence[Tuple[float, float, float]], squad_xyz: np.ndarray) -> List[Tuple[float, float, float]]:
     """截取折线上从小队当前位置向后的剩余前方路点，用于实时撞门检测。"""
     if len(points) <= 1:
@@ -330,8 +338,17 @@ class Navigator:
             return MoveOutcome(status='blocked', observation=obs, reason='portal_direction_flipped')
         return None
 
-    def _try_heal_stalled_door(self, squad_xyz: np.ndarray, step_target: Tuple[float, float, float]) -> Optional[str]:
-        """步行连续停滞时，检查前进方向或身旁是否存在标为 open 的门挡路；命中则标回 closed 自愈。"""
+    def _try_heal_stalled_door(
+        self,
+        squad_xyz: np.ndarray,
+        step_target: Tuple[float, float, float],
+        path_points: Sequence[Tuple[float, float, float]] = (),
+    ) -> Optional[str]:
+        """步行连续停滞时，检查直连线段、计划折线或身旁是否存在标为 open 的门挡路；命中则标回 closed 自愈。
+
+        跨崖/绕路直点终点时，小队常被游戏寻路带到离门较远的断崖边停滞；额外检查本段计划步行折线
+        `path_points` 是否穿越任一标为 open 的门，且优先回滚未经实踩的推断开门，避免误回滚已踩开的旧门。
+        """
         open_doors = [
             self.session.world.door_by_id[did]
             for did, rec in self.session.state.doors.items()
@@ -339,20 +356,28 @@ class Navigator:
         ]
         if not open_doors:
             return None
-        # 优先检查当前小队到落点的连线是否直接穿过某扇标为 open 的门
+        # 1. 优先检查当前小队到落点的直连线段是否穿过某扇标为 open 的门
         hit = self.session.world.navmesh.path_blocked_by_doors(
             [tuple(float(v) for v in squad_xyz), step_target], open_doors
         )
+        # 2. 次选检查整段计划步行折线是否穿越某扇标为 open 的门（覆盖跨崖直点停在远处悬崖边的情形）
+        if not hit and len(path_points) >= 2:
+            hit = self.session.world.navmesh.path_blocked_by_doors(path_points, open_doors)
         candidates = hit if hit else [
             d for d in open_doors
             if float(np.linalg.norm(np.asarray(d.pos, dtype=np.float64) - squad_xyz)) <= DOOR_STALL_HEAL_RADIUS
         ]
         if not candidates:
             return None
-        candidates.sort(key=lambda d: float(np.linalg.norm(np.asarray(d.pos, dtype=np.float64) - squad_xyz)))
+        candidates.sort(
+            key=lambda d: (
+                1 if self.session.state.is_door_physically_opened(d.id) else 0,
+                float(np.linalg.norm(np.asarray(d.pos, dtype=np.float64) - squad_xyz)),
+            )
+        )
         door = candidates[0]
         self.session.state.mark_door_closed(door.id)
-        logger.warning(f'小队在光幕门 {door.game_object} 旁连续停滞，已重新标为关闭并转由规划器去踩对应机关。')
+        logger.warning(f'小队前往目标连续停滞，疑似光幕门 {door.game_object} 仍关闭，已重新标为关闭并转由规划器去踩对应机关。')
         return door.game_object
 
     def move_along_path(
@@ -435,8 +460,10 @@ class Navigator:
                     if self.session.world.navmesh.path_blocked_by_doors(rem_pts, closed_doors):
                         return MoveOutcome(status='blocked', observation=obs, reason='blocked_by_closed_door')
 
-                # 优先先拖屏移动视角直点本段终点（若直连经过 EX 避让区则取绕行拐点）；仅在远距直点未移动时回退近距步进
-                if stalls > 0 and rem > STEP_FALLBACK_WORLD:
+                # 优先先拖屏移动视角直点本段终点（若直连经过 EX 避让区则取绕行拐点）；
+                # 直点停滞时，只要距离较远或存在绕行折线（如隔墙/隔崖），立即回退沿折线近距步进
+                path_rem = _polyline_length(_remaining_points(seg.points, sq)) if len(seg.points) > 2 else rem
+                if stalls > 0 and (rem > STEP_FALLBACK_WORLD or path_rem > rem + 4.0):
                     step_target = _pick_step_point(seg.points, sq, STEP_FALLBACK_WORLD)
                 else:
                     avoid_pts = self.session.state.alive_ex_positions()
@@ -507,7 +534,7 @@ class Navigator:
                             )
                             if healed_portal is not None:
                                 return healed_portal
-                        healed = self._try_heal_stalled_door(sq_now, step_target)
+                        healed = self._try_heal_stalled_door(sq_now, step_target, path_points=seg.points)
                         if healed is not None:
                             return MoveOutcome(status='blocked', observation=obs, reason=f'stalled_at_door_{healed}')
                         return MoveOutcome(status='stalled', observation=obs, reason='squad_stalled')
