@@ -48,6 +48,12 @@
   type: info
   pinned: true
   items:
+    - id: notice_20261224
+      date: 2026-12-24
+      title: 支持主线自动捡垃圾
+      content: |
+        普通/困难都可以
+        个别的可能会因为EX捡不了
     - id: notice_20261223
       date: 2026-12-23
       title: 更新主线自动推图/增加迷失地区攻略
