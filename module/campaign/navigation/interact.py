@@ -306,8 +306,16 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
     )
     cur_obs = outcome.observation or obs
 
-    # 踩机关途中若撞到拦路小怪触发战斗，先正常打完，不误判机关失败也不提前标已踩
-    if outcome.status == 'triggered_battle' or session.battle_popup_visible(session.capture_field()):
+    # 踩机关途中若撞到拦路小怪触发战斗，先正常打完；若误触 EX 准备弹窗则直接关闭、计入失败次数防止死循环
+    cur_field = session.capture_field()
+    if outcome.status == 'triggered_battle' or session.battle_popup_visible(cur_field):
+        if battle.ex_stage(cur_field):
+            session.popup(cur_field)
+            session.pause(0.6)
+            session.state.mark_trigger_failed(action.target_id)
+            logger.warning(f'前往机关 {action.label} 途中误触 EX 准备弹窗，已关闭并计入重试计数。')
+            session.observer.reset_tracking()
+            return session.relocalize_after_transition()
         return finish_battle_takeover(
             session,
             fail_message=f'前往机关 {action.label} 途中遇敌战败达到上限，停止自动推图。',
@@ -347,6 +355,14 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
                 stop_on_battle=True,
             )
             if wait_state == 'triggered_battle':
+                retry_field = session.capture_field()
+                if battle.ex_stage(retry_field):
+                    session.popup(retry_field)
+                    session.pause(0.6)
+                    session.state.mark_trigger_failed(action.target_id)
+                    logger.warning(f'补踩机关 {action.label} 时误触 EX 准备弹窗，已关闭并计入重试计数。')
+                    session.observer.reset_tracking()
+                    return session.relocalize_after_transition()
                 return finish_battle_takeover(
                     session,
                     fail_message=f'补踩机关 {action.label} 时遇敌战败达到上限，停止自动推图。',

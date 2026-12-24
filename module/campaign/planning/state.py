@@ -576,7 +576,7 @@ class WorldState:
         """将已精准到位但无光点与弹窗的收集品标为可能已收集（likely_collected）。"""
         self.mark_item_status(item_id, 'likely_collected', reason)
 
-    def mark_item_ex_hit(self, item_id: str, ex_label: str = '', max_hits: int = 2) -> bool:
+    def mark_item_ex_hit(self, item_id: str, ex_label: str = '', max_hits: int = 3) -> bool:
         """记录靠近收集品时误触 EX 弹窗次数；达到上限后标记 blocked_ex 并返回 True。"""
         rec = self.items.get(item_id)
         if rec is None:
@@ -705,7 +705,10 @@ class WorldState:
         rec.status = 'alive'
         rec.absent_confirm = 0
         rec.last_seen_tick = self.tick
-        self.ex_avoid_boost[st.stage_id] = max(boost_radius, self.ex_avoid_boost.get(st.stage_id, 0.0))
+        prev = self.ex_avoid_boost.get(st.stage_id, 0.0)
+        # 每次重复误触同一 EX 渐进放宽避让半径（7.5 -> 8.5 -> 9.5），推动外缘绕行拐点继续外移
+        next_radius = min(9.5, max(boost_radius, prev + 1.0)) if prev > 0.0 else boost_radius
+        self.ex_avoid_boost[st.stage_id] = next_radius
         return st
 
     def ex_avoid_radius(self, default: float = 5.5) -> float:

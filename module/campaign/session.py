@@ -622,10 +622,15 @@ class CampaignSession(CampaignBaseSession):
                 if self.last_obs is not None and self.last_obs.squad_xyz is not None
                 else self.state.last_squad_xyz
             )
-            prev_boost = dict(self.state.ex_avoid_boost)
+            prev_boost = self.state.ex_avoid_boost.copy()
             hit = self.state.mark_ex_encountered(squad_xyz)
-            if hit is not None and hit.stage_id not in prev_boost:
-                logger.warning(f'触发 EX 关卡 {hit.game_object} 准备弹窗，已关闭并扩大绕行避让半径。')
+            if hit is not None:
+                old_r = prev_boost.get(hit.stage_id, 0.0)
+                new_r = self.state.ex_avoid_boost.get(hit.stage_id, 0.0)
+                if new_r > old_r:
+                    logger.warning(
+                        f'触发 EX 关卡 {hit.game_object} 准备弹窗，已关闭并将绕行避让半径扩大至 {new_r:.1f}。'
+                    )
             self.tap(ENTRY_CLOSE_POINT, SETTLE_TAP_INTERVAL)
 
     def observe(

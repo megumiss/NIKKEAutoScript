@@ -532,11 +532,14 @@ class GoalPlanner:
     def _resolve_collectible_approach(
         self,
         item_pos: Tuple[float, float, float],
+        *,
+        ex_hits: int = 0,
     ) -> Tuple[Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]], Optional[str]]:
         """计算收集品的可行停靠点、近邻未清 EX 坐标与名称；离网过远返回 None。
 
         对偏出路边但在 4.5u 内的贴边收集品自动投影到最近可行走三角面；若目标紧邻未清 EX
-        （<= 6.5u），向背离 EX 一侧偏移 1.6u 生成安全切入点，减少触发 EX 弹窗概率。
+        （<= 6.5u），向背离 EX 一侧偏移生成安全切入点；若此前已触发过 EX 弹窗（ex_hits > 0），
+        按次数切换切向偏角并拉远偏移，避免在相同角度反复擦碰 EX 触发圈。
         """
         walk_pos = self.navmesh.project_to_walkable(item_pos, max_dist=4.5)
         if walk_pos is None:
@@ -564,10 +567,40 @@ class GoalPlanner:
             away_xz = np.array([away[0], 0.0, away[2]], dtype=np.float64)
             norm = float(np.linalg.norm(away_xz))
             if norm > 1e-3:
-                cand = w_arr + (away_xz / norm) * 1.6
-                safe_pt = self.navmesh.project_to_walkable((float(cand[0]), float(cand[1]), float(cand[2])), max_dist=2.5)
-                if safe_pt is not None and float(np.linalg.norm(np.asarray(safe_pt) - w_arr)) <= 2.4:
-                    walk_pos = safe_pt
+                base_u = away_xz / norm
+                if ex_hits <= 0:
+                    angle_specs = ((0.0, 1.6, 2.4),)
+                elif ex_hits == 1:
+                    angle_specs = ((28.0, 2.3, 3.0), (-28.0, 2.3, 3.0), (0.0, 2.2, 3.0))
+                else:
+                    angle_specs = ((-28.0, 2.3, 3.0), (28.0, 2.3, 3.0), (0.0, 2.5, 3.2))
+                best_pt = None
+                best_ex_d = nearest_ex_dist
+                for deg, offset_r, max_shift in angle_specs:
+                    rad = float(np.deg2rad(deg))
+                    c_ang, s_ang = float(np.cos(rad)), float(np.sin(rad))
+                    rot = np.array(
+                        [base_u[0] * c_ang - base_u[2] * s_ang, 0.0, base_u[0] * s_ang + base_u[2] * c_ang],
+                        dtype=np.float64,
+                    )
+                    cand = w_arr + rot * offset_r
+                    safe_pt = self.navmesh.project_to_walkable(
+                        (float(cand[0]), float(cand[1]), float(cand[2])),
+                        max_dist=2.5,
+                    )
+                    if safe_pt is None:
+                        continue
+                    sp_arr = np.asarray(safe_pt, dtype=np.float64)
+                    if float(np.linalg.norm(sp_arr - w_arr)) > max_shift:
+                        continue
+                    ex_d = float(np.linalg.norm(sp_arr - ex_arr))
+                    if ex_d > best_ex_d:
+                        best_ex_d = ex_d
+                        best_pt = safe_pt
+                        if ex_hits > 0 and deg != 0.0:
+                            break
+                if best_pt is not None:
+                    walk_pos = best_pt
             return walk_pos, nearest_ex_pos, nearest_ex_label
         return walk_pos, None, None
 
@@ -609,7 +642,11 @@ class GoalPlanner:
         # 1. 为待处理收集品解析路边可行停靠点与近 EX 信息；明显离网点直接标记不可达并跳过
         resolved = []
         for it in pending:
-            approach_pos, near_ex_pos, near_ex_label = self._resolve_collectible_approach(it.pos)
+            item_rec = self.state.items[it.id]
+            approach_pos, near_ex_pos, near_ex_label = self._resolve_collectible_approach(
+                it.pos,
+                ex_hits=item_rec.ex_hits,
+            )
             if approach_pos is None:
                 self.state.mark_item_failed(it.id, '距离可行走导航网格过远，地形不可达', immediate=True)
                 continue
@@ -668,18 +705,14 @@ class GoalPlanner:
             if idx not in reach_idx:
                 blocked.append((it, approach_pos))
                 continue
-            # 收集品本身紧邻某 EX 时，仅豁免该紧邻 EX 的路径末端硬惩罚，仍避让其余 EX
-            if near_ex_pos is not None:
-                avoid_pts = [p for p in base_avoid_pts if p != near_ex_pos]
-            else:
-                avoid_pts = base_avoid_pts
+            # 即使收集品紧邻某 EX，仍保留全部存活 EX 的梯度避让，迫使前半段从 EX 外缘绕行再靠边切入
             path = self.navmesh.find_path(
                 squad_xyz,
                 approach_pos,
                 closed_doors=closed_doors,
                 portal_pairs=active_portals,
-                avoid_points=avoid_pts,
-                avoid_radius=base_avoid_rad if avoid_pts else 0.0,
+                avoid_points=base_avoid_pts,
+                avoid_radius=base_avoid_rad if base_avoid_pts else 0.0,
                 simplify=False,
             )
             if path is not None:
@@ -692,12 +725,11 @@ class GoalPlanner:
             # 严格先清完当前连通区（不跨翻转电梯），再跨翻转电梯，减少单向翻转后折返
             reachable.sort(key=lambda item: (item[0], item[1]))
             uses_flip, _, it, approach_pos, near_ex_pos, near_ex_label, path = reachable[0]
-            avoid_pts = [p for p in base_avoid_pts if p != near_ex_pos] if near_ex_pos is not None else base_avoid_pts
             final_path = self.navmesh.simplify_path(
                 path,
                 closed_doors=closed_doors,
-                avoid_points=avoid_pts,
-                avoid_radius=base_avoid_rad if avoid_pts else 0.0,
+                avoid_points=base_avoid_pts,
+                avoid_radius=base_avoid_rad if base_avoid_pts else 0.0,
             )
             return PlannedAction(
                 kind='collectible',
