@@ -7,6 +7,8 @@ import cv2
 
 from module.base.base import ModuleBase
 from module.base.utils import publish_preview_frame
+from module.campaign.collectible_runner import scan_and_enter_next_chapter
+from module.campaign.collectible_store import CollectibleStore
 from module.campaign.dependencies import ensure_runtime
 from module.campaign.navigation.interact import BattleFailed
 from module.campaign.noncombat import CampaignSceneController, SceneRequired
@@ -21,6 +23,7 @@ from module.campaign.vision.frame import (
     minimap_state as detect_minimap_state,
 )
 from module.campaign.vision.observer import CampaignObserver
+from module.campaign.vision.relic_ocr import read_minimap_relic_progress
 from module.campaign.window import WindowChanged
 from module.campaign.world.catalog import DEFAULT_CAMPAIGN_DATA_ROOT, load_chapter_world, verify_package
 from module.config.config import TaskEnd
@@ -242,9 +245,13 @@ class Campaign(ModuleBase):
                     return self._observe_confirmed_chapter(identity, image, captured_at)
             self.device.sleep(MAIN_STORY_PAGE_INTERVAL)
 
-    def run(self):
+    def run(self, purpose=None):
         """3D 自动主线与收集品任务主循环。"""
-        logger.hr(self.config.task.command, level=1)
+        cmd = str(getattr(getattr(self.config, 'task', None), 'command', '') or '')
+        if purpose is None:
+            purpose = 'collectible' if cmd in ('AutoMainCollectible', 'auto_main_collectible') else 'story'
+        logger.hr(cmd or purpose, level=1)
+        logger.info(f'推图模式：{"自动主线收集品" if purpose == "collectible" else "自动主线剧情"}（command={cmd}）')
         watch = Stopwatch()
         ensure_runtime(self.config.stop_event)
         self.ensure_resources()
@@ -252,7 +259,12 @@ class Campaign(ModuleBase):
 
         page_session = CampaignSceneSession(self)
         self.scene_controller = CampaignSceneController(page_session)
-        purpose = 'collectible' if self.config.task.command == 'auto_main_collectible' else 'story'
+        collectible_store = (
+            CollectibleStore(getattr(self.config, 'config_name', 'default'))
+            if purpose == 'collectible'
+            else None
+        )
+        visited_collectible_chapters = set()
         states_by_key = {}
         home_restarts = 0
 
@@ -274,17 +286,107 @@ class Campaign(ModuleBase):
                     state_key = (chapter, self.current_difficulty, world.digest)
                     state = states_by_key.get(state_key)
                     if state is None:
-                        state = WorldState(world)
+                        state = WorldState(world, purpose=purpose)
+                        if purpose == 'collectible' and collectible_store is not None:
+                            state.hydrate_collectibles(
+                                collectible_store.get_chapter_items(self.current_difficulty, chapter),
+                                retry_likely=False,
+                            )
                         states_by_key[state_key] = state
 
-                    session = CampaignSession(self, world, state, purpose=purpose)
+                    if purpose == 'collectible' and collectible_store is not None:
+                        cur_bgr = cv2.cvtColor(self.device.image, cv2.COLOR_RGB2BGR)
+                        prog = read_minimap_relic_progress(
+                            cur_bgr,
+                            self.chapter_ocr,
+                            expected_total=len(world.items) if world.items else None,
+                        )
+                        if prog is not None:
+                            state.record_collectible_progress(prog[0], prog[1])
+                            collectible_store.record_chapter_progress(
+                                self.current_difficulty,
+                                chapter,
+                                prog[0],
+                                prog[1],
+                                unlocked=True,
+                                source='minimap',
+                                auto_confirm_full=True,
+                            )
+                            logger.info(
+                                f'第 {chapter} 章（{self.current_difficulty.upper()}）小地图收集进度：'
+                                f'{prog[0]}/{prog[1]}。'
+                            )
+                        if state.is_collectible_chapter_satisfied() or not world.items:
+                            logger.info(
+                                f'第 {chapter} 章（{self.current_difficulty.upper()}）收集品已满或无可收集项，'
+                                f'打开章节列表查找下一章节。'
+                            )
+                            visited_collectible_chapters.add(chapter)
+                            next_ch = scan_and_enter_next_chapter(
+                                self,
+                                page_session,
+                                collectible_store,
+                                self.current_difficulty,
+                                visited_collectible_chapters,
+                                current_chapter=chapter,
+                            )
+                            if next_ch is None:
+                                logger.info(f'自动主线收集品跨章扫描结束，累计耗时 {watch}。')
+                                return
+                            self.scene_controller.difficulty_target = (next_ch, self.current_difficulty)
+                            self.observer.reset_tracking()
+                            self.scene_controller.activate()
+                            continue
+
+                    session = CampaignSession(
+                        self,
+                        world,
+                        state,
+                        purpose=purpose,
+                        collectible_store=collectible_store,
+                    )
                     session.start()
                     result = session.execute_chapter(initial_obs=self.last_observation)
                     logger.info(f'第 {chapter} 章（{self.current_difficulty.upper()}）执行结束：{result}，累计耗时 {watch}。')
-                    if result == 'done':
-                        if purpose == 'collectible':
-                            logger.info('本章收集品已全部处理完毕，结束任务。')
+                    if purpose == 'collectible':
+                        # 章节结束后复核一次小地图进度并落盘，若仍未满且仅剩历史 likely_collected 则自动补跑一轮复核
+                        end_bgr = session.capture_field()
+                        end_prog = read_minimap_relic_progress(
+                            end_bgr,
+                            self.chapter_ocr,
+                            expected_total=len(world.items) if world.items else None,
+                        )
+                        if end_prog is not None:
+                            state.record_collectible_progress(end_prog[0], end_prog[1])
+                        state.reconcile_likely_collectibles()
+                        session.sync_collectible_store()
+                        if (
+                            result == 'done'
+                            and not state.is_collectible_chapter_satisfied()
+                            and state.reopen_likely_collectibles() > 0
+                            and chapter not in visited_collectible_chapters
+                        ):
+                            logger.info(f'第 {chapter} 章仍有缺口，对历史“可能已收集”点位执行一轮补漏复核。')
+                            visited_collectible_chapters.add(chapter)
+                            continue
+                        visited_collectible_chapters.add(chapter)
+                        next_ch = scan_and_enter_next_chapter(
+                            self,
+                            page_session,
+                            collectible_store,
+                            self.current_difficulty,
+                            visited_collectible_chapters,
+                            current_chapter=chapter,
+                        )
+                        if next_ch is None:
+                            logger.info(f'自动主线收集品全部可扫描章节已处理完毕，累计耗时 {watch}。')
                             return
+                        self.scene_controller.difficulty_target = (next_ch, self.current_difficulty)
+                        self.observer.reset_tracking()
+                        self.scene_controller.activate()
+                        continue
+
+                    if result == 'done':
                         remaining_alive = state.alive_combat_stages()
                         if remaining_alive:
                             raise RuntimeError(

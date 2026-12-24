@@ -7,6 +7,7 @@ from markdown_it import MarkdownIt
 
 from starlette.responses import JSONResponse, Response
 
+from module.campaign.collectible_store import CollectibleStore
 from module.campaign.world.canvas import render_chapter_map_png
 from module.logger import logger
 from module.webui.process_manager import ProcessManager
@@ -98,3 +99,95 @@ async def map_image(request):
         media_type='image/png',
         headers={'Cache-Control': 'no-cache', 'ETag': digest},
     )
+
+
+async def collectibles_overview(request):
+    """返回指定实例全 51 章主线收集品总览（各章列表 OCR 进度与五态汇总）。"""
+    name = request.path_params['name']
+    try:
+        validate_instance(name)
+    except InstanceNotFound as exc:
+        return JSONResponse({'error': str(exc)}, status_code=404)
+    difficulty = request.query_params.get('difficulty', 'normal').lower()
+    if difficulty not in ('normal', 'hard'):
+        return JSONResponse({'error': 'Invalid difficulty.'}, status_code=400)
+    try:
+        payload = await asyncio.to_thread(lambda: CollectibleStore(name).build_overview(difficulty))
+    except (OSError, ValueError, KeyError) as exc:
+        return JSONResponse({'error': str(exc)}, status_code=503)
+    return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
+
+
+async def collectibles_chapter(request):
+    """返回指定章节的补漏地图数据（收集品 2D 点位/五态/原因、EX 与设施标注）。"""
+    name = request.path_params['name']
+    try:
+        validate_instance(name)
+        chapter = int(request.path_params['chapter'])
+    except InstanceNotFound as exc:
+        return JSONResponse({'error': str(exc)}, status_code=404)
+    except ValueError:
+        return JSONResponse({'error': 'Invalid chapter.'}, status_code=400)
+    difficulty = request.query_params.get('difficulty', 'normal').lower()
+    if difficulty not in ('normal', 'hard'):
+        return JSONResponse({'error': 'Invalid difficulty.'}, status_code=400)
+    try:
+        payload = await asyncio.to_thread(lambda: CollectibleStore(name).build_chapter_detail(difficulty, chapter))
+    except (OSError, ValueError, KeyError) as exc:
+        return JSONResponse({'error': str(exc)}, status_code=404)
+    return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
+
+
+async def collectibles_update_item(request):
+    """手动更新单个收集品状态（confirmed / uncollected 等），方便用户补漏后同步。"""
+    name = request.path_params['name']
+    try:
+        validate_instance(name)
+        chapter = int(request.path_params['chapter'])
+        body = await request.json()
+    except InstanceNotFound as exc:
+        return JSONResponse({'error': str(exc)}, status_code=404)
+    except (ValueError, TypeError):
+        return JSONResponse({'error': 'Invalid request payload.'}, status_code=400)
+    difficulty = str(body.get('difficulty', 'normal')).lower()
+    item_id = str(body.get('item_id', '')).strip()
+    status = str(body.get('status', 'uncollected')).strip()
+    if difficulty not in ('normal', 'hard') or not item_id:
+        return JSONResponse({'error': 'Invalid difficulty or item_id.'}, status_code=400)
+    try:
+        def _update():
+            store = CollectibleStore(name)
+            store.set_item_manual(difficulty, chapter, item_id, status)
+            return store.build_chapter_detail(difficulty, chapter)
+
+        detail = await asyncio.to_thread(_update)
+    except (OSError, ValueError, KeyError) as exc:
+        return JSONResponse({'error': str(exc)}, status_code=400)
+    return JSONResponse(detail, headers={'Cache-Control': 'no-store'})
+
+
+async def collectibles_reset_chapter(request):
+    """清空指定章节的单点收集记录，便于下次运行重新扫描补漏。"""
+    name = request.path_params['name']
+    try:
+        validate_instance(name)
+        chapter = int(request.path_params['chapter'])
+        body = await request.json()
+    except InstanceNotFound as exc:
+        return JSONResponse({'error': str(exc)}, status_code=404)
+    except (ValueError, TypeError):
+        body = {}
+    difficulty = str(body.get('difficulty', 'normal')).lower()
+    clear_list = bool(body.get('clear_list_progress', False))
+    if difficulty not in ('normal', 'hard'):
+        return JSONResponse({'error': 'Invalid difficulty.'}, status_code=400)
+    try:
+        def _reset():
+            store = CollectibleStore(name)
+            store.reset_chapter(difficulty, chapter, clear_list_progress=clear_list)
+            return store.build_chapter_detail(difficulty, chapter)
+
+        detail = await asyncio.to_thread(_reset)
+    except (OSError, ValueError, KeyError) as exc:
+        return JSONResponse({'error': str(exc)}, status_code=400)
+    return JSONResponse(detail, headers={'Cache-Control': 'no-store'})

@@ -518,13 +518,13 @@ class NikkeAutoScript:
         """
         from module.campaign.campaign import Campaign
 
-        Campaign(config=self.config, device=self.device).run()
+        Campaign(config=self.config, device=self.device).run(purpose='story')
 
     def auto_main_collectible(self):
         """自动主线（收集品）任务入口，与剧情任务共用同一套推图流程。"""
         from module.campaign.campaign import Campaign
 
-        Campaign(config=self.config, device=self.device).run()
+        Campaign(config=self.config, device=self.device).run(purpose='collectible')
 
     def auto_tower(self):
         from module.daemon.auto_tower import AutoTower

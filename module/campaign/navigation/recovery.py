@@ -24,10 +24,15 @@ from module.campaign.vision.frame import (
 )
 from module.campaign.vision.localizer import COMPACT_MIN_ROAD_PIXELS
 from module.campaign.vision.observer import FrameObservation
+from module.campaign.vision.offscreen import squad_offscreen
 from module.logger import logger
 
 # 镜头因过场（EX 开启、开门、Boss 刷新等）偏离小队时，单轮恢复允许的最大拖回次数
 MAX_RECENTER_PANS = 10
+# 检测到离屏小队头像指示球时，单轮最多点击回正次数与两帧位置复核参数
+MAX_OFFSCREEN_CLICKS = 2
+OFFSCREEN_VERIFY_INTERVAL = 0.35
+OFFSCREEN_STABLE_TOL = 12.0
 # 拖回主镜头时，镜头中心已接近预期小队坐标却仍未见小队时的提前停止半径（世界单位）
 RECENTER_TARGET_TOL = 5.0
 # 离屏小队头像指示球位于「画面中心→小队」射线边缘，正中未偏移的拖屏起点而被 UI 吞掉手势；
@@ -65,6 +70,89 @@ def _squad_arrow_center(obs: FrameObservation) -> Optional[Tuple[float, float]]:
         if 'squad_arrow' in det.label and (best is None or det.confidence > best.confidence):
             best = det
     return (float(best.cx), float(best.cy)) if best is not None else None
+
+
+def _recenter_by_offscreen_portrait(
+    session,
+    field: Optional[np.ndarray],
+    obs: FrameObservation,
+    max_clicks: int = MAX_OFFSCREEN_CLICKS,
+) -> Tuple[FrameObservation, bool]:
+    """检测并点击画面边缘的离屏小队头像指示球，一键将镜头拉回小队位置。
+
+    采用连续两帧（间隔 0.35s、中心偏移 ≤12px）稳定复核后再点击，避免镜头滑动或瞬时亮斑触发误点；
+    点击后等待小地图停稳并重新全局观测。返回 `(最新观测, 是否已执行过点击)`。
+    """
+    cur_obs = obs
+    cur_field = field
+    clicks = 0
+    checks = 0
+    max_checks = max_clicks + 1
+
+    while clicks < max_clicks and checks < max_checks:
+        if cur_obs.accepted and cur_obs.squad_xyz is not None:
+            return cur_obs, clicks > 0
+        if (
+            cur_field is None
+            or cur_field.ndim != 3
+            or cur_field.shape[1::-1] != (CLIENT_W, CLIENT_H)
+            or minimap_state(cur_field) != 'compact'
+        ):
+            break
+
+        checks += 1
+        marker = squad_offscreen(cur_field, retry_bright_background=True)
+        if marker is None:
+            break
+
+        session.pause(OFFSCREEN_VERIFY_INTERVAL)
+        checked_field = session.capture_field()
+        session.raise_if_nonfield(checked_field)
+        if (
+            checked_field is None
+            or checked_field.ndim != 3
+            or checked_field.shape[1::-1] != (CLIENT_W, CLIENT_H)
+            or minimap_state(checked_field) != 'compact'
+        ):
+            break
+
+        current = squad_offscreen(checked_field, retry_bright_background=True)
+        if current is None:
+            # 头像指示球在复核窗口内消失，说明镜头可能已自行滑回小队视野，立即补测一帧。
+            new_obs = session.observe(checked_field, use_warm_start=False)
+            if new_obs.accepted:
+                session.merge_observation(new_obs)
+            return new_obs, clicks > 0
+
+        drift = float(np.linalg.norm(np.asarray(current['center']) - np.asarray(marker['center'])))
+        if drift > OFFSCREEN_STABLE_TOL:
+            cur_field = checked_field
+            continue
+
+        cx, cy = float(current['center'][0]), float(current['center'][1])
+        direction = float(current['direction'])
+        clicks += 1
+        logger.info(
+            f'检测到离屏小队头像指示球，点击回正镜头（第 {clicks}/{max_clicks} 次，'
+            f'中心 ({cx:.0f}, {cy:.0f})，朝向 {direction:.0f}°）。'
+        )
+        session.click_client(cx, cy)
+        session.pause(0.7)
+        settled = wait_minimap_settled(session, timeout=2.5)
+        if settled is None:
+            settled = session.capture_field()
+        session.raise_if_nonfield(settled)
+
+        new_obs = session.observe(settled, use_warm_start=False)
+        if new_obs.accepted:
+            session.merge_observation(new_obs)
+        cur_obs = new_obs
+        cur_field = settled
+        if cur_obs.accepted and cur_obs.squad_xyz is not None:
+            logger.info(f'点击离屏小队头像回正成功，已定位小队 3D {np.round(cur_obs.squad_xyz, 1).tolist()}。')
+            return cur_obs, True
+
+    return cur_obs, clicks > 0
 
 
 def _recenter_camera_to_squad(
@@ -270,8 +358,9 @@ def ensure_localized_frame(
     顺序：
     1. 复用已通过且包含小队的紧凑帧；
     2. 紧凑态等待稳态并全局定位（复用稳态末帧，避免重复截图与二次停稳等待）；
-    3. 若定位成功但小队不在视野内（如 EX/开门/Boss 刷新触发游戏视角自动聚焦），直接拖回主镜头找回小队；
-    4. 若定位未通过或拖回仍未找到小队，展开大地图获取 5× 视野定位/搜寻小队坐标后再收起并拖回。
+    3. 若未见小队，优先检测并点击画面边缘的离屏小队头像指示球一键回正；
+    4. 若无离屏头像但定位可用（如小队刚出紧凑视野或被亮背景淹没），按已知坐标/箭头拖回主镜头；
+    5. 若仍未找到小队，展开大地图获取 5× 视野定位/搜寻小队坐标后再收起并回正。
     """
     if initial_obs is not None and initial_obs.accepted and initial_obs.squad_xyz is not None and initial_obs.minimap_mode == 'compact':
         return initial_obs
@@ -288,6 +377,11 @@ def ensure_localized_frame(
     obs = session.observe(field, use_warm_start=False)
     if obs.accepted and obs.squad_xyz is not None:
         return obs
+
+    if obs.squad_xyz is None and _squad_arrow_center(obs) is None:
+        obs, _ = _recenter_by_offscreen_portrait(session, field, obs)
+        if obs.accepted and obs.squad_xyz is not None:
+            return obs
 
     last_squad = getattr(getattr(session, 'state', None), 'last_squad_xyz', None)
     if obs.squad_xyz is None and pan_usable_observation(obs):
@@ -343,22 +437,29 @@ def ensure_localized_frame(
         else last_squad
     )
     recentered_tried = False
+    offscreen_clicked = False
+    if obs_c.squad_xyz is None and _squad_arrow_center(obs_c) is None:
+        obs_c, offscreen_clicked = _recenter_by_offscreen_portrait(session, field_c, obs_c)
+        if obs_c.accepted and obs_c.squad_xyz is not None:
+            return obs_c
+        recentered_tried = offscreen_clicked
+
     if obs_c.squad_xyz is None and (
         pan_usable_observation(obs_c)
-        or (exp_root is not None and squad_hint is not None)
+        or (not offscreen_clicked and exp_root is not None and squad_hint is not None)
     ):
         recentered_tried = True
         obs_c = _recenter_camera_to_squad(
             session,
             obs_c,
             target_xyz=squad_hint,
-            fallback_root_xyz=exp_root,
+            fallback_root_xyz=None if offscreen_clicked else exp_root,
         )
         if obs_c.accepted and obs_c.squad_xyz is not None:
             return obs_c
 
     # 绝不裸返回 field_camera=None 的展开态观测，避免导航在 bring_into_view 立即失败并反复开关大地图
-    if obs_exp is not None and obs_exp.accepted and obs_exp.squad_xyz is not None:
+    if not offscreen_clicked and obs_exp is not None and obs_exp.accepted and obs_exp.squad_xyz is not None:
         enrich_field = session.capture_field() if recentered_tried else field_c
         session.raise_if_nonfield(enrich_field)
         enriched = _enrich_compact_from_expanded(session, enrich_field, obs_exp)

@@ -12,8 +12,11 @@ GOAL_REASONS = {
     'scout_recheck_spawned_stage': '复核疑似延迟/返程刷出的后续关卡',
     'advance_toward_unobserved_stage': '沿路网向未观测关卡方向推进',
     'nearest_collectible': '可达收集品中路径最短',
+    'collectible_after_flip_portal': '本区收集品已清，跨翻转电梯前往下一分区',
+    'collectible_clear_blocking_enemy': '清理紧邻收集品的普通敌人',
     'no_remaining_targets': '本章已无可处理战斗目标',
     'all_collectibles_processed': '本章收集品已全部处理完毕',
+    'collectibles_chapter_full': '本章收集品进度已满，提前结束',
     'collectibles_unreachable': '剩余收集品被阻断或不可达',
 }
 

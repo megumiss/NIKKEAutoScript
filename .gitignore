@@ -9,6 +9,7 @@
 config/deploy.yaml
 config/.security/
 config/.virtual_display/
+config/campaign_collectibles/
 config/nkas.json
 config/nkas2.json
 config/serial/state.json

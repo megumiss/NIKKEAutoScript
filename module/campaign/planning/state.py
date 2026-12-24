@@ -76,27 +76,56 @@ class TriggerRecord:
 
 @dataclass
 class ItemRecord:
-    """单个野外收集品的动态状态记录。"""
+    """单个野外收集品的动态状态记录。
+
+    状态语义：
+    - unknown：本轮尚未检查或仍待补漏；
+    - confirmed：确定已收集（计数递增、拾取弹窗确认、章节进度满额核销或用户手动确认）；
+    - likely_collected：可能已收集（小队精准到位且无收集提示或弹窗，疑似此前已拾取）；
+    - blocked_ex：紧邻未清 EX 关卡多次触发弹窗而跳过；
+    - unreachable：地形离网、局部定位失败（疑似旋转地形）、门/电梯不可达或连续导航失败。
+    """
 
     item_id: str
-    status: str = 'unknown'         # 'unknown' | 'collected' | 'skipped'
+    status: str = 'unknown'         # 'unknown' | 'confirmed' | 'likely_collected' | 'blocked_ex' | 'unreachable'
     failures: int = 0
+    ex_hits: int = 0
+    reason: str = ''
+    manual: bool = False
+
+
+# 收集品模式视觉辅助校准设施的置信度门槛（主线模式不启用视觉改写拓扑）
+COLLECTIBLE_CURTAIN_CONFIRM_CONF = 0.65
+COLLECTIBLE_TRIGGER_ON_CONFIRM_CONF = 0.72
+COLLECTIBLE_PORTAL_ROLE_CONFIRM_CONF = 0.75
 
 
 class WorldState:
     """单章单难度的跨帧动态事实记忆。"""
 
-    def __init__(self, world: ChapterWorld):
+    def __init__(self, world: ChapterWorld, purpose: str = 'story'):
         self.world = world
+        self.purpose = purpose  # 'story' | 'collectible'
         self.chapter = world.chapter
         self.difficulty = world.difficulty
         self.tick = 0
         self.last_squad_xyz: Optional[Tuple[float, float, float]] = None
+        # 收集品模式实时追踪本章小地图/章节列表进度，用于满额早停与实拾增量确认
+        self.collectible_progress: Optional[Tuple[int, int]] = None
+        self.collectible_session_confirmed: int = 0
+        self.collectible_target_delta: Optional[int] = None
+        # 本章所有主线必经机关集合（仅收集品模式区分主线门与支线门时使用）
+        self._main_route_triggers: Set[str] = set()
+        if world.route is not None:
+            for step in world.route.trigger_steps():
+                if step.blocks_main:
+                    self._main_route_triggers.add(step.id)
 
         self.stages: Dict[int, StageRecord] = {
             st.stage_id: StageRecord(
                 stage_id=st.stage_id,
-                status='unknown' if st.awake_load else 'dormant',
+                # 收集品模式通常在已推进/已通关章节运行，后波刷出的 EX 大概率已在场上，保守标 unknown 提前防护
+                status='unknown' if (st.awake_load or (purpose == 'collectible' and st.is_ex)) else 'dormant',
             )
             for st in world.stages
         }
@@ -176,7 +205,11 @@ class WorldState:
         return self._highest_squad_zone
 
     def sync_facilities_for_squad(self, squad_xyz: Sequence[float]) -> List[str]:
-        """中途接手或跨区后自动同步：小队已身处更高分区时，将前置分区的非重复门/电梯标为已解锁。"""
+        """中途接手或跨区后自动同步：小队已身处更高分区时，将前置分区的非重复门/电梯标为已解锁。
+
+        收集品模式下不凭高分区盲猜支线门（`blocks_main=False`）已开，避免玩家主线通关时
+        从未踩过的支线机关门被误判为开启；仅放行主线必经门，支线门交由视觉观测与门旁卡阻自愈处理。
+        """
         cur_zone = self.squad_zone(squad_xyz)
         if cur_zone <= self._highest_squad_zone:
             return []
@@ -189,6 +222,9 @@ class WorldState:
             portal_ids = self.world.portals_by_trigger.get(tr.id, ())
             # 可重复互斥门（如 Ch16 Door_D_1/D_2）不凭分区硬猜朝向，交给门旁卡阻自愈处理
             if any(self.world.door_by_id[did].repeatable for did in door_ids if did in self.world.door_by_id):
+                continue
+            # 收集品模式下，玩家可能只推过主线而未开支线门；若静态路线存在主线标注，仅乐观解锁主线必经机关
+            if self.purpose == 'collectible' and self._main_route_triggers and tr.id not in self._main_route_triggers:
                 continue
             changed = False
             for did in door_ids:
@@ -254,11 +290,64 @@ class WorldState:
             spawned.extend(self._wake_children(pid, from_combat_clear=False))
         return spawned
 
-    def update(self, obs: FrameObservation) -> None:
-        """并入单帧 3D 观测，更新关卡存活/清空状态与小队所在拓扑分区。
+    def _sync_collectible_visual_facilities(self, obs: FrameObservation) -> None:
+        """收集品模式下利用高置信度主场景视觉检测校准未知初始态的光幕门、支线机关与翻转电梯方向。
 
-        光幕门与地面机关不再由 YOLO 视觉分类改写状态，避免个别视角/遮挡误判污染拓扑。
+        仅在 purpose == 'collectible' 且存在可信主场景观测时调用，不改动主线推图模式既有契约：
+        - 检到高置信度能量幕且门当前标为 open（且非本会话实踩开启）-> 标回 closed；
+        - 检到高置信度已激活地面机关 -> 同步解锁其绑定的非重复门/电梯；
+        - 检到 portal_type=1 翻转电梯的起终点视觉角色（start/end）且同组无矛盾 -> 同步 reversed 朝向。
         """
+        if self.purpose != 'collectible' or obs.minimap_mode != 'compact':
+            return
+
+        for d_obs in obs.doors:
+            if d_obs.state != 'closed' or d_obs.confidence < COLLECTIBLE_CURTAIN_CONFIRM_CONF:
+                continue
+            drec = self.doors.get(d_obs.door_id)
+            if drec is not None and drec.status == 'open' and not self.is_door_physically_opened(d_obs.door_id):
+                self.mark_door_closed(d_obs.door_id)
+
+        for t_obs in obs.triggers:
+            if t_obs.state != 'on' or t_obs.confidence < COLLECTIBLE_TRIGGER_ON_CONFIRM_CONF:
+                continue
+            trec = self.triggers.get(t_obs.trigger_id)
+            if trec is None or trec.status == 'on':
+                continue
+            door_ids = self.world.doors_by_trigger.get(t_obs.trigger_id, ())
+            if any(self.world.door_by_id[did].repeatable for did in door_ids if did in self.world.door_by_id):
+                continue
+            trec.status = 'on'
+            for did in door_ids:
+                drec = self.doors.get(did)
+                if drec is not None and drec.status == 'closed':
+                    drec.status = 'open'
+            for pid in self.world.portals_by_trigger.get(t_obs.trigger_id, ()):
+                prec = self.portal_sets.get(pid)
+                if prec is not None and prec.status == 'locked':
+                    prec.status = 'active'
+
+        # 翻转电梯（portal_type=1）视觉判向：start 对应当前有效入口，end 对应当前出口
+        if obs.portals:
+            votes: Dict[str, Set[bool]] = {}
+            for p_obs in obs.portals:
+                if p_obs.role not in ('start', 'end') or p_obs.confidence < COLLECTIBLE_PORTAL_ROLE_CONFIRM_CONF:
+                    continue
+                for ps in self.world.portal_sets:
+                    if ps.portal_type != 1:
+                        continue
+                    if p_obs.portal_id == ps.enter_id:
+                        votes.setdefault(ps.id, set()).add(p_obs.role == 'end')
+                    elif p_obs.portal_id == ps.exit_id:
+                        votes.setdefault(ps.id, set()).add(p_obs.role == 'start')
+            for ps_id, dirs in votes.items():
+                if len(dirs) == 1:
+                    prec = self.portal_sets.get(ps_id)
+                    if prec is not None:
+                        prec.reversed = next(iter(dirs))
+
+    def update(self, obs: FrameObservation) -> None:
+        """并入单帧 3D 观测，更新关卡存活/清空状态、小队拓扑分区及收集品模式设施校准。"""
         self.tick += 1
         if not obs.accepted:
             return
@@ -266,6 +355,8 @@ class WorldState:
         if obs.squad_xyz is not None:
             self.last_squad_xyz = obs.squad_xyz
             self.sync_facilities_for_squad(obs.squad_xyz)
+
+        self._sync_collectible_visual_facilities(obs)
 
         # 1. 更新小地图检出的存活敌人（阳性证据）
         seen_stage_ids: Set[int] = set()
@@ -419,17 +510,134 @@ class WorldState:
         if rec is not None:
             rec.failures += 1
 
-    def mark_item_collected(self, item_id: str):
-        rec = self.items.get(item_id)
-        if rec is not None:
-            rec.status = 'collected'
+    def hydrate_collectibles(self, saved_items: Dict[str, dict], *, retry_likely: bool = False) -> None:
+        """从持久化存储水合本章已确定收集或用户手动确认的点位，避免重复往返已收集目标。
 
-    def mark_item_failed(self, item_id: str):
+        默认仅跳过已确认（confirmed）点位；若 retry_likely 为 False 且章节内已有 likely_collected
+        记录，本轮仅在仍有未查点或尚未满额时按需复查。
+        """
+        for item_id, rec in self.items.items():
+            saved = saved_items.get(item_id)
+            if not isinstance(saved, dict):
+                continue
+            status = str(saved.get('status') or 'uncollected')
+            manual = bool(saved.get('manual', False))
+            reason = str(saved.get('reason') or '')
+            if status in ('confirmed', 'collected'):
+                rec.status = 'confirmed'
+                rec.reason = reason
+                rec.manual = manual
+            elif status == 'likely_collected' and not retry_likely:
+                rec.status = 'likely_collected'
+                rec.reason = reason
+                rec.manual = manual
+
+    def record_collectible_progress(self, collected: int, total: int) -> None:
+        """同步本章最新读取到的收集品进度，并初始化本轮仍需补齐的剩余缺口。"""
+        if total <= 0 or collected < 0 or collected > total:
+            return
+        prev = self.collectible_progress
+        self.collectible_progress = (int(collected), int(total))
+        if prev is None and self.collectible_target_delta is None:
+            self.collectible_target_delta = max(0, int(total) - int(collected))
+
+    def is_collectible_chapter_satisfied(self) -> bool:
+        """判断本章收集品是否已达满额或已完成本轮应补缺口（允许提前结束本章）。"""
+        if self.collectible_progress is not None:
+            done, total = self.collectible_progress
+            if total > 0 and done >= total:
+                return True
+        if self.collectible_target_delta is not None and self.collectible_target_delta >= 0:
+            if self.collectible_session_confirmed >= self.collectible_target_delta:
+                return True
+        return False
+
+    def mark_item_status(self, item_id: str, status: str, reason: str = '', *, confirmed_now: bool = False):
+        """显式设置收集品动态状态与原因，并在本次实拾确认时累加本轮实拾计数。"""
         rec = self.items.get(item_id)
-        if rec is not None:
-            rec.failures += 1
-            if rec.failures >= MAX_TARGET_FAILURES:
-                rec.status = 'skipped'
+        if rec is None:
+            return
+        if status == 'collected':
+            status = 'confirmed'
+        elif status == 'skipped':
+            status = 'unreachable'
+        was_confirmed = rec.status == 'confirmed'
+        rec.status = status
+        if reason:
+            rec.reason = reason
+        if status == 'confirmed' and confirmed_now and not was_confirmed:
+            self.collectible_session_confirmed += 1
+
+    def mark_item_collected(self, item_id: str, reason: str = '已确认拾取', *, confirmed_now: bool = True):
+        """兼容接口：将收集品标为确定已收集（confirmed）。"""
+        self.mark_item_status(item_id, 'confirmed', reason, confirmed_now=confirmed_now)
+
+    def mark_item_likely_collected(self, item_id: str, reason: str = '已到位无收集提示，疑似此前已收集'):
+        """将已精准到位但无光点与弹窗的收集品标为可能已收集（likely_collected）。"""
+        self.mark_item_status(item_id, 'likely_collected', reason)
+
+    def mark_item_ex_hit(self, item_id: str, ex_label: str = '', max_hits: int = 2) -> bool:
+        """记录靠近收集品时误触 EX 弹窗次数；达到上限后标记 blocked_ex 并返回 True。"""
+        rec = self.items.get(item_id)
+        if rec is None:
+            return False
+        rec.ex_hits += 1
+        if rec.ex_hits >= max_hits:
+            suffix = f'（{ex_label}）' if ex_label else ''
+            rec.status = 'blocked_ex'
+            rec.reason = f'紧邻未清 EX 关卡{suffix}，连续触发弹窗已跳过'
+            return True
+        return False
+
+    def mark_item_failed(self, item_id: str, reason: str = '导航到达失败', *, immediate: bool = False):
+        """累加收集品失败计数，超限或显式不可达时标为 unreachable。"""
+        rec = self.items.get(item_id)
+        if rec is None:
+            return
+        rec.failures += 1
+        if reason:
+            rec.reason = reason
+        if immediate or rec.failures >= MAX_TARGET_FAILURES:
+            rec.status = 'unreachable'
+
+    def confirmed_item_count(self) -> int:
+        """返回本章已确定收集（confirmed）的点位数量。"""
+        return sum(1 for rec in self.items.values() if rec.status == 'confirmed')
+
+    def can_be_likely_collected(self) -> bool:
+        """结合小地图已收集计数判断本章是否仍存在“此前已收集”的未解释配额。
+
+        当已确认数（confirmed）已达到或超过小地图已收计数时，剩余未确认点位在数学上
+        不可能已被提前收集，禁止再标为 `likely_collected`。
+        """
+        if self.collectible_progress is None:
+            return True
+        done, _ = self.collectible_progress
+        return self.confirmed_item_count() < int(done)
+
+    def reconcile_likely_collectibles(self) -> int:
+        """当已确认数已等于小地图已收计数且本章未满时，将不可能为“此前已收”的 likely_collected 改为 unreachable。"""
+        if self.collectible_progress is None:
+            return 0
+        done, total = self.collectible_progress
+        if total <= 0 or done >= total or self.confirmed_item_count() < done:
+            return 0
+        changed = 0
+        for rec in self.items.values():
+            if rec.status == 'likely_collected' and not rec.manual:
+                rec.status = 'unreachable'
+                rec.reason = f'本章计数 {done}/{total} 表明该点位尚未收集，但到位后未触发拾取提示'
+                changed += 1
+        return changed
+
+    def reopen_likely_collectibles(self) -> int:
+        """当本章进度仍未满且已无未查点位时，重开一轮历史 likely_collected 点位进行复核。"""
+        count = 0
+        for rec in self.items.values():
+            if rec.status == 'likely_collected' and not rec.manual and rec.failures < MAX_TARGET_FAILURES:
+                rec.status = 'unknown'
+                count += 1
+        return count
 
     def blocking_doors(self) -> List[DoorObj]:
         """返回当前处于关闭态的光幕门列表。"""
@@ -597,6 +805,16 @@ class WorldState:
         return empty_after
 
     def summary_text(self) -> str:
+        if self.purpose == 'collectible':
+            confirmed = sum(1 for rec in self.items.values() if rec.status == 'confirmed')
+            likely = sum(1 for rec in self.items.values() if rec.status == 'likely_collected')
+            ex_blk = sum(1 for rec in self.items.values() if rec.status == 'blocked_ex')
+            unreach = sum(1 for rec in self.items.values() if rec.status == 'unreachable')
+            prog = f'，进度 {self.collectible_progress[0]}/{self.collectible_progress[1]}' if self.collectible_progress else ''
+            return (
+                f'第 {self.chapter} 章({self.difficulty.upper()}) 收集品第 {self.tick} 拍：'
+                f'确认 {confirmed}，可能 {likely}，EX阻挡 {ex_blk}，不可达 {unreach}/{len(self.items)}{prog}'
+            )
         alive_n = sum(1 for st in self.alive_combat_stages() if st.category_name in ('normal', 'scenario'))
         alive_b = sum(1 for st in self.alive_combat_stages() if st.is_boss)
         cleared = sum(1 for rec in self.stages.values() if rec.status in ('cleared', 'empty'))

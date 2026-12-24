@@ -488,6 +488,27 @@ def build_webui_snapshot(
             'blocks': blocks,
             'mechanisms': mechanisms,
         }
+        if state.purpose == 'collectible':
+            memory['collectibles'] = [
+                {
+                    'id': it.id,
+                    'label': it.game_object,
+                    'position': list(w2c(it.pos)),
+                    'status': (
+                        'uncollected'
+                        if state.items[it.id].status == 'unknown'
+                        else state.items[it.id].status
+                    ),
+                    'reason': state.items[it.id].reason,
+                }
+                for it in world.items
+                if it.id in state.items
+            ]
+            if state.collectible_progress is not None:
+                memory['collectible_progress'] = [
+                    int(state.collectible_progress[0]),
+                    int(state.collectible_progress[1]),
+                ]
         if action is not None and action.target_xyz is not None and action.kind not in ('done', 'none'):
             goal_dict = {
                 'kind': action.kind,
@@ -541,10 +562,18 @@ def build_webui_snapshot(
 class CampaignSession(CampaignBaseSession):
     """单章 3D 推图运行会话：统一封装安全输入、观测、战斗接管与目标循环。"""
 
-    def __init__(self, owner, world: ChapterWorld, state: WorldState, purpose: str = 'story'):
+    def __init__(
+        self,
+        owner,
+        world: ChapterWorld,
+        state: WorldState,
+        purpose: str = 'story',
+        collectible_store=None,
+    ):
         self.world = world
         self.state = state
         self.purpose = purpose
+        self.collectible_store = collectible_store
         self.observer: CampaignObserver = owner.observer
         self.observer.bind(world.chapter, world.difficulty)
 
@@ -644,6 +673,37 @@ class CampaignSession(CampaignBaseSession):
         self.state.update(obs)
         if publish and obs.accepted:
             self.publish_webui(obs, self.last_action)
+
+    def sync_collectible_store(self) -> None:
+        """将当前章节内存中的收集品状态与小地图进度落盘到持久化存储（收集品模式有效）。"""
+        store = self.collectible_store
+        if store is None or self.purpose != 'collectible':
+            return
+        for item_id, rec in self.state.items.items():
+            if rec.status == 'unknown':
+                continue
+            store.record_item_status(
+                self.world.difficulty,
+                self.world.chapter,
+                item_id,
+                rec.status,
+                rec.reason,
+                manual=rec.manual,
+                save=False,
+            )
+        if self.state.collectible_progress is not None:
+            done, total = self.state.collectible_progress
+            store.record_chapter_progress(
+                self.world.difficulty,
+                self.world.chapter,
+                done,
+                total,
+                unlocked=True,
+                source='minimap',
+                auto_confirm_full=True,
+                save=False,
+            )
+        store.save()
 
     def clear_active_action(self):
         """清空已完成或失效的当前动作与目的地预览缓存，防止转场/战后界面闪回旧路线。"""

@@ -97,12 +97,13 @@ class ObservedTrigger:
 
 @dataclass(frozen=True)
 class ObservedPortal:
-    """主场景中观测到的已知传送门/电梯。"""
+    """主场景中观测到的已知传送门/电梯（含起终点视觉角色，供翻转电梯判向）。"""
 
     portal_id: str
     game_object: str
     screen_uv: Tuple[float, float]
     confidence: float = 0.0
+    role: str = 'unknown'                       # 'start' | 'end' | 'unknown'
 
 
 @dataclass(frozen=True)
@@ -665,7 +666,7 @@ class CampaignObserver:
         return results
 
     def _observe_portals(self, world: ChapterWorld, pose: FieldCameraPose, pt_dets: List[Detection]) -> List[ObservedPortal]:
-        """一对一关联主场景检出的电梯/传送门底座，返回实测检测框中心供过电梯精准点击。"""
+        """一对一关联主场景检出的电梯/传送门底座，返回实测检测框中心与起终点角色供过电梯与翻转判向。"""
         if not world.portals or not pt_dets:
             return []
         pts = np.asarray([p.pos for p in world.portals], dtype=np.float64)
@@ -673,5 +674,11 @@ class CampaignObserver:
         for pi, di, _ in self._match_screen_entities(pts, pose, pt_dets, SCENE_MATCH_MAX_PX + 25.0):
             portal = world.portals[pi]
             det = pt_dets[di]
-            results.append(ObservedPortal(portal.id, portal.game_object, (round(det.cx, 1), round(det.cy, 1)), det.confidence))
+            if det.label == 'scene_elevator_start':
+                role = 'start'
+            elif det.label == 'scene_elevator_end':
+                role = 'end'
+            else:
+                role = 'unknown'
+            results.append(ObservedPortal(portal.id, portal.game_object, (round(det.cx, 1), round(det.cy, 1)), det.confidence, role))
         return results

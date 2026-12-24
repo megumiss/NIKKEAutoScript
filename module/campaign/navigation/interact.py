@@ -1,7 +1,9 @@
 """基于游戏真值 3D 实体的高层交互动作：交战、踩机关解封、拾取收集品与定点展开侦察。"""
 
+import time
 from typing import Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 
 from module.campaign.navigation.camera_pan import FIELD_SAFE_BOUNDS, inside_bounds
@@ -9,11 +11,16 @@ from module.campaign.navigation.navigator import FIELD_CLAMPED_BOUNDS, Navigator
 from module.campaign.noncombat import SceneRequired
 from module.campaign.planning.planner import PlannedAction
 from module.campaign.planning.scout import choose_scout_target
-from module.campaign.vision.frame import is_hud_point
+from module.campaign.scene_session import ENTRY_CLOSE_POINT, SETTLE_TAP_INTERVAL
+from module.campaign.vision import battle
+from module.campaign.vision.frame import is_hud_point, minimap_state
 from module.campaign.vision.observer import FrameObservation
+from module.campaign.vision.relic_ocr import read_minimap_relic_progress
 from module.logger import logger
 
 MAX_BATTLE_RETRIES = 2
+# 到位后贴近补点与交互点击的统一最大重试次数（覆盖推图遇敌/踩机关与收集品贴近/点光点）
+MAX_APPROACH_RETRIES = 3
 # 踩机关步行到位与最终 3D 确认半径（世界单位）：不依赖 YOLO 猜 off/on，纯以小队 3D 坐标踩中为准
 TRIGGER_ARRIVAL_TOL = 1.5
 TRIGGER_CONFIRM_RADIUS = 1.8
@@ -157,9 +164,15 @@ def engage_enemy(session, navigator: Navigator, action: PlannedAction, obs: Fram
         )
 
     if outcome.status == 'arrived' and cur_obs.field_camera is not None and action.target_xyz is not None:
-        # 已走到附近但未自动弹战斗窗时，先确保落点在安全点击区内再补点一次敌人 3D 坐标
-        click_uv, cur_obs = navigator.bring_into_view(action.target_xyz, cur_obs)
-        if click_uv is not None:
+        # 已走到附近但未自动弹战斗窗时，最多补点贴近 3 次敌人 3D 坐标（每轮重观测刷新视角与站位）
+        for attempt in range(1, MAX_APPROACH_RETRIES + 1):
+            click_uv, cur_obs = navigator.bring_into_view(action.target_xyz, cur_obs)
+            if click_uv is None:
+                break
+            logger.info(
+                f'敌人 {action.label} 到位未触发战斗（第 {attempt}/{MAX_APPROACH_RETRIES} 次补点），'
+                f'点击 ({click_uv[0]:.0f}, {click_uv[1]:.0f}) 贴近。'
+            )
             session.click_client(click_uv[0], click_uv[1])
             session.pause(1.2)
             field = session.capture_field()
@@ -175,6 +188,10 @@ def engage_enemy(session, navigator: Navigator, action: PlannedAction, obs: Fram
             except SceneRequired:
                 session.state.mark_stage_engaged(action.stage_id)
                 raise
+            new_obs = session.observe(field, use_warm_start=True)
+            if new_obs.accepted:
+                session.merge_observation(new_obs, publish=False)
+                cur_obs = new_obs
 
     if outcome.status != 'blocked':
         session.state.mark_stage_failed(action.stage_id)
@@ -302,22 +319,26 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
         if cur_obs.squad_xyz is not None else float('inf')
     )
 
-    # 若停在机关边缘（1.8u ~ 5.5u），再精准补点一次机关中心确保小队真正踩上按钮（优先 YOLO 实测框）
-    if outcome.status != 'blocked' and TRIGGER_CONFIRM_RADIUS < dist <= 5.5:
-        resolved = _resolve_trigger_click(cur_obs, True)
-        click_uv: Optional[Tuple[float, float]] = None
-        click_source = '3D 投影'
-        if resolved is not None:
-            click_uv, click_source = resolved
-        else:
-            click_uv, cur_obs = navigator.bring_into_view(action.target_xyz, cur_obs)
-            resolved_after = _resolve_trigger_click(cur_obs, True)
-            if resolved_after is not None:
-                click_uv, click_source = resolved_after
-        if click_uv is not None:
+    # 若停在机关边缘（1.8u ~ 5.5u），最多精准补点 3 次机关中心确保小队真正踩上按钮（优先 YOLO 实测框）
+    if outcome.status != 'blocked':
+        for attempt in range(1, MAX_APPROACH_RETRIES + 1):
+            if not (TRIGGER_CONFIRM_RADIUS < dist <= 5.5):
+                break
+            resolved = _resolve_trigger_click(cur_obs, True)
+            click_uv: Optional[Tuple[float, float]] = None
+            click_source = '3D 投影'
+            if resolved is not None:
+                click_uv, click_source = resolved
+            else:
+                click_uv, cur_obs = navigator.bring_into_view(action.target_xyz, cur_obs)
+                resolved_after = _resolve_trigger_click(cur_obs, True)
+                if resolved_after is not None:
+                    click_uv, click_source = resolved_after
+            if click_uv is None:
+                break
             logger.info(
-                f'机关 {action.label} 距中心 {dist:.1f}，补点精准落点 '
-                f'({click_uv[0]:.0f}, {click_uv[1]:.0f}) [{click_source}] 踩实。'
+                f'机关 {action.label} 距中心 {dist:.1f}（第 {attempt}/{MAX_APPROACH_RETRIES} 次补点），'
+                f'点击 ({click_uv[0]:.0f}, {click_uv[1]:.0f}) [{click_source}] 踩实。'
             )
             session.click_client(click_uv[0], click_uv[1])
             wait_state, new_obs = navigator.wait_settled(
@@ -351,18 +372,457 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
     return cur_obs
 
 
-def collect_item(session, navigator: Navigator, action: PlannedAction, obs: FrameObservation) -> FrameObservation:
-    """导航至野外遗物 3D 位置并触发拾取。"""
-    assert action.path is not None
-    logger.info(f'前往收集品 {action.label}（3D 距离 {action.path.distance:.1f}）')
-    outcome = navigator.move_along_path(action.path, obs, arrival_tol=2.2, stop_on_battle=False)
-    cur_obs = outcome.observation or obs
-    if outcome.status == 'arrived':
-        session.pause(1.0)
-        session.state.mark_item_collected(action.target_id)
-        logger.info(f'收集品 {action.label} 已到位处理。')
+# 收集品附近匹配 scene_collectible_indicator 的最大屏幕像素误差
+COLLECTIBLE_INDICATOR_MAX_PX = 240.0
+# HIDDEN REWARD 弹窗蓝底「确认」按钮（1776×999 客户区实测中心 (888, 605)，宽 208×高 52）
+COLLECTIBLE_CONFIRM_DEFAULT_POINT = (888.0, 605.0)
+# 通用收集品/剧情提示弹窗空白关闭点击点（1776×999 下方中央安全区，避开底部导航按钮）
+COLLECTIBLE_POPUP_DISMISS_POINT = (888.0, 860.0)
+# HIDDEN REWARD 弹窗蓝底按钮检索区与 HSV 阈值
+COLLECTIBLE_CONFIRM_ROI = (600, 500, 1176, 860)
+COLLECTIBLE_CONFIRM_HSV_LOW = (88, 135, 135)
+COLLECTIBLE_CONFIRM_HSV_HIGH = (118, 255, 255)
+
+
+def _find_collectible_confirm_button(image) -> Optional[Tuple[float, float, str]]:
+    """在非野外弹窗画面中定位蓝底「确认」按钮，返回 `(cx, cy, kind)`。
+
+    仅应在确认画面处于弹窗态（紧凑小地图不可见且非战斗准备弹窗）时调用：
+    - 居中单按钮（如 HIDDEN REWARD 的 `✓ 确认`，|cx - 888| <= 65）：返回 `'confirm'` 与按钮中心；
+    - 偏右双按钮（左侧取消/关闭 + 右侧蓝底前往）：返回 `'cancel_left'` 与左镜像位置，避免误点跳离野外。
+    """
+    if image is None or image.ndim != 3:
+        return None
+    h, w = image.shape[:2]
+    x1, y1, x2, y2 = COLLECTIBLE_CONFIRM_ROI
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    hsv = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, COLLECTIBLE_CONFIRM_HSV_LOW, COLLECTIBLE_CONFIRM_HSV_HIGH)
+    num, _, stats, centroids = cv2.connectedComponentsWithStats(mask)
+    best = None
+    for idx in range(1, num):
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        if area < 4200 or not (130 <= bw <= 360) or not (34 <= bh <= 86):
+            continue
+        fill = area / float(max(bw * bh, 1))
+        if fill < 0.65:
+            continue
+        cx = float(x1 + centroids[idx][0])
+        cy = float(y1 + centroids[idx][1])
+        if best is None or area > best[0]:
+            best = (area, cx, cy)
+    if best is None:
+        return None
+    _, cx, cy = best
+    center_x = w * 0.5
+    if abs(cx - center_x) <= 65.0:
+        return (cx, cy, 'confirm')
+    if cx > center_x + 65.0:
+        # 双按钮弹窗右偏蓝底按钮多为“前往查看”，点左侧对称取消/关闭区以留在野外
+        return (float(w - cx), cy, 'cancel_left')
+    return (cx, cy, 'confirm')
+
+
+def _find_nearby_collectible_indicator(
+    session,
+    target_xyz: Sequence[float],
+    obs: Optional[FrameObservation],
+) -> Optional[Tuple[float, float]]:
+    """在主场景 YOLO 检测框中查找紧邻目标 3D 投屏或小队脚下的收集品提示光点（scene_collectible_indicator）。"""
+    if obs is None or obs.field_camera is None or not obs.scene_detections:
+        return None
+    ind_dets = [d for d in obs.scene_detections if d.label == 'scene_collectible_indicator']
+    if not ind_dets:
+        return None
+    anchors = []
+    uv, _, ok = session.observer.field_cam.world_to_screen(
+        np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
+        obs.field_camera,
+    )
+    if ok[0]:
+        anchors.append((float(uv[0, 0]), float(uv[0, 1])))
+    if obs.squad_xyz is not None:
+        suv, _, sok = session.observer.field_cam.world_to_screen(
+            np.asarray(obs.squad_xyz, dtype=np.float64).reshape(1, 3),
+            obs.field_camera,
+        )
+        if sok[0]:
+            anchors.append((float(suv[0, 0]), float(suv[0, 1])))
+    if not anchors:
+        return None
+    best = None
+    for det in ind_dets:
+        if not _trigger_uv_clickable((det.cx, det.cy), allow_clamped=True):
+            continue
+        err = min(float(np.hypot(det.cx - au, det.cy - av)) for au, av in anchors)
+        if err > COLLECTIBLE_INDICATOR_MAX_PX:
+            continue
+        key = (err, -det.confidence)
+        if best is None or key < best[0]:
+            best = (key, det)
+    if best is None:
+        return None
+    det = best[1]
+    return (float(det.cx), float(det.cy))
+
+
+def _handle_collectible_popup_or_battle(
+    session,
+    action: PlannedAction,
+    field,
+    *,
+    wait_seconds: float = 2.0,
+) -> Tuple[str, Optional[FrameObservation]]:
+    """处理拾取收集品后可能出现的奖励弹窗（含 HIDDEN REWARD 确认按钮）、剧情、EX 误触或普通怪战斗弹窗。
+
+    返回 `(event, latest_obs)`，event 取值：
+    - `'reward_popup'`：捕获并关闭了非战斗拾取奖励/继续弹窗；
+    - `'ex_hit'`：误触 EX 准备弹窗并已关闭；
+    - `'battle_cleared'`：触发普通怪准备弹窗并已自动打完；
+    - `'none'`：未见弹窗，画面保持紧凑野外。
+    """
+    now = time.monotonic()
+    deadline = now + float(wait_seconds)
+    hard_deadline = now + max(float(wait_seconds) + 10.0, 12.0)
+    saw_reward = False
+    field_frames = 0
+    fallback_taps = 0
+    cur_field = field
+
+    while True:
+        if session.battle_popup_visible(cur_field):
+            if battle.ex_stage(cur_field):
+                session.popup(cur_field)
+                session.pause(0.6)
+                hit_limit = session.state.mark_item_ex_hit(action.target_id, action.near_ex_label or '')
+                if hit_limit:
+                    logger.warning(f'收集品 {action.label} 连续触发 EX 准备弹窗，标记 EX 阻挡并跳过。')
+                else:
+                    logger.warning(f'收集品 {action.label} 触发 EX 准备弹窗，已关闭并准备换角重试。')
+                return 'ex_hit', None
+            new_obs = finish_battle_takeover(
+                session,
+                fail_message=f'收集品 {action.label} 附近遇普通敌人战败达到上限，停止任务。',
+            )
+            return 'battle_cleared', new_obs
+
+        skip_score, skip_pt = battle.story_skip(cur_field)
+        if skip_pt is not None and skip_score >= battle.STORY_SKIP_THRESHOLD:
+            session.tap(tuple(skip_pt), 1.0)
+            saw_reward = True
+            field_frames = 0
+            deadline = min(hard_deadline, max(deadline, time.monotonic() + 2.5))
+            session.pause(0.55)
+            cur_field = session.capture_field()
+            continue
+
+        cont_score, cont_pt = battle.continue_prompt(cur_field)
+        if cont_pt is not None and cont_score >= battle.CONTINUE_THRESHOLD:
+            session.tap(tuple(cont_pt), SETTLE_TAP_INTERVAL)
+            saw_reward = True
+            field_frames = 0
+            deadline = min(hard_deadline, max(deadline, time.monotonic() + 2.5))
+            session.pause(0.55)
+            cur_field = session.capture_field()
+            continue
+
+        if minimap_state(cur_field) == 'compact':
+            field_frames += 1
+            if saw_reward and field_frames >= 2:
+                return 'reward_popup', None
+            if not saw_reward and time.monotonic() >= deadline:
+                return 'none', None
+        else:
+            # 紧凑小地图被拾取奖励弹窗遮盖（且非战斗准备弹窗）：优先点击检测到的蓝底「确认」按钮
+            field_frames = 0
+            saw_reward = True
+            confirm_hit = _find_collectible_confirm_button(cur_field)
+            if confirm_hit is not None:
+                cx, cy, btn_kind = confirm_hit
+                logger.info(
+                    f'收集品 {action.label} 检测到拾取奖励弹窗按钮（{btn_kind}），点击 ({cx:.0f}, {cy:.0f}) 关闭。'
+                )
+                session.tap((cx, cy), 0.9)
+            else:
+                # 弹窗淡入或无蓝底按钮时交替点击标准确认区与下方空白关闭区
+                fallback_pt = (
+                    COLLECTIBLE_CONFIRM_DEFAULT_POINT
+                    if fallback_taps % 2 == 0
+                    else COLLECTIBLE_POPUP_DISMISS_POINT
+                )
+                fallback_taps += 1
+                session.tap(fallback_pt, 0.9)
+            deadline = min(hard_deadline, max(deadline, time.monotonic() + 2.5))
+
+        if time.monotonic() >= hard_deadline:
+            logger.warning(f'收集品 {action.label} 弹窗清理达到上限时间，结束当前等待。')
+            return ('reward_popup' if saw_reward else 'none'), None
+        session.pause(0.45)
+        cur_field = session.capture_field()
+
+
+def _read_progress_safe(session, field) -> Optional[Tuple[int, int]]:
+    """读取当前紧凑小地图右下角收集品进度并同步状态机。"""
+    reader = getattr(session.owner, 'chapter_ocr', None)
+    if reader is None:
+        return None
+    expected_total = len(session.world.items) if session.world.items else None
+    prog = read_minimap_relic_progress(field, reader, expected_total=expected_total)
+    if prog is not None:
+        session.state.record_collectible_progress(prog[0], prog[1])
+    return prog
+
+
+def _collectible_probe_xyz(
+    raw_xyz: Sequence[float],
+    target_xyz: Sequence[float],
+    squad_xyz: Optional[Sequence[float]],
+    step_index: int,
+) -> Optional[Tuple[float, float, float]]:
+    """生成第 `step_index`（0-based）次收集品贴近微调的 3D 地面落点。
+
+    部分遗失物元数据存在负高度（如 y=-0.6 埋在地面下），直接按原始 y 投影到屏幕会向画面下方偏移，
+    反而把小队往远离点位的方向点走；因此贴近投影统一压平至当前可行走地面高度 `ground_y`，
+    并在后续尝试沿接近方向及切向做小幅探步以踩进岩缝/路缘触发半径。
+    """
+    ground_y = float(squad_xyz[1]) if squad_xyz is not None else float(target_xyz[1])
+    rx, rz = float(raw_xyz[0]), float(raw_xyz[2])
+    tx, tz = float(target_xyz[0]), float(target_xyz[2])
+    sx = float(squad_xyz[0]) if squad_xyz is not None else tx
+    sz = float(squad_xyz[2]) if squad_xyz is not None else tz
+
+    dx, dz = rx - sx, rz - sz
+    horiz = float(np.hypot(dx, dz))
+    if horiz > 4.8:
+        return None
+
+    if step_index == 0:
+        return (rx, ground_y, rz)
+
+    if horiz >= 0.2:
+        ux, uz = dx / horiz, dz / horiz
     else:
-        session.state.mark_item_failed(action.target_id)
+        ux, uz = 0.0, 1.0
+
+    if step_index == 1:
+        # 沿小队->遗失物方向额外前推 0.9u，越过小队碰撞半径压进岩缝或路边
+        return (rx + ux * 0.9, ground_y, rz + uz * 0.9)
+
+    if step_index == 2:
+        # 若投影可走点与原始点有明显偏移则补踩可走点，否则做切向小幅探步
+        if float(np.hypot(tx - rx, tz - rz)) >= 0.35:
+            return (tx, ground_y, tz)
+        return (rx - uz * 0.9, ground_y, rz + ux * 0.9)
+    return None
+
+
+def collect_item(session, navigator: Navigator, action: PlannedAction, obs: FrameObservation) -> FrameObservation:
+    """导航至野外收集品 3D 位置并执行多步到位 + 三级验证拾取（计数递增/弹窗/光点消失 -> 确定收集）。"""
+    assert action.path is not None and action.target_xyz is not None
+    raw_xyz = action.raw_target_xyz or action.target_xyz
+    logger.info(
+        f'前往收集品 {action.label}（3D 距离 {action.path.distance:.1f}'
+        f'{f"，紧邻 EX {action.near_ex_label}" if action.near_ex_label else ""}）'
+    )
+
+    before_field = session.capture_field()
+    before_prog = _read_progress_safe(session, before_field)
+    if session.state.is_collectible_chapter_satisfied():
+        logger.info('出发前复核小地图计数已满额，提前结束本章收集。')
+        session.sync_collectible_store()
+        return obs
+
+    try:
+        outcome = navigator.move_along_path(action.path, obs, arrival_tol=2.4, stop_on_battle=True)
+    except SceneRequired:
+        # 途经触发剧情或奖励弹窗，先尝试就地清理非战斗弹窗；若是换章/解锁则交回上层
+        cur_field = session.capture_field()
+        event, battle_obs = _handle_collectible_popup_or_battle(session, action, cur_field, wait_seconds=1.5)
+        if event == 'reward_popup':
+            new_obs = session.relocalize_after_transition()
+            after_field = session.capture_field()
+            _read_progress_safe(session, after_field)
+            session.state.mark_item_collected(action.target_id, '触发拾取弹窗确认已收集', confirmed_now=True)
+            session.sync_collectible_store()
+            return new_obs
+        if event == 'battle_cleared' and battle_obs is not None:
+            return battle_obs
+        if event == 'ex_hit':
+            session.sync_collectible_store()
+            return session.relocalize_after_transition()
+        raise
+
+    cur_obs = outcome.observation or obs
+    cur_field = session.capture_field()
+
+    # 1. 途中触发战斗弹窗：EX 直接关闭并计次，普通怪自动打掉
+    if outcome.status == 'triggered_battle' or session.battle_popup_visible(cur_field):
+        event, battle_obs = _handle_collectible_popup_or_battle(session, action, cur_field, wait_seconds=0.8)
+        if event == 'battle_cleared' and battle_obs is not None:
+            return battle_obs
+        session.sync_collectible_store()
+        return session.relocalize_after_transition()
+
+    # 2. 门/翻转电梯自愈触发：不计收集品失败，下一轮自动踩机关或换方向重规划
+    if outcome.status == 'blocked':
+        return cur_obs
+
+    # 3. 局部定位失败（疑似旋转地图）或地形持续卡阻：记录清晰原因，不触发整章重启
+    if outcome.status != 'arrived':
+        reason = (
+            '局部定位失败（疑似地图旋转区域）'
+            if outcome.status == 'lost'
+            else f'导航未到位（{outcome.reason or outcome.status}）'
+        )
+        session.state.mark_item_failed(action.target_id, reason)
+        logger.warning(f'收集品 {action.label} 未能到达：{reason}。')
+        session.sync_collectible_store()
+        return cur_obs
+
+    # 4. 已到达目标附近：循环执行“贴近唤出收集光点 -> 点击光点拾取 -> 处理 HIDDEN REWARD 弹窗”
+    # 实机中常在贴近一步后才弹出放大镜提示，因此贴近（最多 3 次）后必须重新观测并点击新出现的光点（最多 3 次）。
+    had_indicator = False
+    saw_reward_popup = False
+    fine_steps = 0
+    waited_idle = False
+    indicator_clicks = 0
+    after_prog = before_prog
+
+    for _ in range(MAX_APPROACH_RETRIES * 2 + 2):
+        ind_uv = _find_nearby_collectible_indicator(session, raw_xyz, cur_obs)
+        if ind_uv is not None and indicator_clicks < MAX_APPROACH_RETRIES:
+            had_indicator = True
+            indicator_clicks += 1
+            logger.info(
+                f'收集品 {action.label} 检到收集提示光点（第 {indicator_clicks}/{MAX_APPROACH_RETRIES} 次），'
+                f'点击 ({ind_uv[0]:.0f}, {ind_uv[1]:.0f}) 拾取。'
+            )
+            session.click_client(ind_uv[0], ind_uv[1])
+            session.pause(0.85)
+            cur_field = session.capture_field()
+            event, battle_obs = _handle_collectible_popup_or_battle(session, action, cur_field, wait_seconds=2.2)
+            if event == 'ex_hit':
+                session.sync_collectible_store()
+                return session.relocalize_after_transition()
+            if event == 'battle_cleared' and battle_obs is not None:
+                return battle_obs
+            if event == 'reward_popup':
+                saw_reward_popup = True
+
+            cur_field = session.capture_field()
+            after_prog = _read_progress_safe(session, cur_field)
+            new_obs = session.observe(cur_field, use_warm_start=True)
+            if new_obs.accepted:
+                session.merge_observation(new_obs, publish=False)
+                cur_obs = new_obs
+            counter_inc = bool(before_prog is not None and after_prog is not None and after_prog[0] > before_prog[0])
+            still_ind = _find_nearby_collectible_indicator(session, raw_xyz, cur_obs) is not None
+            if saw_reward_popup or counter_inc or not still_ind:
+                break
+            continue
+
+        if fine_steps < MAX_APPROACH_RETRIES:
+            stepped = False
+            if cur_obs.squad_xyz is not None and action.near_ex_label is None and cur_obs.field_camera is not None:
+                probe_xyz = _collectible_probe_xyz(raw_xyz, action.target_xyz, cur_obs.squad_xyz, fine_steps)
+                if probe_xyz is not None:
+                    horiz_dist = float(
+                        np.hypot(
+                            float(cur_obs.squad_xyz[0]) - float(raw_xyz[0]),
+                            float(cur_obs.squad_xyz[2]) - float(raw_xyz[2]),
+                        )
+                    )
+                    uv, _, ok = session.observer.field_cam.world_to_screen(
+                        np.asarray(probe_xyz, dtype=np.float64).reshape(1, 3),
+                        cur_obs.field_camera,
+                    )
+                    if ok[0] and _trigger_uv_clickable((float(uv[0, 0]), float(uv[0, 1])), allow_clamped=True):
+                        fine_steps += 1
+                        logger.info(
+                            f'收集品 {action.label} 尚未弹出光点（水平距 {horiz_dist:.2f}，'
+                            f'第 {fine_steps}/{MAX_APPROACH_RETRIES} 次贴近），'
+                            f'点击 ({float(uv[0, 0]):.0f}, {float(uv[0, 1]):.0f}) 进一步贴近。'
+                        )
+                        session.click_client(float(uv[0, 0]), float(uv[0, 1]))
+                        stepped = True
+                        session.pause(1.15)
+            if not stepped:
+                # 紧邻 EX 不便前移或落点不可点击时，仅原地短等复核一次，避免空等 3 轮
+                if waited_idle:
+                    break
+                waited_idle = True
+                session.pause(0.55)
+
+            cur_field = session.capture_field()
+            event, battle_obs = _handle_collectible_popup_or_battle(session, action, cur_field, wait_seconds=0.8)
+            if event == 'ex_hit':
+                session.sync_collectible_store()
+                return session.relocalize_after_transition()
+            if event == 'battle_cleared' and battle_obs is not None:
+                return battle_obs
+            if event == 'reward_popup':
+                saw_reward_popup = True
+                cur_field = session.capture_field()
+                after_prog = _read_progress_safe(session, cur_field)
+                new_obs = session.observe(cur_field, use_warm_start=True)
+                if new_obs.accepted:
+                    session.merge_observation(new_obs, publish=False)
+                    cur_obs = new_obs
+                break
+
+            cur_field = session.capture_field()
+            after_prog = _read_progress_safe(session, cur_field)
+            new_obs = session.observe(cur_field, use_warm_start=True)
+            if new_obs.accepted:
+                session.merge_observation(new_obs, publish=False)
+                cur_obs = new_obs
+            continue
+
+        break
+
+    # 5. 回到紧凑野外后核对小地图计数变化与光点是否消失，给出三级结论
+    if after_prog is None:
+        after_field = session.capture_field()
+        after_prog = _read_progress_safe(session, after_field)
+    counter_increased = bool(
+        before_prog is not None
+        and after_prog is not None
+        and after_prog[0] > before_prog[0]
+    )
+    indicator_still_present = _find_nearby_collectible_indicator(session, raw_xyz, cur_obs) is not None
+
+    if counter_increased:
+        session.state.mark_item_collected(
+            action.target_id,
+            f'小地图计数由 {before_prog[0]}/{before_prog[1]} 增至 {after_prog[0]}/{after_prog[1]} 确认拾取',
+            confirmed_now=True,
+        )
+        logger.info(f'收集品 {action.label} 确定已收集（计数 {before_prog[0]} -> {after_prog[0]}/{after_prog[1]}）。')
+    elif saw_reward_popup:
+        session.state.mark_item_collected(action.target_id, '触发拾取奖励弹窗确认已收集', confirmed_now=True)
+        logger.info(f'收集品 {action.label} 确定已收集（拾取弹窗确认）。')
+    elif had_indicator and not indicator_still_present:
+        session.state.mark_item_collected(action.target_id, '交互后收集光点消失确认已收集', confirmed_now=True)
+        logger.info(f'收集品 {action.label} 确定已收集（收集光点已消失）。')
+    elif had_indicator and indicator_still_present:
+        session.state.mark_item_failed(action.target_id, '点击收集光点后提示仍未消失')
+        logger.warning(f'收集品 {action.label} 点击光点后仍存在，记一次重试。')
+    elif session.state.can_be_likely_collected():
+        session.state.mark_item_likely_collected(action.target_id, '已到位且视野无收集光点与弹窗，疑似此前已收集')
+        logger.info(f'收集品 {action.label} 标记为可能已收集（已到位无提示）。')
+    else:
+        prog_text = f'{after_prog[0]}/{after_prog[1]}' if after_prog is not None else '未知'
+        reason = f'章节计数 {prog_text} 表明尚未收集，但到位贴近 {fine_steps} 次未触发拾取提示'
+        session.state.mark_item_status(action.target_id, 'unreachable', reason)
+        logger.warning(f'收集品 {action.label} 标记为不可达/待补漏（{reason}）。')
+
+    session.state.reconcile_likely_collectibles()
+    session.sync_collectible_store()
     return cur_obs
 
 

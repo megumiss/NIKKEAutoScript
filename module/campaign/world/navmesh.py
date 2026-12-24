@@ -353,6 +353,97 @@ class NavMesh:
         best_i = int(np.argmin(d3))
         return best_i if float(d3[best_i]) <= max_dist else -1
 
+    @staticmethod
+    def _closest_point_on_triangle(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+        """计算 3D 点 p 到三角形 (a, b, c) 表面的欧氏最近点（Ericson Real-Time Collision Detection 算法）。"""
+        ab = b - a
+        ac = c - a
+        ap = p - a
+        d1 = float(np.dot(ab, ap))
+        d2 = float(np.dot(ac, ap))
+        if d1 <= 0.0 and d2 <= 0.0:
+            return a
+
+        bp = p - b
+        d3 = float(np.dot(ab, bp))
+        d4 = float(np.dot(ac, bp))
+        if d3 >= 0.0 and d4 <= d3:
+            return b
+
+        vc = d1 * d4 - d3 * d2
+        if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+            v = d1 / (d1 - d3) if abs(d1 - d3) > 1e-12 else 0.0
+            return a + v * ab
+
+        cp = p - c
+        d5 = float(np.dot(ab, cp))
+        d6 = float(np.dot(ac, cp))
+        if d6 >= 0.0 and d5 <= d6:
+            return c
+
+        vb = d5 * d2 - d1 * d6
+        if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+            w = d2 / (d2 - d6) if abs(d2 - d6) > 1e-12 else 0.0
+            return a + w * ac
+
+        va = d3 * d6 - d5 * d4
+        if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+            denom = (d4 - d3) + (d5 - d6)
+            w = (d4 - d3) / denom if abs(denom) > 1e-12 else 0.0
+            return b + w * (c - b)
+
+        denom = 1.0 / (va + vb + vc) if abs(va + vb + vc) > 1e-12 else 0.0
+        v = vb * denom
+        w = vc * denom
+        return a + ab * v + ac * w
+
+    def project_to_walkable(
+        self,
+        xyz: Sequence[float],
+        max_dist: float = 4.5,
+        inset: float = 0.25,
+    ) -> Optional[Tuple[float, float, float]]:
+        """将略偏出路边的 3D 点投影到最近可行走三角面上（略向三角中心内缩），超出 max_dist 返回 None。
+
+        用于在收集品位于草丛/路沿外侧但距路面 <= max_dist 时生成可寻路、可安全停靠的路边坐标；
+        若点已在可行走三角面内，直接返回贴面坐标。
+        """
+        if self.num_tris == 0:
+            return None
+        p = np.asarray(xyz, dtype=np.float64)
+        idxs, ys = self._inside_triangles_2d(float(p[0]), float(p[2]))
+        if len(idxs):
+            best = int(np.argmin(np.abs(ys - float(p[1]))))
+            if abs(float(ys[best]) - float(p[1])) <= 3.5:
+                return (float(p[0]), float(ys[best]), float(p[2]))
+
+        # 先按三角外接球粗筛候选，再逐个计算精确表面最近点（单次调用 <0.5ms）
+        d_center = np.linalg.norm(self.centers - p[None, :], axis=1)
+        cand_mask = d_center <= (max_dist + 25.0)
+        cand_idxs = np.flatnonzero(cand_mask)
+        if len(cand_idxs) == 0:
+            cand_idxs = np.argsort(d_center)[:min(32, self.num_tris)]
+
+        best_pt: Optional[np.ndarray] = None
+        best_tri = -1
+        best_dist = float('inf')
+        for ti in cand_idxs.tolist():
+            tri = self.tris[ti]
+            q = self._closest_point_on_triangle(p, tri[0], tri[1], tri[2])
+            d = float(np.linalg.norm(q - p))
+            if d < best_dist:
+                best_dist = d
+                best_pt = q
+                best_tri = ti
+        if best_pt is None or best_dist > max_dist:
+            return None
+        if inset > 0.0 and best_tri >= 0:
+            to_center = self.centers[best_tri] - best_pt
+            tc_len = float(np.linalg.norm(to_center))
+            if tc_len > 1e-4:
+                best_pt = best_pt + to_center * min(inset, tc_len * 0.35) / tc_len
+        return (round(float(best_pt[0]), 3), round(float(best_pt[1]), 3), round(float(best_pt[2]), 3))
+
     # ------------------------------------------------------------------
     # 动态光幕断边与 3D A* 寻路
     # ------------------------------------------------------------------

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-export type MarkerKind = 'enemy' | 'boss' | 'ex' | 'mechanism' | 'elevator' | 'execution' | 'destination' | 'scout' | 'squad' | 'barrier'
+export type MarkerKind = 'enemy' | 'boss' | 'ex' | 'mechanism' | 'elevator' | 'execution' | 'destination' | 'scout' | 'squad' | 'barrier' | 'collectible'
 withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(), { state: 'visible', size: 22 })
 </script>
 
@@ -43,6 +43,13 @@ withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(),
       <path class="target-ticks" d="M 0 -14.5 V -9 M 0 9 V 14.5 M -14.5 0 H -9 M 9 0 H 14.5" />
     </template>
     <path v-else-if="kind === 'squad'" class="body-fill" d="M 0 -11 L 9 9 L 0 4.5 L -9 9 Z" />
+    <template v-else-if="kind === 'collectible'">
+      <path class="collectible-bg" d="M 0 -12 L 11 0 L 0 12 L -11 0 Z" />
+      <path v-if="state === 'confirmed'" class="collectible-glyph" d="M -4.5 0.5 L -1.2 3.8 L 5 -3.2" />
+      <path v-else-if="state === 'likely_collected'" class="collectible-glyph" d="M -3.5 -2.5 A 3.5 3.5 0 1 1 2 1 Q 0 2 0 4.5 M 0 7.2 V 7.4" />
+      <path v-else-if="state === 'blocked_ex' || state === 'unreachable'" class="collectible-glyph" d="M -3.8 -3.8 L 3.8 3.8 M 3.8 -3.8 L -3.8 3.8" />
+      <circle v-else class="collectible-dot" r="3" />
+    </template>
     <template v-else>
       <path class="barrier-line" d="M -11 0 H 11" />
       <rect class="body-fill" x="-14" y="-3.5" width="5" height="7" rx="1" /><rect class="body-fill" x="9" y="-3.5" width="5" height="7" rx="1" />
@@ -57,6 +64,14 @@ withDefaults(defineProps<{ kind: MarkerKind; state?: string; size?: number }>(),
 .campaign-marker.mechanism { color:#a6b5c4; }
 .campaign-marker.mechanism.on { color:#64df9b; }.campaign-marker.elevator { color:#64e5ff; }
 .campaign-marker.squad { color:#eaf6ff; }.campaign-marker.execution { color:#ffd166; }
+.campaign-marker.collectible { color:#ffbe4f; }
+.campaign-marker.collectible.confirmed { color:#4ade80; }
+.campaign-marker.collectible.likely_collected { color:#7dd3fc; }
+.campaign-marker.collectible.blocked_ex { color:#c998ff; }
+.campaign-marker.collectible.unreachable { color:#ff6b7a; }
+.collectible-bg { fill:rgba(16,27,39,.88); stroke:currentColor; stroke-width:2px; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
+.collectible-glyph { fill:none; stroke:currentColor; stroke-width:2px; stroke-linecap:round; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
+.collectible-dot { fill:currentColor; stroke:none; }
 .body-fill { fill:currentColor; stroke:none; }
 .body-hole { fill:#101b27; stroke:none; }
 .body-line,.status-glyph,.target-ring,.target-ticks { fill:none; stroke:currentColor; stroke-width:1.8px; stroke-linejoin:round; stroke-linecap:round; vector-effect:non-scaling-stroke; }

@@ -4,7 +4,7 @@ import { api } from '../api/client'
 import { t, uiLanguage } from '../i18n'
 import { useInstancesStore } from '../stores/instances'
 import CampaignMarker from './CampaignMarker.vue'
-import CampaignMap, { type Block, type ChapterFacilities, type ChapterRouteData, type Enemy, type Goal, type MechanismState, type Point, type PlannedRoutes, type RememberedEnemy } from './CampaignMap.vue'
+import CampaignMap, { type Block, type ChapterFacilities, type ChapterRouteData, type CollectiblePin, type Enemy, type Goal, type MechanismState, type Point, type PlannedRoutes, type RememberedEnemy } from './CampaignMap.vue'
 
 const props = defineProps<{ name: string }>()
 type Snapshot = {
@@ -15,7 +15,8 @@ type Snapshot = {
   facilities?: ChapterFacilities | null
   chapter_route?: ChapterRouteData | null
   memory?: { enemies: RememberedEnemy[]; blocks: Block[]; goal?: Goal; route_goal?: Goal | null; routes?: PlannedRoutes;
-    mechanisms?: { id: string; state: MechanismState }[] }
+    mechanisms?: { id: string; state: MechanismState }[];
+    collectibles?: CollectiblePin[]; collectible_progress?: [number, number] }
 }
 const instances = useInstancesStore()
 const snapshot = ref<Snapshot | null>(null)
@@ -32,6 +33,8 @@ const goal = computed(() => snapshot.value?.memory?.goal ?? null)
 const routes = computed(() => snapshot.value?.memory?.routes ?? {})
 const routeGoal = computed(() => snapshot.value?.memory?.route_goal ?? null)
 const chapterRoute = computed(() => snapshot.value?.chapter_route ?? null)
+const mapCollectibles = computed(() => snapshot.value?.memory?.collectibles ?? [])
+const collectibleProgress = computed(() => snapshot.value?.memory?.collectible_progress ?? null)
 const hasDistinctRouteGoal = computed(() => Boolean(routeGoal.value && (!goal.value || routeGoal.value.id !== goal.value.id)))
 const targetEntries = computed(() => {
   const entries: Array<{ title: string; value: Goal | null }> = [{ title: '执行目标', value: goal.value }]
@@ -87,7 +90,7 @@ onBeforeUnmount(() => { generation++ })
     <div v-else class="campaign-content">
       <section class="chapter-map-section">
         <div class="section-heading"><b>{{ t('章节地图') }}</b><span>{{ mapBlocks.length ? `${mapBlocks.length} ${t('处道路封锁')}` : t('普通 / 困难共用底图') }}</span></div>
-        <CampaignMap v-if="snapshot.map && !mapError" :image="mapUrl" :size="snapshot.map.size" :squad="snapshot.squad" :enemies="snapshot.enemies" :remembered="remembered" :blocks="mapBlocks" :goal="goal" :route-goal="routeGoal" :routes="routes" :chapter-route="chapterRoute" :facilities="facilities" :mechanism-states="mechanismStates" :interactive="true" :label="t('章节地图')" @error="mapError = true" />
+        <CampaignMap v-if="snapshot.map && !mapError" :image="mapUrl" :size="snapshot.map.size" :squad="snapshot.squad" :enemies="snapshot.enemies" :remembered="remembered" :blocks="mapBlocks" :goal="goal" :route-goal="routeGoal" :routes="routes" :chapter-route="chapterRoute" :facilities="facilities" :mechanism-states="mechanismStates" :collectibles="mapCollectibles" :interactive="true" :label="t('章节地图')" @error="mapError = true" />
         <div v-else class="campaign-empty">{{ t('章节底图不可用') }}</div>
         <div v-if="snapshot.memory" class="target-details">
           <div v-for="entry in targetEntries" :key="entry.title" class="target-row">
@@ -105,6 +108,7 @@ onBeforeUnmount(() => { generation++ })
             <span v-if="goal"><CampaignMarker :kind="goal.kind === 'scout' ? 'scout' : 'execution'" :size="16" />{{ t(goal.kind === 'scout' ? '定点侦察' : '执行目标') }}</span>
             <span v-if="hasDistinctRouteGoal"><CampaignMarker kind="destination" :size="16" />{{ t('路程目标') }}</span>
             <span v-if="mapBlocks.length"><CampaignMarker kind="barrier" :size="16" />{{ t('道路封锁') }}</span>
+            <span v-if="mapCollectibles.length"><CampaignMarker kind="collectible" state="confirmed" :size="16" />{{ t('收集品') }}<template v-if="collectibleProgress"> {{ collectibleProgress[0] }}/{{ collectibleProgress[1] }}</template></span>
           </div>
           <div v-if="routes.execution || routes.destination || chapterRoute?.steps?.length" class="legend route-legend">
             <span v-if="routes.execution" class="gold">━ {{ t('本段路线') }} · {{ routes.execution.distance.toFixed(1) }} {{ t('世界单位') }}<template v-if="routes.execution.uses_portal"> · {{ t('经传送门') }}</template></span>

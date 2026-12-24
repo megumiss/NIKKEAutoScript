@@ -27,6 +27,17 @@ export type FacilityPoint = { id: string; label: string; category: 'ground_mecha
 export type ElevatorTransfer = { id: string; entry: Point; exit: Point; directed: boolean; status?: 'active' | 'locked' }
 export type MechanismState = 'on' | 'unknown'
 export type ChapterFacilities = { points: FacilityPoint[]; transfers: ElevatorTransfer[] }
+export type CollectibleStatus = 'uncollected' | 'confirmed' | 'likely_collected' | 'blocked_ex' | 'unreachable'
+export type CollectiblePin = {
+  id: string
+  index?: number
+  label: string
+  position: Point
+  status: CollectibleStatus
+  reason?: string
+  near_ex?: boolean
+  off_mesh?: boolean
+}
 
 type Chevron = { x: number; y: number; angle: number }
 type RenderedWalkSegment = {
@@ -62,6 +73,8 @@ const props = withDefaults(defineProps<{
   chapterRoute?: ChapterRouteData | null
   facilities?: ChapterFacilities | null
   mechanismStates?: Record<string, MechanismState>
+  collectibles?: CollectiblePin[]
+  selectedCollectibleId?: string | null
   interactive?: boolean
   label: string
 }>(), {
@@ -73,10 +86,12 @@ const props = withDefaults(defineProps<{
   chapterRoute: null,
   facilities: null,
   mechanismStates: () => ({}),
+  collectibles: () => [],
+  selectedCollectibleId: null,
   interactive: false,
 })
 
-const emit = defineEmits<{ error: [] }>()
+const emit = defineEmits<{ error: []; selectCollectible: [id: string] }>()
 
 const svgRef = ref<SVGSVGElement | null>(null)
 const showChapterRoute = ref(true)
@@ -468,6 +483,13 @@ const activeRouteHud = computed(() => {
 })
 
 const statusLabels: Record<RememberedEnemy['status'], string> = { pending: '待处理', engaged: '已交战' }
+const collectibleStatusLabels: Record<CollectibleStatus, string> = {
+  confirmed: '确定已收集',
+  likely_collected: '可能已收集',
+  uncollected: '未检查',
+  blocked_ex: 'EX 阻挡',
+  unreachable: '地形/旋转不可达',
+}
 
 /** 按后端 3D 真值状态展示存活/交战敌人；小地图面板无 memory 时直接展示当前帧检测。 */
 const enemyMarkers = computed(() => {
@@ -630,6 +652,30 @@ function transferAngle(transfer: ElevatorTransfer) {
         <title>{{ enemy.visible ? t('当前可见') : t('本轮确认的敌人') }} · {{ enemyLabel(enemy.kind) }} · {{ enemy.id }} · {{ t(statusLabels[enemy.status]) }} · {{ enemy.position.join(', ') }}</title>
       </g>
 
+      <g
+        v-for="item in collectibles"
+        :key="`col-${item.id}`"
+        :transform="`translate(${item.position.join(' ')})`"
+        :class="['collectible-marker', item.status, { selected: selectedCollectibleId === item.id }]"
+        @click.stop="emit('selectCollectible', item.id)"
+      >
+        <circle
+          v-if="selectedCollectibleId === item.id"
+          class="collectible-select-ring"
+          :r="(marker * 1.9).toFixed(1)"
+          vector-effect="non-scaling-stroke"
+        />
+        <CampaignMarker kind="collectible" :state="item.status" :size="marker * 2.7" :x="-marker * 1.35" :y="-marker * 1.35" />
+        <text
+          v-if="item.index != null"
+          class="collectible-index"
+          :y="(-marker * 1.45).toFixed(1)"
+          :font-size="(marker * 1.05).toFixed(1)"
+          text-anchor="middle"
+        >{{ item.index }}</text>
+        <title>#{{ item.index ?? '' }} {{ item.label }} · {{ t(collectibleStatusLabels[item.status] || item.status) }}<template v-if="item.reason"> · {{ item.reason }}</template></title>
+      </g>
+
       <g v-if="showDistinctRouteGoal && routeGoal" class="route-goal" :transform="`translate(${routeGoal.position.join(' ')})`">
         <CampaignMarker kind="destination" :size="marker * 3.8" :x="-marker * 1.9" :y="-marker * 1.9" />
         <title>{{ t('路程目标') }} · {{ routeGoal.id }} · {{ routeGoal.position.join(', ') }}</title>
@@ -707,6 +753,9 @@ function transferAngle(transfer: ElevatorTransfer) {
 .planned-route.destination .route-core { stroke:#c998ff; stroke-width:2.3px; stroke-dasharray:7 5; }
 
 .route-chevron { pointer-events:none; }
+.collectible-marker { cursor:pointer; }
+.collectible-select-ring { fill:rgba(255,209,102,.18); stroke:#ffd166; stroke-width:2.4px; }
+.collectible-index { fill:#eaf6ff; font-weight:700; paint-order:stroke; stroke:#0b131d; stroke-width:3px; stroke-linejoin:round; pointer-events:none; }
 .chevron-outline { stroke:#0c1622; stroke-width:4.4px; opacity:.88; }
 .chevron-core { stroke:#fff1bd; stroke-width:2px; }
 .planned-route.destination .chevron-core { stroke:#e3c6ff; stroke-width:1.7px; }

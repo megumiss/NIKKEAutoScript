@@ -581,12 +581,13 @@ class Navigator:
         *,
         stop_on_battle: bool = True,
     ) -> MoveOutcome:
-        """点击传送门/电梯入口并按 3D 坐标跃迁验收；支持实测框微调、补点一次与未通电自愈。"""
+        """点击传送门/电梯入口并按 3D 坐标跃迁验收；支持实测框微调、最多补点至 3 次与未通电自愈。"""
         enter_arr = np.asarray(enter_pos, dtype=np.float64)
         exit_arr = np.asarray(exit_pos, dtype=np.float64)
         cur_obs = obs
+        max_portal_attempts = 3
 
-        for attempt in range(1, 3):
+        for attempt in range(1, max_portal_attempts + 1):
             click_uv = self._observed_portal_click(portal_set_id, enter_pos, cur_obs)
             if click_uv is None:
                 click_uv, cur_obs = self.bring_into_view(enter_pos, cur_obs)
@@ -594,7 +595,7 @@ class Navigator:
                 return MoveOutcome(status='stalled', observation=cur_obs, reason='portal_not_in_view')
 
             logger.info(
-                f'通过传送门（第 {attempt}/2 次）：点击入口 ({click_uv[0]:.0f}, {click_uv[1]:.0f})，'
+                f'通过传送门（第 {attempt}/{max_portal_attempts} 次）：点击入口 ({click_uv[0]:.0f}, {click_uv[1]:.0f})，'
                 f'等待跃迁至 {np.round(exit_pos, 1).tolist()}'
             )
             self.session.click_client(click_uv[0], click_uv[1])
@@ -619,8 +620,8 @@ class Navigator:
                             self.session.state.mark_portal_used(portal_set_id)
                         return MoveOutcome(status='arrived', observation=new_obs)
 
-        # 若两次点击均未传送：优先对机关绑定电梯标回 locked，否则对 portal_type=1 单向翻转电梯翻转朝向
-        healed_portal = self._try_heal_stalled_portal(portal_set_id, cur_obs, '两次点击未触发跃迁')
+        # 若三次点击均未传送：优先对机关绑定电梯标回 locked，否则对 portal_type=1 单向翻转电梯翻转朝向
+        healed_portal = self._try_heal_stalled_portal(portal_set_id, cur_obs, '三次点击未触发跃迁')
         if healed_portal is not None:
             return healed_portal
         return MoveOutcome(status='stalled', observation=cur_obs, reason='portal_transfer_timeout')
