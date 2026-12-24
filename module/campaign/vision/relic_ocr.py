@@ -28,10 +28,16 @@ from module.campaign.world.catalog import load_chapter_world
 
 # 野外紧凑小地图右下角收集品计数裁框 (x1, y1, x2, y2)
 MINIMAP_RELIC_ROI = (130, 250, 225, 285)
+# 野外右上角普通主线任务追踪条裁框（如「通关 [50-30]」，仅反映普通难度进度）
+TOP_RIGHT_QUEST_ROI = (1515, 75, 1740, 125)
 # 橙色倒三角图标 HSV 阈值（兼容亮野外与半透明暗遮罩下的章节列表）
 ORANGE_ICON_LOW = (6, 105, 85)
 ORANGE_ICON_HIGH = (28, 255, 255)
 MIN_ORANGE_PIXELS = 12
+# 章节卡片下方蓝色菱形主线关卡进度图标 HSV 阈值
+BLUE_ICON_LOW = (92, 110, 130)
+BLUE_ICON_HIGH = (122, 255, 255)
+MIN_BLUE_PIXELS = 10
 
 
 def _get_rec_model(reader):
@@ -156,6 +162,67 @@ def read_minimap_relic_progress(
     return _recognize_pair(crop, reader, expected_total=expected_total)
 
 
+def read_top_right_quest_chapter(client_bgr: np.ndarray, reader) -> Optional[int]:
+    """读取野外右上角主线任务条中的章节号（如「通关 [50-30]」返回 50）；仅普通难度可用。"""
+    if client_bgr is None or client_bgr.shape != CLIENT_SHAPE or reader is None:
+        return None
+    if minimap_state(client_bgr) != 'compact':
+        return None
+    x1, y1, x2, y2 = TOP_RIGHT_QUEST_ROI
+    crop_rgb = cv2.cvtColor(client_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2RGB)
+    raw = reader.ocr(crop_rgb, direct_ocr=True)
+    text = raw.get('text', '') if isinstance(raw, dict) else str(raw or '')
+    match = re.search(r'[\[\【\(]\s*(\d{1,2})\s*[-—–]\s*\d', text)
+    if not match:
+        return None
+    ch = int(match.group(1))
+    return ch if 1 <= ch <= 99 else None
+
+
+def read_card_main_stage_progress(
+    client_bgr: np.ndarray,
+    card_center: Sequence[float],
+    reader,
+    expected_total: Optional[int] = None,
+) -> Optional[Tuple[int, int]]:
+    """在章节列表弹窗中读取指定章节卡片下方蓝菱形主线关卡进度 `(done, total)`。"""
+    if client_bgr is None or client_bgr.shape != CLIENT_SHAPE or reader is None:
+        return None
+    cx, cy = float(card_center[0]), float(card_center[1])
+    col_x = 734 if cx < 888.0 else 1041
+    y1 = max(CHAPTER_CARD_ROI[1], int(round(cy + 43)))
+    y2 = min(CHAPTER_CARD_ROI[3], int(round(cy + 67)))
+    x1 = max(CHAPTER_CARD_ROI[0], col_x - 62)
+    x2 = min(CHAPTER_CARD_ROI[2], col_x + 14)
+    if y2 - y1 < 12 or x2 - x1 < 40:
+        return None
+    roi = client_bgr[y1:y2, x1:x2]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, BLUE_ICON_LOW, BLUE_ICON_HIGH)
+    oy, ox = np.where(mask > 0)
+    if len(ox) < MIN_BLUE_PIXELS:
+        return None
+    rx1 = int(ox.max()) + 1
+    ry1 = max(0, int(oy.min()) - 2)
+    ry2 = min(roi.shape[0], int(oy.max()) + 3)
+    rx2 = min(roi.shape[1], rx1 + 48)
+    if rx2 - rx1 < 10 or ry2 - ry1 < 6:
+        return None
+    sub = roi[ry1:ry2, rx1:rx2]
+    gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
+    # 困难模式下方主线进度为深底浅灰字，普通模式为浅底深字；统一对比度拉伸供单行识别模型读取
+    lo, hi = float(np.percentile(gray, 5)), float(np.percentile(gray, 95))
+    if hi - lo >= 20.0:
+        norm = np.clip((gray.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
+        sub_enh = cv2.cvtColor(norm, cv2.COLOR_GRAY2BGR)
+    else:
+        sub_enh = sub
+    pair = _recognize_pair(sub, reader, expected_total=expected_total)
+    if pair is not None:
+        return pair
+    return _recognize_pair(sub_enh, reader, expected_total=expected_total)
+
+
 def read_card_relic_progress(
     client_bgr: np.ndarray,
     card_center: Sequence[float],
@@ -238,7 +305,24 @@ def scan_chapter_list_page(
             if float(cv2.matchTemplate(region, lock_tpl, cv2.TM_CCOEFF_NORMED).max()) >= lock_thr:
                 locked_chapters.add(ch_num)
 
-    # 3. 逐张读取已解锁卡片的「正在执行作战」标记与收集品进度数字
+    # 困难模式暗底上上锁章左侧灰字常被全页 OCR 漏检：沿最大已解锁章按固定行距 94px 向下直接核对锁图标
+    if unlocked_cards:
+        max_unlocked = max(unlocked_cards)
+        _, base_y = unlocked_cards[max_unlocked]
+        for step in range(1, 6):
+            cand_ch = max_unlocked + step
+            if cand_ch > 60 or cand_ch in unlocked_cards or cand_ch in locked_chapters:
+                continue
+            cand_x = 734 if (cand_ch % 2 == 0) else 1041
+            cand_y = int(round(base_y + step * 94.0))
+            if cand_y - 22 < CHAPTER_CARD_ROI[1] or cand_y + 22 > CHAPTER_CARD_ROI[3]:
+                break
+            region = client_bgr[cand_y - 22:cand_y + 22, cand_x - 24:cand_x + 24]
+            if region.shape[0] >= lock_tpl.shape[0] and region.shape[1] >= lock_tpl.shape[1]:
+                if float(cv2.matchTemplate(region, lock_tpl, cv2.TM_CCOEFF_NORMED).max()) >= lock_thr:
+                    locked_chapters.add(cand_ch)
+
+    # 3. 逐张读取已解锁卡片的「正在执行作战」/主线徽章、收集品进度与蓝菱形主线进度
     cards_out: Dict[int, dict] = {}
     for ch in sorted(unlocked_cards):
         cx, cy = unlocked_cards[ch]
@@ -246,20 +330,46 @@ def scan_chapter_list_page(
             text == '正在执行作战' and abs(cx - px) < 65 and 15 < cy - py < 45
             for text, (px, py) in lines
         )
+        has_main_quest = False
+        has_new_chapter = False
+        for text, (px, py) in lines:
+            if abs(cx - px) >= 75 or not (20 < cy - py < 100):
+                continue
+            upper = ''.join(text.split()).upper()
+            if 'MAINQUEST' in upper or 'AREAOFOPERATION' in upper:
+                has_main_quest = True
+            if 'NEWCHAPTER' in upper or 'DISCOVERYOF' in upper:
+                has_new_chapter = True
+
         expected_total: Optional[int] = None
+        expected_main_total: Optional[int] = None
         try:
-            expected_total = len(load_chapter_world(ch, difficulty).items)
+            world = load_chapter_world(ch, difficulty)
+            expected_total = len(world.items)
+            main_cnt = sum(1 for st in world.stages if st.stage_type_name == 'main')
+            if main_cnt > 0:
+                expected_main_total = main_cnt
         except (FileNotFoundError, KeyError, ValueError):
             expected_total = None
 
         pair = read_card_relic_progress(client_bgr, (cx, cy), reader, expected_total=expected_total)
+        stage_pair = read_card_main_stage_progress(
+            client_bgr,
+            (cx, cy),
+            reader,
+            expected_total=expected_main_total,
+        )
         cards_out[ch] = {
             'chapter': ch,
             'center': [round(cx, 1), round(cy, 1)],
             'is_current': is_current,
+            'has_main_quest': has_main_quest,
+            'has_new_chapter': has_new_chapter,
             'collected': pair[0] if pair is not None else None,
             'total': pair[1] if pair is not None else expected_total,
             'expected_total': expected_total,
+            'stage_done': stage_pair[0] if stage_pair is not None else None,
+            'stage_total': stage_pair[1] if stage_pair is not None else expected_main_total,
         }
 
     return {

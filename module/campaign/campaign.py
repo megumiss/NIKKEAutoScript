@@ -7,7 +7,10 @@ import cv2
 
 from module.base.base import ModuleBase
 from module.base.utils import publish_preview_frame
-from module.campaign.collectible_runner import scan_and_enter_next_chapter
+from module.campaign.collectible_runner import (
+    scan_and_enter_next_chapter,
+    verify_chapter_cleared_for_collectibles,
+)
 from module.campaign.collectible_store import CollectibleStore
 from module.campaign.dependencies import ensure_runtime
 from module.campaign.navigation.interact import BattleFailed
@@ -319,7 +322,7 @@ class Campaign(ModuleBase):
                         if state.is_collectible_chapter_satisfied() or not world.items:
                             logger.info(
                                 f'第 {chapter} 章（{self.current_difficulty.upper()}）收集品已满或无可收集项，'
-                                f'打开章节列表查找下一章节。'
+                                f'准备切换下一章节。'
                             )
                             visited_collectible_chapters.add(chapter)
                             next_ch = scan_and_enter_next_chapter(
@@ -329,6 +332,7 @@ class Campaign(ModuleBase):
                                 self.current_difficulty,
                                 visited_collectible_chapters,
                                 current_chapter=chapter,
+                                allow_direct_unscanned=False,
                             )
                             if next_ch is None:
                                 logger.info(f'自动主线收集品跨章扫描结束，累计耗时 {watch}。')
@@ -337,6 +341,20 @@ class Campaign(ModuleBase):
                             self.observer.reset_tracking()
                             self.scene_controller.activate()
                             continue
+
+                        cleared_ok, cleared_reason = verify_chapter_cleared_for_collectibles(
+                            self,
+                            page_session,
+                            collectible_store,
+                            self.current_difficulty,
+                            chapter,
+                        )
+                        if not cleared_ok:
+                            logger.info(
+                                f'第 {chapter} 章（{self.current_difficulty.upper()}）停止收集：'
+                                f'{cleared_reason}，累计耗时 {watch}。'
+                            )
+                            return
 
                     session = CampaignSession(
                         self,

@@ -209,6 +209,7 @@ class CollectibleStore:
                 'list_source': '',
                 'list_updated_at': 0.0,
                 'unlocked': None,
+                'story_cleared': None,
                 'last_run_at': 0.0,
                 'items': {},
             }
@@ -229,6 +230,28 @@ class CollectibleStore:
             return None, None
         return bucket.get('list_collected'), bucket.get('list_total')
 
+    def get_chapter_story_cleared(self, difficulty: str, chapter: int) -> Optional[bool]:
+        """返回该章节是否已被确认主线推完（True/False，未知返回 None）。"""
+        bucket = self._chapter_bucket(difficulty, chapter, create=False)
+        if not bucket:
+            return None
+        val = bucket.get('story_cleared')
+        return bool(val) if val is not None else None
+
+    def record_chapter_story_cleared(
+        self,
+        difficulty: str,
+        chapter: int,
+        cleared: bool,
+        *,
+        save: bool = True,
+    ) -> None:
+        """记录指定章节的主线通关状态缓存，避免已推完章节反复打开章节列表核验。"""
+        bucket = self._chapter_bucket(difficulty, chapter, create=True)
+        bucket['story_cleared'] = bool(cleared)
+        if save:
+            self.save()
+
     def record_chapter_progress(
         self,
         difficulty: str,
@@ -237,6 +260,7 @@ class CollectibleStore:
         total: Optional[int],
         *,
         unlocked: Optional[bool] = None,
+        story_cleared: Optional[bool] = None,
         source: str = 'chapter_list',
         auto_confirm_full: bool = True,
         save: bool = True,
@@ -249,6 +273,8 @@ class CollectibleStore:
         now = round(time.time(), 3)
         if unlocked is not None:
             bucket['unlocked'] = bool(unlocked)
+        if story_cleared is not None:
+            bucket['story_cleared'] = bool(story_cleared)
         if collected is not None and total is not None and total >= 0:
             bucket['list_collected'] = int(collected)
             bucket['list_total'] = int(total)
