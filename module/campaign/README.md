@@ -1,6 +1,6 @@
 # 自动主线模块
 
-正式入口为 `module.campaign.campaign.Campaign`，基于游戏原生导航网格（`bg_navi`）、相机参数（`CameraPoint` / `MiniMapCamera`）与按难度拆分的关卡实体数据包运行，覆盖全 51 章的 **Normal** 与 **Hard** 难度（不涉及 Story 导航与滚轮缩放）。
+正式入口为 `module.campaign.campaign.Campaign`，基于游戏原生导航网格（`bg_navi`）、相机参数（`CameraPoint` / `MiniMapCamera`）与按难度拆分的关卡实体数据包运行，自动主线覆盖全 51 章的 **Normal**、**Hard** 与 **Story** 难度（自动收集品仅覆盖 Normal 与 Hard；不涉及滚轮缩放）。
 
 ## 目录职责
 
@@ -20,8 +20,8 @@
 ## 启动与场景接管
 
 - 仅支持 PC 客户端，客户区按 `1776×999` 处理；启动时自动核验 `requirements-yolo.txt` 依赖与 `data/resources/campaign/manifest.json` 全部文件 SHA-256。
-- 可从野外、剧情、章节列表、主页、方舟、前哨基地、指挥中心和战斗相关页面启动。`CampaignSceneController` 接管非野外页面，连续 3 帧 OCR 确认同一章节与难度（Normal/Hard）后建立章节会话。
-- 首次确认野外后锁定本次任务难度；切入 Story 或偏离难度时通过章节列表切回。`MISSION CLEAR` 确认后严格等待下一章且原难度。
+- 可从野外、剧情、章节列表、主页、方舟、前哨基地、指挥中心和战斗相关页面启动。`CampaignSceneController` 接管非野外页面，连续 3 帧 OCR 确认同一章节与难度（Normal/Hard/Story，收集品模式仅限 Normal/Hard）后建立章节会话。
+- 首次确认野外后锁定本次任务难度；偏离目标难度（或收集品模式误入 Story）时通过章节列表切回。`MISSION CLEAR` 确认后严格等待下一章且原难度。
 - 野外导航中若遇到剧情、解锁弹窗、灰色战斗按钮或切出野外，立即抛出 `SceneRequired` 交回上层场景控制器处理。
 
 ## 观测、规划与导航

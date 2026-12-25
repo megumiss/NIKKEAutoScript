@@ -24,8 +24,8 @@ import numpy as np
 from module.campaign.world.canvas import get_chapter_canvas
 from module.campaign.world.catalog import (
     CHAPTER_NAMES_FILE,
+    COLLECTIBLE_DIFFICULTIES,
     DEFAULT_CAMPAIGN_DATA_ROOT,
-    SUPPORTED_DIFFICULTIES,
     load_chapter_world,
 )
 from module.campaign.world.schema import ChapterWorld, ItemObj
@@ -152,7 +152,7 @@ class CollectibleStore:
                 if not isinstance(diffs, dict):
                     raw['difficulties'] = {'normal': {}, 'hard': {}}
                 else:
-                    for diff in SUPPORTED_DIFFICULTIES:
+                    for diff in COLLECTIBLE_DIFFICULTIES:
                         if not isinstance(diffs.get(diff), dict):
                             diffs[diff] = {}
                 return raw
@@ -196,7 +196,7 @@ class CollectibleStore:
 
     def _chapter_bucket(self, difficulty: str, chapter: int, *, create: bool = True) -> Optional[dict]:
         diff = str(difficulty).lower()
-        if diff not in SUPPORTED_DIFFICULTIES:
+        if diff not in COLLECTIBLE_DIFFICULTIES:
             raise ValueError(f'不支持的收集品难度：{difficulty}')
         key = str(int(chapter))
         diffs = self.data.setdefault('difficulties', {'normal': {}, 'hard': {}})
@@ -364,7 +364,7 @@ class CollectibleStore:
     def build_overview(self, difficulty: str = 'normal') -> dict:
         """构建全 51 章收集品总览载荷，供 WebUI 展示各章进度、缺口与异常统计。"""
         diff = str(difficulty).lower()
-        if diff not in SUPPORTED_DIFFICULTIES:
+        if diff not in COLLECTIBLE_DIFFICULTIES:
             diff = 'normal'
         names = _load_chapter_names()
         chapters_out: List[dict] = []
@@ -444,7 +444,7 @@ class CollectibleStore:
     def build_chapter_detail(self, difficulty: str, chapter: int) -> dict:
         """构建单章补漏详情（底图尺寸、收集品 2D 点位/状态/原因、EX 与设施标注）。"""
         diff = str(difficulty).lower()
-        if diff not in SUPPORTED_DIFFICULTIES:
+        if diff not in COLLECTIBLE_DIFFICULTIES:
             raise ValueError(f'不支持的难度：{difficulty}')
         ch = int(chapter)
         world = load_chapter_world(ch, diff)

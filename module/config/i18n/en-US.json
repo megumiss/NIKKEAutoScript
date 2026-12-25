@@ -228,7 +228,7 @@
     },
     "AutoMainStory": {
       "name": "Auto Campaign",
-      "help": "Automatically progresses through the campaign on Normal or Hard difficulty."
+      "help": "Automatically progresses through the campaign on Normal, Hard, or Story difficulty."
     },
     "AutoMainCollectible": {
       "name": "Auto Main Story Collectibles",

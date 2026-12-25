@@ -206,17 +206,18 @@ def _unlocked_chapter_by_number(field, lines, templates, chapter):
     return matched
 
 
-def chapter_next(field, reader, templates=None, chapter=None):
+def chapter_next(field, reader, templates=None, chapter=None, *, allow_story=True):
     """选择指定章或最新解锁章，返回卡片落点；若正执行该卡片则返回关闭点。
 
     指定章优先匹配其中文名称；若 OCR 漏读未选中灰卡上的中文名称，则回退匹配左右章号列中的
     精确章号并校验该卡未上锁。无指定章时先找 NEW CHAPTER，再找 MAIN QUEST 下方的具名卡片；
     两种标记都缺失时只接受下一行对侧已上锁的具名卡片（相邻行中心距约 94 客户区像素）。
-    不按可见最大编号猜测，滚动截断、候选不唯一、剧情模式或标签未确认时不点击。
+    不按可见最大编号猜测，滚动截断、候选不唯一、禁用剧情模式或标签未确认时不点击。
     """
     if templates is None:
         templates = load_templates()
-    if chapter_list_difficulty(field, templates) not in ('normal', 'hard'):
+    allowed = ('normal', 'hard', 'story') if allow_story else ('normal', 'hard')
+    if chapter_list_difficulty(field, templates) not in allowed:
         return None
     lines = list(chapter_list_text(field, reader, CHAPTER_CARD_ROI))
     if chapter is None:
@@ -272,9 +273,14 @@ class CampaignSceneController:
     不靠猜测坐标点击，不把主页引导直接视为章节结束。
     """
 
-    def __init__(self, session):
-        """绑定章节无关场景会话；首次野外身份确认后再绑定章节与难度。"""
+    def __init__(self, session, *, allow_story=True):
+        """绑定章节无关场景会话；首次野外身份确认后再绑定章节与难度。
+
+        allow_story 为 True（自动主线默认）时允许识别、绑定并切回剧情（STORY）难度；
+        为 False（如自动收集品）时从剧情地图或剧情标签自动切回普通难度。
+        """
         self.session = session
+        self.allow_story = bool(allow_story)
         self.chapter = None
         self.next_chapter = None
         self.templates = load_templates()
@@ -353,27 +359,37 @@ class CampaignSceneController:
     def restore_difficulty(self, field, scores):
         """在已确认的章节列表中切回任务难度，并按章节名字返回目标章。
 
-        切标签与点章节分帧执行。启动时若停在剧情标签则先切普通，绝不绑定剧情地图；
-        已锁定难度时优先恢复原章或通关要求的下一章，不能用其他可见章节代替。
+        切标签与点章节分帧执行。未启用剧情模式（allow_story=False）且启动停在剧情标签时
+        先切普通；已锁定难度时优先恢复原章或通关要求的下一章，不能用其他可见章节代替。
         """
         difficulty = chapter_list_difficulty(field, self.templates)
         if difficulty is None:
             return self.wait('difficulty_tab', scores, field)
-        wanted = self.preferred_difficulty or ('normal' if difficulty == 'story' else difficulty)
+        wanted = self.preferred_difficulty or (
+            'normal' if (difficulty == 'story' and not self.allow_story) else difficulty
+        )
         if difficulty != wanted:
             if self.preferred_difficulty is not None:
                 self.require_difficulty(field)
-            label = '困难' if wanted == 'hard' else '普通'
+            label = {'hard': '困难', 'story': '剧情'}.get(wanted, '普通')
             points = [p for text, p in chapter_list_text(field, self.session.owner.chapter_ocr, CHAPTER_TAB_ROI)
                       if text == label]
             if len(points) == 1:
                 self.tap(points[0], f'章节列表切换{label}难度')
             return self.wait('difficulty_tab', scores, field)
         target = self.difficulty_target or self.transition_expected
-        if target and chapter_identity(field, self.session.owner.chapter_ocr) == target:
+        if target and chapter_identity(
+            field, self.session.owner.chapter_ocr, include_story=self.allow_story
+        ) == target:
             self.tap(CHAPTER_CLOSE_POINT, '目标难度及章节已确认，关闭章节列表')
             return self.wait('difficulty_list_close', scores, field)
-        point = chapter_next(field, self.session.owner.chapter_ocr, self.templates, target[0] if target else None)
+        point = chapter_next(
+            field,
+            self.session.owner.chapter_ocr,
+            self.templates,
+            target[0] if target else None,
+            allow_story=self.allow_story,
+        )
         if point is not None:
             if tuple(point) == CHAPTER_CLOSE_POINT:
                 label = '关闭当前章节列表'
@@ -533,7 +549,7 @@ class CampaignSceneController:
         前哨基地优先处理指挥中心弹窗进入，再按电梯、指挥中心卡片、右上引导的顺序处理。
         电梯及进入按钮只在各自范围匹配感叹号并偏移点击中央；异常恢复模式不进入建筑或电梯。
         不识别加载动画或遍历所有菜单；章节 OCR 只在章节列表或野外已确认时调用。
-        困难恢复走作战出击；普通仅在出击按钮带蓝白感叹号时直入，否则等待主页右上引导。
+        困难与剧情恢复走作战出击；普通仅在出击按钮带蓝白感叹号时直入，否则等待主页右上引导。
         未知画面正常等待，仅异常恢复模式尝试返回主页；不补固定坐标点击。
         等待超过五分钟抛出专用换章超时异常，绕过旧章节自动恢复并安全停止。
         """
@@ -660,7 +676,7 @@ class CampaignSceneController:
             scores['main_campaign_entry'] = round(entry_score, 3)
             notice_score, notice_point = locate(field, self.templates, 'main_campaign_notice')
             scores['main_campaign_notice'] = round(notice_score, 3)
-            direct_entry = self.preferred_difficulty == 'hard' or (
+            direct_entry = self.preferred_difficulty in ('hard', 'story') or (
                 self.preferred_difficulty == 'normal' and notice_point is not None)
             if direct_entry:
                 if entry_point is not None:
@@ -717,7 +733,7 @@ class CampaignSceneController:
             return self.wait(kind, scores, field)
         if not self.returning_home and (battle.field_visible(field) or self.session.owner.minimap_expanded(field)):
             identity = chapter_identity(field, self.session.owner.chapter_ocr, include_story=True)
-            if identity is not None and identity[1] == 'story':
+            if not self.allow_story and identity is not None and identity[1] == 'story':
                 if self.preferred_difficulty is not None:
                     self.require_difficulty(field)
                 self.tap(CHAPTER_ENTRY_POINT, '剧情难度打开章节列表')

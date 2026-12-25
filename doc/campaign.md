@@ -1,6 +1,6 @@
 # 自动推图 3D 架构说明
 
-自动推图模块（`module/campaign/`）以游戏解包得到的 3D 导航网格（`bg_navi`）、相机参数（`CameraPoint` / `MiniMapCamera`）与按难度拆分的关卡实体数据为唯一真值源，覆盖 **Normal** 与 **Hard** 两个难度（不涉及 Story 导航与滚轮缩放）。
+自动推图模块（`module/campaign/`）以游戏解包得到的 3D 导航网格（`bg_navi`）、相机参数（`CameraPoint` / `MiniMapCamera`）与按难度拆分的关卡实体数据为唯一真值源，自动主线覆盖 **Normal**、**Hard** 与 **Story** 三个难度（自动收集品覆盖 Normal 与 Hard；不涉及滚轮缩放）。
 
 ## 1. 数据包（`data/resources/campaign/`）
 
@@ -8,8 +8,8 @@
 | --- | --- |
 | `manifest.json` | 数据包版本、`minimap_camera`、`minimap_hud`、`marker_offsets_y`、全 51 章索引与 SHA-256 校验和 |
 | `navi.npz` | 62,747 个 `float32` `bg_navi` 三角面（按章偏移索引，Normal/Hard 共用） |
-| `chapters/ch00.json` – `ch50.json` | 每章 `CameraPoint`（`yaw_deg` / `pitch_deg` / `fov_deg` / `default_dist`）及 `normal`/`hard` 的 `squad_spawners`、`stages`（含 `awake_load` 与 `spawn_after_stage_ids` 分波依赖）、`doors`、`triggers`、`portals`、`portal_sets`、`items` |
-| `routes.json` | 全 51 章 × Normal/Hard 的离线路线骨架、分区、机关锚点与波次信息 |
+| `chapters/ch00.json` – `ch50.json` | 每章 `CameraPoint`（`yaw_deg` / `pitch_deg` / `fov_deg` / `default_dist`）及 `normal`/`hard`/`story` 的 `squad_spawners`、`stages`（含 `awake_load` 与 `spawn_after_stage_ids` 分波依赖）、`doors`、`triggers`、`portals`、`portal_sets`、`items` |
+| `routes.json` | 全 51 章 × Normal/Hard 的离线路线骨架、分区、机关锚点与波次信息；未预置的难度（如 `story`）由 `world/route_builder.py` 按同源拓扑算法在加载时动态构建 |
 
 数据导出与路线构建工具维护在 `NIKKE-Hub/NikkeHub/tools/nkas/`（`nkas_export_campaign_package.py` 与 `nkas_build_campaign_routes.py`）；NKAS 运行期启动时由 `module.campaign.world.catalog.verify_package()` 自动完成完整性校验。
 

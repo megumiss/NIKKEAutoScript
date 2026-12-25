@@ -228,7 +228,7 @@
     },
     "AutoMainStory": {
       "name": "自动主线",
-      "help": "自动推进主线，支持普通/困难，全自动。"
+      "help": "自动推进主线，支持普通/困难/剧情，全自动。"
     },
     "AutoMainCollectible": {
       "name": "自动主线收集品",

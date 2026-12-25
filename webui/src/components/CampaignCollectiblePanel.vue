@@ -75,7 +75,7 @@ type ChapterDetail = {
 
 type LiveSnapshot = {
   chapter: number
-  difficulty: 'normal' | 'hard'
+  difficulty: 'normal' | 'hard' | 'story'
   captured_at: number
   localization: string
   squad: Point | null
@@ -189,6 +189,7 @@ function jumpToLiveChapter() {
   if (!liveSnapshot.value) return
   const targetCh = liveSnapshot.value.chapter
   const targetDiff = liveSnapshot.value.difficulty
+  if (targetDiff !== 'normal' && targetDiff !== 'hard') return
   if (difficulty.value !== targetDiff) {
     difficulty.value = targetDiff
     selectedChapter.value = targetCh

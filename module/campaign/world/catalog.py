@@ -1,7 +1,7 @@
 """campaign 统一数据包路径、校验与按章节/难度加载。
 
 所有 51 章的 3D 导航网格共用 navi.npz，每章逻辑元数据存放在 chapters/chXX.json；
-业务仅加载 normal 与 hard 难度，story 地图不提供给自动推图导航。
+自动主线支持 normal、hard 与 story 难度，自动收集品仅支持 normal 与 hard 难度。
 """
 
 from functools import lru_cache
@@ -34,7 +34,8 @@ DEFAULT_CAMPAIGN_MODELS_ROOT = RESOURCE_ROOT / 'models/campaign'
 DEFAULT_LOST_SECTOR_ROOT = RESOURCE_ROOT / 'lost-sector'
 CHAPTER_NAMES_FILE = Path(__file__).with_name('chapter_names.json')
 
-SUPPORTED_DIFFICULTIES = ('normal', 'hard')
+SUPPORTED_DIFFICULTIES = ('normal', 'hard', 'story')
+COLLECTIBLE_DIFFICULTIES = ('normal', 'hard')
 
 
 def _opt_int(value, default: int = 0) -> int:
@@ -196,12 +197,13 @@ def load_chapter_world(
 ) -> ChapterWorld:
     """加载并缓存单章单难度的完整 3D 世界对象。
 
-    difficulty 仅接受 'normal' 或 'hard'；加载结果进程内缓存且数组只读。
+    difficulty 接受 'normal'、'hard' 或 'story'；加载结果进程内缓存且数组只读。
+    当 `routes.json` 未包含该难度路线（如剧情模式）时，基于本章 3D NavMesh 动态构建等效路线骨架。
     """
     chapter = int(chapter)
     difficulty = str(difficulty).lower()
     if difficulty not in SUPPORTED_DIFFICULTIES:
-        raise ValueError(f'自动推图仅支持 normal/hard 难度，收到：{difficulty!r}')
+        raise ValueError(f'自动推图仅支持 normal/hard/story 难度，收到：{difficulty!r}')
 
     root = Path(root)
     manifest = load_manifest(root)
@@ -323,7 +325,7 @@ def load_chapter_world(
     digest = hashlib.sha256(raw_bytes + manifest['navi_sha256'].encode('ascii')).hexdigest()[:16]
     route = _parse_chapter_route(key, difficulty, root)
 
-    return ChapterWorld(
+    world = ChapterWorld(
         chapter=chapter,
         difficulty=difficulty,
         key=key,
@@ -344,3 +346,8 @@ def load_chapter_world(
         digest=digest,
         route=route,
     )
+    if world.route is None and world.stages:
+        from module.campaign.world.route_builder import build_chapter_route
+
+        world.route = build_chapter_route(world)
+    return world

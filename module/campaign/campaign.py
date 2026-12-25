@@ -28,7 +28,13 @@ from module.campaign.vision.frame import (
 from module.campaign.vision.observer import CampaignObserver
 from module.campaign.vision.relic_ocr import read_minimap_relic_progress
 from module.campaign.window import WindowChanged
-from module.campaign.world.catalog import DEFAULT_CAMPAIGN_DATA_ROOT, load_chapter_world, verify_package
+from module.campaign.world.catalog import (
+    COLLECTIBLE_DIFFICULTIES,
+    DEFAULT_CAMPAIGN_DATA_ROOT,
+    SUPPORTED_DIFFICULTIES,
+    load_chapter_world,
+    verify_package,
+)
 from module.config.config import TaskEnd
 from module.exception import RequestHumanTakeover
 from module.logger import logger
@@ -58,7 +64,7 @@ class Campaign(ModuleBase):
 
     @cached_property
     def chapter_ocr(self):
-        """右下角章节号与 NORMAL/HARD 难度共用的 OCR 实例。"""
+        """右下角章节号与 NORMAL/HARD/STORY 难度共用的 OCR 实例。"""
         return Ocr([], name='CampaignIdentity', lang='ch', model_type=self.config.Optimization_OcrModelType)
 
     @cached_property
@@ -197,15 +203,16 @@ class Campaign(ModuleBase):
         logger.info(f'章节首帧观测：{describe_observation(obs)}')
         return self.current_chapter
 
-    def detect_current_chapter(self, confirmed_identity=None, confirmed_image=None):
-        """确认当前章节与 NORMAL/HARD 难度并执行首帧 3D 观测。
+    def detect_current_chapter(self, confirmed_identity=None, confirmed_image=None, *, allow_story=True):
+        """确认当前章节与 NORMAL/HARD/STORY 难度并执行首帧 3D 观测。
 
         若上层场景控制器刚完成连续三帧野外 OCR 确认，直接复用已确认身份与画面，
-        不再重复执行三帧 OCR 轮询。
+        不再重复执行三帧 OCR 轮询；收集品模式可传 `allow_story=False` 仅接受普通/困难。
         """
+        allowed_difficulties = SUPPORTED_DIFFICULTIES if allow_story else COLLECTIBLE_DIFFICULTIES
         if (
             confirmed_identity is not None
-            and confirmed_identity[1] in ('normal', 'hard')
+            and confirmed_identity[1] in allowed_difficulties
             and confirmed_image is not None
         ):
             logger.info(f'复用场景接管确认章节：{confirmed_identity[1].upper()} 第 {confirmed_identity[0]} 章')
@@ -225,13 +232,14 @@ class Campaign(ModuleBase):
             image = cv2.cvtColor(self.device.image, cv2.COLOR_RGB2BGR)
             if self.scene_controller is not None:
                 self.scene_controller.raise_if_needed(image)
-            identity = chapter_identity(image, reader)
+            identity = chapter_identity(image, reader, include_story=allow_story)
             if identity is None:
                 if not page_confirmed:
                     missing_frames += 1
                     logger.warning(f'第 {missing_frames}/{MAIN_STORY_PAGE_FRAMES} 帧未读到右下角章节角标。')
                     if missing_frames >= MAIN_STORY_PAGE_FRAMES:
-                        logger.error('当前不在普通/困难主线野外画面，请进入主线地图后重试。')
+                        mode_label = '普通/困难/剧情' if allow_story else '普通/困难'
+                        logger.error(f'当前不在{mode_label}主线野外画面，请进入主线地图后重试。')
                         raise RequestHumanTakeover
                 stable = 0
                 previous = None
@@ -260,8 +268,9 @@ class Campaign(ModuleBase):
         self.ensure_resources()
         self.prepare_client()
 
+        allow_story = purpose != 'collectible'
         page_session = CampaignSceneSession(self)
-        self.scene_controller = CampaignSceneController(page_session)
+        self.scene_controller = CampaignSceneController(page_session, allow_story=allow_story)
         collectible_store = (
             CollectibleStore(getattr(self.config, 'config_name', 'default'))
             if purpose == 'collectible'
@@ -281,6 +290,7 @@ class Campaign(ModuleBase):
                     chapter = self.detect_current_chapter(
                         confirmed_identity=confirmed_identity,
                         confirmed_image=confirmed_image,
+                        allow_story=allow_story,
                     )
                     identity = (chapter, self.current_difficulty)
                     self.scene_controller.bind_field(identity)
@@ -410,7 +420,7 @@ class Campaign(ModuleBase):
                             raise RuntimeError(
                                 f'第 {chapter} 章仍有 {len(remaining_alive)} 个存活目标无法到达或机关失败耗尽，终止空转循环'
                             )
-                        # 普通/困难主线清空后交由场景控制器检查 MISSION CLEAR / 换章
+                        # 普通/困难/剧情主线清空后交由场景控制器检查 MISSION CLEAR / 换章
                         self.scene_controller.activate()
                         continue
                     raise RuntimeError(f'第 {chapter} 章 推图导航终止：{result}')

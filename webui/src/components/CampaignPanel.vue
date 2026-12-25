@@ -8,7 +8,7 @@ import CampaignMap, { type Block, type ChapterFacilities, type ChapterRouteData,
 
 const props = defineProps<{ name: string }>()
 type Snapshot = {
-  chapter: number; difficulty: 'normal' | 'hard'; captured_at: number
+  chapter: number; difficulty: 'normal' | 'hard' | 'story'; captured_at: number
   map: { size: Point; digest: string } | null
   minimap: { image: string; size: Point; squad: Point | null; enemies: Enemy[] } | null
   localization: string; squad: Point | null; enemies: Enemy[]
@@ -57,6 +57,9 @@ const facilities = computed(() => snapshot.value?.facilities ?? null)
 const mechanisms = computed(() => facilities.value?.points.filter(point => point.category === 'ground_mechanism') ?? [])
 const elevators = computed(() => facilities.value?.points.filter(point => point.category === 'ground_elevator') ?? [])
 function format(point?: Point | null) { return point ? point.map(value => value.toFixed(1)).join(', ') : '—' }
+function difficultyLabel(difficulty: Snapshot['difficulty']) {
+  return difficulty === 'hard' ? t('困难') : difficulty === 'story' ? t('剧情') : t('普通')
+}
 watch(mapUrl, () => { mapError.value = false })
 watch(() => props.name, () => { snapshot.value = null; error.value = ''; running.value = false })
 watch([
@@ -83,13 +86,13 @@ onBeforeUnmount(() => { generation++ })
   <article class="card campaign-monitor">
     <header class="campaign-head">
       <div><h3>{{ t('推图信息') }}</h3><span class="sub">{{ t('当前章节') }} <b>{{ snapshot?.chapter ?? '—' }}</b></span></div>
-      <span v-if="snapshot?.difficulty" class="difficulty" :class="snapshot.difficulty">{{ snapshot.difficulty === 'hard' ? t('困难') : t('普通') }} · {{ snapshot.difficulty.toUpperCase() }}</span>
+      <span v-if="snapshot?.difficulty" class="difficulty" :class="snapshot.difficulty">{{ difficultyLabel(snapshot.difficulty) }} · {{ snapshot.difficulty.toUpperCase() }}</span>
       <div class="freshness"><span>{{ running ? t('运行中') : t('已停止') }}</span><small v-if="updatedAt">{{ t('更新于') }} {{ updatedAt }}</small></div>
     </header>
     <div v-if="!snapshot?.chapter" class="campaign-empty">{{ t('推图任务启动后显示章节信息。') }}</div>
     <div v-else class="campaign-content">
       <section class="chapter-map-section">
-        <div class="section-heading"><b>{{ t('章节地图') }}</b><span>{{ mapBlocks.length ? `${mapBlocks.length} ${t('处道路封锁')}` : t('普通 / 困难共用底图') }}</span></div>
+        <div class="section-heading"><b>{{ t('章节地图') }}</b><span>{{ mapBlocks.length ? `${mapBlocks.length} ${t('处道路封锁')}` : t('普通 / 困难 / 剧情共用底图') }}</span></div>
         <CampaignMap v-if="snapshot.map && !mapError" :image="mapUrl" :size="snapshot.map.size" :squad="snapshot.squad" :enemies="snapshot.enemies" :remembered="remembered" :blocks="mapBlocks" :goal="goal" :route-goal="routeGoal" :routes="routes" :chapter-route="chapterRoute" :facilities="facilities" :mechanism-states="mechanismStates" :collectibles="mapCollectibles" :interactive="true" :label="t('章节地图')" @error="mapError = true" />
         <div v-else class="campaign-empty">{{ t('章节底图不可用') }}</div>
         <div v-if="snapshot.memory" class="target-details">
@@ -170,6 +173,7 @@ h3 { margin:0 0 5px; font-size:16px; }
 .sub b { color:var(--text); font-size:18px; margin-left:6px; }
 .difficulty { padding:5px 9px; border-radius:6px; color:var(--accent); background:var(--accent-soft); font-size:12px; font-weight:600; }
 .difficulty.hard { color:var(--red); background:var(--red-soft); }
+.difficulty.story { color:var(--green); background:var(--green-soft); }
 .freshness { display:flex; flex-direction:column; gap:4px; margin-left:auto; text-align:right; font-size:12px; color:var(--text-2); }
 .campaign-content { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr); }
 .chapter-map-section,.observations { padding:18px; min-width:0; }
