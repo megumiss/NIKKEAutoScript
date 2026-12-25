@@ -439,9 +439,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       // 本地资源已就绪：正常启动任务，同时后台仅检查远端是否有更新、不自动下载。
       void checkResourceUpdate('campaign', { force: true })
     }
+    if (!(await useInstancesStore().confirmHeadlessLauncher())) return
     try {
       await api.post(`/api/${selectedName.value}/tool/${selectedTask.value}/start`)
-      useInstancesStore().recommendHeadlessLauncher()
     } catch (exception: any) { toast.error = exception.message }
   }
 

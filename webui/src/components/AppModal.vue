@@ -8,20 +8,27 @@ import { t } from '../i18n'
 import { useModalStore } from '../stores/modal'
 
 const modalStore = useModalStore()
-const { modal, originOptions, deployTemplateOptions, modalConfirmMessage, modalAlertTitle, modalAlertMessage } = storeToRefs(modalStore)
-const { confirmModal } = modalStore
+const {
+  modal, originOptions, deployTemplateOptions,
+  modalConfirmTitle, modalConfirmMessage, modalConfirmCancelText, modalConfirmOkText, modalConfirmDanger,
+  modalAlertTitle, modalAlertMessage,
+} = storeToRefs(modalStore)
+const { confirmModal, cancelModal, dismissModal } = modalStore
 // 路由切换时关闭弹窗，避免弹窗残留遮挡新页面（移动端尤其明显）
 const route = useRoute()
-watch(() => route.fullPath, () => { modal.value.type = '' })
+watch(() => route.fullPath, () => { dismissModal() })
+function onMaskClick() {
+  if (!modal.value.blocking) cancelModal()
+}
 // 头像由后端托管（/avatars/），列表从 API 获取。
 const avatarFiles = ref<string[]>([])
 onMounted(async () => { try { avatarFiles.value = await api.get('/api/avatars') } catch { avatarFiles.value = [] } })
 </script>
 
 <template>
-  <div v-if="modal.type" class="modal-mask" @click.self="modal.type = ''">
+  <div v-if="modal.type" class="modal-mask" @click.self="onMaskClick">
     <div class="modal-card">
-      <h3>{{ modal.type === 'create' ? t('新建实例') : modal.type === 'avatar' ? t('更改头像') : modal.type === 'rename' ? t('重命名') : modal.type === 'resetDeploy' ? t('还原默认') : modal.type === 'confirm' ? t('确认') : modal.type === 'alert' ? modalAlertTitle : t('删除') }}</h3>
+      <h3>{{ modal.type === 'create' ? t('新建实例') : modal.type === 'avatar' ? t('更改头像') : modal.type === 'rename' ? t('重命名') : modal.type === 'resetDeploy' ? t('还原默认') : modal.type === 'confirm' ? (modalConfirmTitle || t('确认')) : modal.type === 'alert' ? modalAlertTitle : t('删除') }}</h3>
       <template v-if="modal.type === 'create'">
         <label class="modal-field">{{ t('名称') }}<input v-model="modal.name" @keyup.enter="confirmModal"></label>
         <label class="modal-field">{{ t('复制来源实例') }}<AppSelect v-model="modal.origin" :options="originOptions"/></label>
@@ -58,8 +65,8 @@ onMounted(async () => { try { avatarFiles.value = await api.get('/api/avatars') 
       <p v-else-if="modal.type === 'alert'" class="modal-text">{{ modalAlertMessage }}</p>
       <p v-else class="modal-text">{{ t('删除') }} {{ modal.name }}？{{ t('此操作不可恢复。') }}</p>
       <div class="modal-actions">
-        <button v-if="modal.type !== 'alert'" class="btn" @click="modal.type = ''">{{ t('取消') }}</button>
-        <button class="btn" :class="modal.type === 'delete' || modal.type === 'resetDeploy' ? 'danger' : 'primary'" :disabled="modal.busy || ((modal.type === 'create' || modal.type === 'rename') && !modal.name.trim())" @click="confirmModal">{{ modal.type === 'alert' ? t('知道了') : t('确定') }}</button>
+        <button v-if="modal.type !== 'alert'" class="btn" :disabled="modal.busy" @click="cancelModal">{{ modal.type === 'confirm' && modalConfirmCancelText ? modalConfirmCancelText : t('取消') }}</button>
+        <button class="btn" :class="modal.type === 'delete' || modal.type === 'resetDeploy' || (modal.type === 'confirm' && modalConfirmDanger) ? 'danger' : 'primary'" :disabled="modal.busy || ((modal.type === 'create' || modal.type === 'rename') && !modal.name.trim())" @click="confirmModal">{{ modal.type === 'alert' ? t('知道了') : modal.type === 'confirm' && modalConfirmOkText ? modalConfirmOkText : t('确定') }}</button>
       </div>
     </div>
   </div>

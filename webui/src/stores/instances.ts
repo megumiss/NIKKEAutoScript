@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api, isExpectedDisconnect } from '../api/client'
+import { useTauriShell } from '../composables/useTauriShell'
 import { t } from '../i18n'
 import router from '../router'
 import type { Instance } from '../types'
@@ -60,19 +61,42 @@ export const useInstancesStore = defineStore('instances', () => {
 
   const runningCount = computed(() => instances.value.filter(item => item.state === 1 && !serialWaiting(item.name)).length)
 
-  function recommendHeadlessLauncher() {
-    if (useSystemStore().systemStatus.launch_source !== 'desktop') return
-    useModalStore().openAlertModal(
-      t('建议使用无头启动脚本'),
-      t('当前后端由 nkas.exe 启动，建议使用项目目录下的 start_nkas.bat 启动避免检测（可能没卵用）。'),
-    )
+  // 阻塞式启动确认：由 nkas.exe 启动时在发出启动请求前拦截，
+  // 需明确选择「无视封号风险继续」才会继续；选「退出」则在桌面壳内直接关闭 exe。
+  function confirmHeadlessLauncher(): Promise<boolean> {
+    if (useSystemStore().systemStatus.launch_source !== 'desktop') return Promise.resolve(true)
+    return new Promise(resolve => {
+      let settled = false
+      const settle = (proceed: boolean) => {
+        if (settled) return
+        settled = true
+        resolve(proceed)
+      }
+      useModalStore().openConfirmModal(
+        t('当前由 nkas.exe 启动，建议使用项目下的 start_nkas.bat 启动避免检测（可能有用）。'),
+        () => settle(true),
+        {
+          title: t('建议使用无头启动脚本'),
+          cancelText: t('退出'),
+          confirmText: t('无视封号风险继续'),
+          danger: true,
+          blocking: true,
+          onCancel: async () => {
+            settle(false)
+            const { isTauri, tbClose } = useTauriShell()
+            if (isTauri) await tbClose()
+          },
+          onDismiss: () => settle(false),
+        },
+      )
+    })
   }
 
   async function lifecycle(action: 'start' | 'stop', name = String(router.currentRoute.value.params.name || '')) {
+    if (action === 'start' && !(await confirmHeadlessLauncher())) return
     try {
       await api.post(`/api/${name}/${action}`)
       await loadInstances()
-      if (action === 'start') recommendHeadlessLauncher()
     } catch (exception: any) {
       if (action === 'start' && exception?.code === 'admin_required') {
         useModalStore().openAlertModal(t('管理员权限不足'), t('PC 客户端需要脚本以管理员权限运行。请退出程序，右键启动程序或快捷方式，在「属性 → 兼容性」中勾选「以管理员身份运行此程序」，然后重新启动。'))
@@ -143,7 +167,7 @@ export const useInstancesStore = defineStore('instances', () => {
 
   return {
     instances, campaignRevisions, serialState, loadInstances, loadSerial, serialWaiting,
-    stateText, stateClass, displayStatus, displayStatusClass, initials, avatarUrl, runningCount, lifecycle, recommendHeadlessLauncher,
+    stateText, stateClass, displayStatus, displayStatusClass, initials, avatarUrl, runningCount, lifecycle, confirmHeadlessLauncher,
     dragIndex, dragOverIndex, onDragStart, onDragOver, onDragEnd, onDrop, saveRemark, importInstance,
   }
 })
