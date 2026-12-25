@@ -7,7 +7,7 @@
 
 from dataclasses import replace
 import time
-from typing import Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -17,6 +17,7 @@ from module.campaign.vision.frame import (
     CLIENT_H,
     CLIENT_W,
     COMPACT_BOX,
+    EXPANDED_ROI,
     crop_panel,
     extract_road_and_valid,
     minimap_closed,
@@ -41,6 +42,20 @@ RECENTER_LATERAL_OFFSETS = (220.0, -220.0, 380.0, -380.0, 0.0)
 # 跨屏拖移/回正经过低特征空白路段时，放行 needs_review 位姿继续推镜头的最低门限
 PAN_REVIEW_MIN_IOU = 0.55
 PAN_REVIEW_MIN_PRECISION = 0.90
+# 展开小地图多帧拖动消歧的安全拖拽步进（像素，均落在 EXPANDED_ROI 中央安全区并围绕原点四向采样）
+EXPANDED_DISAMBIG_DRAGS: Tuple[Tuple[int, int], ...] = (
+    (0, 160),
+    (160, -160),
+    (-160, -160),
+    (-160, 160),
+)
+# 展开小地图单帧直接放行所需的最低 margin；低于该值或因对称歧义进入时强制拖动多帧交叉确认
+EXPANDED_SINGLE_FRAME_MIN_MARGIN = 0.14
+# 展开小地图多帧共识容差：反推原点 XZ 差上限与两帧实际相机中心 XZ 距上限（世界单位）
+EXPANDED_ORIGIN_AGREE_WORLD = 28.0
+EXPANDED_PAIR_MAX_WORLD = 50.0
+# 由拖动共识帧反推回首帧时，首帧热启动结果与共识锚点的最大允许 XZ 偏差（世界单位）
+EXPANDED_RELOCALIZE_MAX_WORLD = 50.0
 
 
 def pan_usable_observation(obs: Optional[FrameObservation]) -> bool:
@@ -347,22 +362,222 @@ def _enrich_compact_from_expanded(
     return enriched
 
 
+def _is_ambiguous_localization(obs: Optional[FrameObservation]) -> bool:
+    """判断观测帧是否因对称/相似地形导致小地图全局定位落入 needs_review 歧义态。"""
+    return (
+        obs is not None
+        and obs.localization is not None
+        and obs.localization.status == 'needs_review'
+        and obs.localization.reason == 'low_iou_or_margin'
+    )
+
+
+def _estimate_expanded_origin_root(
+    mm_cam,
+    root_xyz: Sequence[float],
+    cum_drag_px: Tuple[int, int],
+) -> np.ndarray:
+    """将展开小地图累计拖拽 cum_drag_px 后测得的相机中心，反推回未拖拽时的原点 3D 坐标。
+
+    用面板中心附近 ±20px 的中心差分计算世界 XZ 对像素的局部雅可比，避免斜视透视相机在大像素偏移处
+    因远近景深畸变产生不对称误差。
+    """
+    root_arr = np.asarray(root_xyz, dtype=np.float64)
+    dx, dy = int(cum_drag_px[0]), int(cum_drag_px[1])
+    if dx == 0 and dy == 0:
+        return root_arr
+    _, cx, cy, _, _ = mm_cam.intrinsics(expanded=True)
+    step = 20.0
+    px_pos, _ = mm_cam.panel_to_world(cx + step, cy, root_arr, expanded=True)
+    px_neg, _ = mm_cam.panel_to_world(cx - step, cy, root_arr, expanded=True)
+    py_pos, _ = mm_cam.panel_to_world(cx, cy + step, root_arr, expanded=True)
+    py_neg, _ = mm_cam.panel_to_world(cx, cy - step, root_arr, expanded=True)
+    if any(p is None or not np.isfinite(p).all() for p in (px_pos, px_neg, py_pos, py_neg)):
+        return root_arr
+    du_world = (np.asarray(px_pos, dtype=np.float64) - np.asarray(px_neg, dtype=np.float64)) / (2.0 * step)
+    dv_world = (np.asarray(py_pos, dtype=np.float64) - np.asarray(py_neg, dtype=np.float64)) / (2.0 * step)
+    delta = du_world * float(dx) + dv_world * float(dy)
+    return np.array([
+        float(root_arr[0] + delta[0]),
+        float(root_arr[1]),
+        float(root_arr[2] + delta[2]),
+    ], dtype=np.float64)
+
+
+def _select_expanded_consensus(
+    samples: Sequence[Tuple[FrameObservation, Tuple[int, int], np.ndarray]],
+) -> List[Tuple[FrameObservation, Tuple[int, int], np.ndarray]]:
+    """从展开小地图多帧全局定位样本中选出空间一致的最大共识簇。
+
+    两帧需同时满足反推原点 XZ 差 <= EXPANDED_ORIGIN_AGREE_WORLD 与实际相机中心 XZ 距
+    <= EXPANDED_PAIR_MAX_WORLD，兼顾单次拖拽抵边截断并排除跨对称区域跳变。
+    """
+    if not samples:
+        return []
+    best_cluster: List[Tuple[FrameObservation, Tuple[int, int], np.ndarray]] = []
+    best_score = (-1, -1.0)
+    for idx, (obs_i, _, est_i) in enumerate(samples):
+        root_i = np.asarray(obs_i.localization.root_xyz, dtype=np.float64)
+        cluster = []
+        quality = 0.0
+        for obs_j, drag_j, est_j in samples:
+            root_j = np.asarray(obs_j.localization.root_xyz, dtype=np.float64)
+            origin_gap = float(np.hypot(est_i[0] - est_j[0], est_i[2] - est_j[2]))
+            pair_gap = float(np.hypot(root_i[0] - root_j[0], root_i[2] - root_j[2]))
+            if origin_gap <= EXPANDED_ORIGIN_AGREE_WORLD and pair_gap <= EXPANDED_PAIR_MAX_WORLD:
+                cluster.append((obs_j, drag_j, est_j))
+                margin_j = float(obs_j.localization.margin or 0.0)
+                quality += float(obs_j.localization.iou) + margin_j
+        score = (len(cluster), quality)
+        if score > best_score:
+            best_score = score
+            best_cluster = cluster
+    return best_cluster
+
+
+def _localize_via_expanded_minimap(
+    session,
+    *,
+    require_multiframe: bool = False,
+) -> Tuple[Optional[FrameObservation], Optional[Tuple[float, float, float]]]:
+    """展开大地图执行 3D 定位；当首帧未确认、margin 偏低或处于对称歧义复核时，拖动画面多帧交叉确认。
+
+    返回 `(展开态观测, 估计的未拖拽中心 root_xyz)`。若首帧本身因地形对称未被全局接受，
+    在多帧拖拽达成共识后会以共识反推坐标对未拖拽首帧做定向热启动，从而恢复小队精确 3D 站位。
+    """
+    session.win.reset_minimap(expanded=True, reset=True)
+    obs_0: Optional[FrameObservation] = None
+    field_0: Optional[np.ndarray] = None
+    samples: List[Tuple[FrameObservation, Tuple[int, int], np.ndarray]] = []
+
+    try:
+        field_0 = session.capture_field()
+        session.raise_if_nonfield(field_0)
+        obs_0 = session.observe(field_0, use_warm_start=False)
+        if obs_0.accepted and obs_0.localization is not None and obs_0.localization.root_xyz is not None:
+            root_0 = np.asarray(obs_0.localization.root_xyz, dtype=np.float64)
+            samples.append((obs_0, (0, 0), root_0))
+            session.merge_observation(obs_0)
+            margin_0 = float(obs_0.localization.margin or 0.0)
+            if not require_multiframe and margin_0 >= EXPANDED_SINGLE_FRAME_MIN_MARGIN:
+                return obs_0, obs_0.localization.root_xyz
+
+        logger.info(
+            '展开大地图启动拖动多帧匹配消歧'
+            f'（首帧状态={obs_0.localization.status if obs_0 and obs_0.localization else "none"}，'
+            f'margin={obs_0.localization.margin if obs_0 and obs_0.localization else None}）。'
+        )
+        left, top, right, bottom = EXPANDED_ROI
+        client_cx = (left + right) * 0.5
+        client_cy = (top + bottom) * 0.5
+        cum_dx, cum_dy = 0, 0
+
+        for step_idx, (dx, dy) in enumerate(EXPANDED_DISAMBIG_DRAGS, start=1):
+            p1 = (int(round(client_cx - dx * 0.5)), int(round(client_cy - dy * 0.5)))
+            p2 = (int(round(client_cx + dx * 0.5)), int(round(client_cy + dy * 0.5)))
+            session.drag_client(p1, p2, speed=1.2)
+            session.pause(0.55)
+            cum_dx += dx
+            cum_dy += dy
+
+            field_k = session.capture_field()
+            session.raise_if_nonfield(field_k)
+            obs_k = session.observe(field_k, use_warm_start=False)
+            if obs_k.accepted and obs_k.localization is not None and obs_k.localization.root_xyz is not None:
+                est_k = _estimate_expanded_origin_root(
+                    session.observer.mm_cam,
+                    obs_k.localization.root_xyz,
+                    (cum_dx, cum_dy),
+                )
+                samples.append((obs_k, (cum_dx, cum_dy), est_k))
+                session.merge_observation(obs_k)
+                cluster = _select_expanded_consensus(samples)
+                if len(cluster) >= 2:
+                    logger.info(
+                        f'展开大地图拖动第 {step_idx} 帧达成 {len(cluster)} 帧空间共识，结束多帧采样。'
+                    )
+                    break
+
+        cluster = _select_expanded_consensus(samples)
+        if not cluster:
+            return obs_0, None
+
+        # 若首帧已在共识簇内，直接返回精确居中的首帧结果
+        for c_obs, c_drag, _ in cluster:
+            if c_drag == (0, 0):
+                logger.info(
+                    f'展开大地图多帧消歧确认（共识 {len(cluster)} 帧）：'
+                    f'root={np.round(c_obs.localization.root_xyz, 1).tolist()}。'
+                )
+                return c_obs, c_obs.localization.root_xyz
+
+        # 首帧因对称未独立通过时，用共识簇反推的原点坐标对已保存的未拖拽首帧做定向热启动定位
+        cluster_sorted = sorted(
+            cluster,
+            key=lambda item: (float(np.hypot(item[1][0], item[1][1])), -float(item[0].localization.iou)),
+        )
+        anchor_obs, _, anchor_est = cluster_sorted[0]
+        anchor_root = np.asarray(anchor_obs.localization.root_xyz, dtype=np.float64)
+        mean_est = np.mean(np.stack([item[2] for item in cluster], axis=0), axis=0)
+        mean_est[1] = anchor_root[1]
+
+        if field_0 is not None:
+            for seed in (mean_est, anchor_est, anchor_root):
+                session.observer.reset_tracking()
+                obs_0_warm = session.observe(
+                    field_0,
+                    use_warm_start=True,
+                    expected_root=(float(seed[0]), float(seed[1]), float(seed[2])),
+                )
+                if (
+                    obs_0_warm.accepted
+                    and obs_0_warm.localization is not None
+                    and obs_0_warm.localization.root_xyz is not None
+                ):
+                    r_w = np.asarray(obs_0_warm.localization.root_xyz, dtype=np.float64)
+                    if float(np.hypot(r_w[0] - anchor_root[0], r_w[2] - anchor_root[2])) <= EXPANDED_RELOCALIZE_MAX_WORLD:
+                        session.merge_observation(obs_0_warm)
+                        logger.info(
+                            f'展开大地图多帧消歧反推首帧成功（共识 {len(cluster)} 帧）：'
+                            f'root={np.round(r_w, 1).tolist()}。'
+                        )
+                        return obs_0_warm, obs_0_warm.localization.root_xyz
+            session.observer.reset_tracking()
+
+        # 若首帧仍无法热启动（如小队周围大片迷雾），回退共识簇中检出小队的帧或锚点帧 + 反推原点
+        chosen_obs = next((item[0] for item in cluster_sorted if item[0].squad_xyz is not None), anchor_obs)
+        origin_tuple = (round(float(mean_est[0]), 3), round(float(mean_est[1]), 3), round(float(mean_est[2]), 3))
+        logger.info(
+            f'展开大地图多帧消歧确认区域（共识 {len(cluster)} 帧）：估计中心 {np.round(origin_tuple, 1).tolist()}。'
+        )
+        return chosen_obs, origin_tuple
+    finally:
+        session.win.reset_minimap(expanded=False, reset=False)
+
+
 def ensure_localized_frame(
     session,
     initial_obs: Optional[FrameObservation] = None,
     *,
     settle_timeout: float = 2.5,
+    prefer_expanded: bool = False,
 ) -> Optional[FrameObservation]:
     """确保获得一帧 accepted 且包含小队 3D 坐标的紧凑态观测。
 
     顺序：
-    1. 复用已通过且包含小队的紧凑帧；
+    1. 复用已通过且包含小队的紧凑帧（prefer_expanded=True 时跳过，强制走大地图消歧）；
     2. 紧凑态等待稳态并全局定位（复用稳态末帧，避免重复截图与二次停稳等待）；
-    3. 若未见小队，优先检测并点击画面边缘的离屏小队头像指示球一键回正；
-    4. 若无离屏头像但定位可用（如小队刚出紧凑视野或被亮背景淹没），按已知坐标/箭头拖回主镜头；
-    5. 若仍未找到小队，展开大地图获取 5× 视野定位/搜寻小队坐标后再收起并回正。
+    3. 若紧凑定位非对称歧义且未见小队，优先检测并点击离屏小队头像指示球或按已知坐标/箭头拖回主镜头；
+    4. 若紧凑定位落入对称/低 margin 歧义，或拖回仍未找到小队，展开大地图（必要时拖动画面多帧共识匹配）
+       确认真实 3D 区域后收起并热启动紧凑小地图。
     """
-    if initial_obs is not None and initial_obs.accepted and initial_obs.squad_xyz is not None and initial_obs.minimap_mode == 'compact':
+    if (
+        not prefer_expanded
+        and initial_obs is not None
+        and initial_obs.accepted
+        and initial_obs.squad_xyz is not None
+        and initial_obs.minimap_mode == 'compact'
+    ):
         return initial_obs
 
     session.observer.reset_tracking()
@@ -370,24 +585,30 @@ def ensure_localized_frame(
     session.raise_if_nonfield(probe)
     if minimap_state(probe) == 'expanded' or minimap_closed(probe):
         session.win.reset_minimap(expanded=False, reset=False)
-    field = wait_minimap_settled(session, timeout=settle_timeout)
-    if field is None:
-        field = session.capture_field()
-    session.raise_if_nonfield(field)
-    obs = session.observe(field, use_warm_start=False)
-    if obs.accepted and obs.squad_xyz is not None:
-        return obs
-
-    if obs.squad_xyz is None and _squad_arrow_center(obs) is None:
-        obs, _ = _recenter_by_offscreen_portrait(session, field, obs)
-        if obs.accepted and obs.squad_xyz is not None:
-            return obs
 
     last_squad = getattr(getattr(session, 'state', None), 'last_squad_xyz', None)
-    if obs.squad_xyz is None and pan_usable_observation(obs):
-        obs = _recenter_camera_to_squad(session, obs, target_xyz=last_squad)
+    obs: Optional[FrameObservation] = None
+    ambiguous_compact = prefer_expanded
+
+    if not prefer_expanded:
+        field = wait_minimap_settled(session, timeout=settle_timeout)
+        if field is None:
+            field = session.capture_field()
+        session.raise_if_nonfield(field)
+        obs = session.observe(field, use_warm_start=False)
         if obs.accepted and obs.squad_xyz is not None:
             return obs
+        ambiguous_compact = _is_ambiguous_localization(obs)
+
+        if not ambiguous_compact and obs.squad_xyz is None and _squad_arrow_center(obs) is None:
+            obs, _ = _recenter_by_offscreen_portrait(session, field, obs)
+            if obs.accepted and obs.squad_xyz is not None:
+                return obs
+
+        if not ambiguous_compact and obs.squad_xyz is None and pan_usable_observation(obs):
+            obs = _recenter_camera_to_squad(session, obs, target_xyz=last_squad)
+            if obs.accepted and obs.squad_xyz is not None:
+                return obs
 
     # 展开大地图前再次确认当前仍在野外且小地图处于可操作态，避免通关弹窗/黑屏转场覆盖时误抛异常浪费恢复次数
     check_field = session.capture_field()
@@ -396,23 +617,11 @@ def ensure_localized_frame(
         logger.warning('当前画面小地图不可见且未命中已知非野外页面，跳过展开大地图。')
         return obs
 
-    # 紧凑面板视野不足或拖回仍未见小队时，展开大地图获取 5× 面积道路证据并搜索小队位置后再收起
-    logger.info('紧凑小地图未能确认小队位置，展开大地图执行 3D 重定位与视野排查。')
-    session.win.reset_minimap(expanded=True, reset=True)
-    obs_exp: Optional[FrameObservation] = None
-    try:
-        field_exp = session.capture_field()
-        obs_exp = session.observe(field_exp, use_warm_start=False)
-        if obs_exp.accepted:
-            session.merge_observation(obs_exp)
-    finally:
-        session.win.reset_minimap(expanded=False, reset=False)
+    # 紧凑面板视野不足、对称地形歧义或拖回仍未见小队时，展开大地图获取 5× 视野并按需拖动多帧消歧
+    reason_desc = '对称/相似地形歧义' if ambiguous_compact else '未能确认小队位置'
+    logger.info(f'紧凑小地图{reason_desc}，展开大地图执行 3D 重定位与视野排查。')
+    obs_exp, exp_root = _localize_via_expanded_minimap(session, require_multiframe=ambiguous_compact)
 
-    exp_root = (
-        obs_exp.localization.root_xyz
-        if (obs_exp is not None and obs_exp.accepted and obs_exp.localization is not None)
-        else None
-    )
     field_c = wait_minimap_settled(session, timeout=2.0)
     if field_c is None:
         field_c = session.capture_field()
@@ -429,6 +638,7 @@ def ensure_localized_frame(
         if obs_global.accepted and (obs_global.squad_xyz is not None or not obs_c.accepted):
             obs_c = obs_global
     if obs_c.accepted and obs_c.squad_xyz is not None:
+        session.merge_observation(obs_c)
         return obs_c
 
     squad_hint = (

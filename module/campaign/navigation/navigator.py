@@ -213,8 +213,14 @@ class Navigator:
         expected_root: Optional[Sequence[float]] = None,
         timeout: float = 6.5,
         stop_on_battle: bool = True,
+        verify_global_on_settle: bool = False,
     ) -> Tuple[str, Optional[FrameObservation]]:
-        """等待小队停止移动并持续观测；移动轮询期间跳过 scene.onnx，停稳返回前补全主场景位姿。"""
+        """等待小队停止移动并持续观测；移动轮询期间跳过 scene.onnx，停稳返回前补全主场景位姿。
+
+        当 verify_global_on_settle=True（如步行逼近传送门可能自动跃迁）或途中发生过定位丢失/全局回退时，
+        停稳返回前强制做一次无 Warm-Start 的全局定位复核；若全局定位落入对称地形歧义则返回 `'ambiguous'`，
+        交由上层展开大地图多帧消歧，避免被旧入口侧 Warm-Start 误吸附。
+        """
         t0 = time.monotonic()
         last_sq: Optional[np.ndarray] = None
         stable = 0
@@ -222,6 +228,28 @@ class Navigator:
         last_obs: Optional[FrameObservation] = None
         last_field: Optional[np.ndarray] = None
         warm = expected_root
+        had_lost_frame = False
+
+        def _finalize(field_bgr: np.ndarray, cur_obs: FrameObservation, status_name: str):
+            if verify_global_on_settle or had_lost_frame:
+                global_obs = self.session.observe(field_bgr, use_warm_start=False, skip_scene=True)
+                if global_obs.accepted:
+                    full_obs = self.session.enrich_scene(field_bgr, global_obs)
+                    self.session.merge_observation(full_obs)
+                    if full_obs.squad_xyz is None:
+                        return 'offscreen', full_obs
+                    return status_name, full_obs
+                self.observer.reset_tracking()
+                loc = global_obs.localization
+                logger.info(
+                    '停稳后全局复核未确认唯一位置，触发大地图消歧'
+                    f'（status={loc.status if loc else "none"}，'
+                    f'iou={loc.iou if loc else 0:.3f}，margin={loc.margin if loc else None}，'
+                    f'reason={loc.reason if loc else ""}）。'
+                )
+                return 'ambiguous', global_obs
+            full_obs = self.session.enrich_scene(field_bgr, cur_obs)
+            return status_name, full_obs
 
         while time.monotonic() - t0 < timeout:
             self.session.pause(0.38)
@@ -238,13 +266,17 @@ class Navigator:
 
             obs = self.session.observe(field, expected_root=warm, skip_scene=True)
             if not obs.accepted:
+                had_lost_frame = True
                 # 跨屏点击后游戏镜头会从目标切回小队，warm-start 失配时立即全局定位跟上
                 obs = self.session.observe(field, use_warm_start=False, skip_scene=True)
+            elif obs.localization is not None and obs.localization.mode == 'global':
+                had_lost_frame = True
             last_obs = obs
             last_field = field
             if not obs.accepted:
                 continue
-            self.session.merge_observation(obs)
+            if not (verify_global_on_settle or had_lost_frame):
+                self.session.merge_observation(obs)
             warm = obs.localization.root_xyz
             if obs.squad_xyz is None:
                 no_squad_polls += 1
@@ -257,13 +289,15 @@ class Navigator:
             if last_sq is not None and float(np.linalg.norm(sq - last_sq)) <= SETTLE_DELTA_WORLD:
                 stable += 1
                 if stable >= 2:
-                    full_obs = self.session.enrich_scene(field, obs)
-                    return 'settled', full_obs
+                    return _finalize(field, obs, 'settled')
             else:
                 stable = 0
             last_sq = sq
-        if last_obs is not None and last_field is not None and last_obs.accepted and last_obs.field_camera is None:
-            last_obs = self.session.enrich_scene(last_field, last_obs)
+        if last_obs is not None and last_field is not None and last_obs.accepted:
+            if verify_global_on_settle or had_lost_frame:
+                return _finalize(last_field, last_obs, 'timeout')
+            if last_obs.field_camera is None:
+                last_obs = self.session.enrich_scene(last_field, last_obs)
         return 'timeout', last_obs
 
     def _project_clamped_click(
@@ -588,12 +622,22 @@ class Navigator:
                     expected_root=obs.localization.root_xyz if obs.localization else None,
                     timeout=wait_timeout,
                     stop_on_battle=stop_on_battle,
+                    verify_global_on_settle=next_is_portal,
                 )
                 if wait_state == 'triggered_battle':
                     return MoveOutcome(status='triggered_battle', observation=new_obs or obs)
-                if wait_state == 'offscreen' or (new_obs is not None and new_obs.accepted and new_obs.squad_xyz is None):
-                    # 跨屏直点后若镜头未自动切回小队，主动把视角拉回小队再判定实际位移
-                    recentered = ensure_localized_frame(self.session)
+                if (
+                    wait_state in ('offscreen', 'ambiguous')
+                    or new_obs is None
+                    or not new_obs.accepted
+                    or new_obs.squad_xyz is None
+                ):
+                    # 跨屏直点后镜头未回正，或对称地形/低 margin 导致全局复核未确认时，
+                    # 交由 ensure_localized_frame（含展开大地图拖动多帧消歧）确认真实位置
+                    recentered = ensure_localized_frame(
+                        self.session,
+                        prefer_expanded=(wait_state == 'ambiguous'),
+                    )
                     if recentered is not None and recentered.accepted and recentered.squad_xyz is not None:
                         new_obs = recentered
                 if new_obs is None or not new_obs.accepted or new_obs.squad_xyz is None:
@@ -679,6 +723,7 @@ class Navigator:
             self.session.click_client(click_uv[0], click_uv[1])
             self.observer.reset_tracking()
 
+            last_poll_accepted = False
             for _ in range(6):
                 self.session.pause(0.5)
                 field = self.session.capture_field()
@@ -697,6 +742,26 @@ class Navigator:
                         if portal_set_id is not None:
                             self.session.state.mark_portal_used(portal_set_id)
                         return MoveOutcome(status='arrived', observation=new_obs)
+                    last_poll_accepted = True
+                else:
+                    last_poll_accepted = False
+
+            # 对称出口常使末尾紧凑小地图连续 needs_review；补点前先展开大地图多帧确认是否已跃迁，避免误点回乘
+            if not last_poll_accepted:
+                resolved = ensure_localized_frame(self.session, prefer_expanded=True)
+                if resolved is not None and resolved.accepted and resolved.squad_xyz is not None:
+                    cur_obs = resolved
+                    sq = np.asarray(resolved.squad_xyz, dtype=np.float64)
+                    dist_exit = float(np.linalg.norm(sq - exit_arr))
+                    dist_enter = float(np.linalg.norm(sq - enter_arr))
+                    if dist_exit <= 15.0 and (dist_enter > 4.0 or dist_exit < dist_enter):
+                        logger.info(
+                            f'传送门跃迁经大地图消歧确认完成：小队已抵达出口附近 {np.round(sq, 1).tolist()}'
+                            f'（距出口 {dist_exit:.1f}）。'
+                        )
+                        if portal_set_id is not None:
+                            self.session.state.mark_portal_used(portal_set_id)
+                        return MoveOutcome(status='arrived', observation=resolved)
 
         # 若三次点击均未传送：优先对机关绑定电梯标回 locked，否则对 portal_type=1 单向翻转电梯翻转朝向
         healed_portal = self._try_heal_stalled_portal(portal_set_id, cur_obs, '三次点击未触发跃迁')
