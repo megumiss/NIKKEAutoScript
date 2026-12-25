@@ -284,6 +284,7 @@ class Campaign(ModuleBase):
             page_session.start()
             while True:
                 session = None
+                state = None
                 try:
                     confirmed_identity = self.scene_controller.ensure_field()
                     confirmed_image = getattr(self.scene_controller, 'last_field_bgr', None)
@@ -391,6 +392,16 @@ class Campaign(ModuleBase):
                         if (
                             result == 'done'
                             and not state.is_collectible_chapter_satisfied()
+                            and chapter not in visited_collectible_chapters
+                            and state.allow_blocked_collectible_replan() > 0
+                        ):
+                            logger.info(f'第 {chapter} 章仍有暂时受阻点位，重新定位后再规划一次。')
+                            self.observer.reset_tracking()
+                            self.last_observation = None
+                            continue
+                        if (
+                            result == 'done'
+                            and not state.is_collectible_chapter_satisfied()
                             and state.reopen_likely_collectibles() > 0
                             and chapter not in visited_collectible_chapters
                         ):
@@ -426,6 +437,8 @@ class Campaign(ModuleBase):
                     raise RuntimeError(f'第 {chapter} 章 推图导航终止：{result}')
                 except SceneRequired:
                     logger.info('画面离开野外，交回场景控制器处理剧情、换章或弹窗。')
+                    if state is not None:
+                        state.collectible_blocked_retried = False
                     self.observer.reset_tracking()
                     continue
                 except BattleFailed as exc:

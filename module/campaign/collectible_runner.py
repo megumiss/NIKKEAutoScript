@@ -4,7 +4,7 @@
 - 在野外打开右下角章节列表弹窗并切换到指定难度（Normal / Hard）；
 - 通过列表中央安全区拖拽平滑上下滚动，扫描可见已解锁章节的收集品进度 `done/total`
   并实时同步写入 `CollectibleStore`（满额自动核销）；
-- 跳过已满章节与本轮已尝试章节，自动点击下一个仍有缺口的已解锁章节进入野外；
+- 收集时跳过已满章节与本轮已尝试章节；右下角下一章允许穿过这些章节，避免列表跨页跳选；
 - 当全部已解锁章节均已满额或本轮已全部尝试时，关闭章节列表并结束任务。
 """
 
@@ -386,6 +386,8 @@ def _try_direct_adjacent_chapter(
 ) -> Tuple[Optional[int], bool]:
     """在野外尝试直接点击右下角「下一章 / 上一章」按钮切章，避免无谓打开和滚动章节列表。
 
+    下一章即使已满或已访问也允许直点进入，作为逐章向后的通行路径；上一章仍只用于补收集缺口。
+
     返回 `(switched_chapter, direct_next_failed)`：
     - `switched_chapter` 非空表示直点已成功触发切章；
     - `direct_next_failed=True` 表示右侧「下一章」按钮可见但连续 3 次点击均未触发切章，
@@ -419,7 +421,7 @@ def _try_direct_adjacent_chapter(
     ]
 
     for target_ch, click_pt, roi, opposite_roi, side_label, is_next, allow_unscanned in candidates:
-        if target_ch < 1 or target_ch in visited_chapters:
+        if target_ch < 1 or (not is_next and target_ch in visited_chapters):
             continue
         if not _chapter_has_items(target_ch, difficulty):
             continue
@@ -427,7 +429,8 @@ def _try_direct_adjacent_chapter(
         saved_done, saved_total = store.get_chapter_progress(difficulty, target_ch)
         has_known_progress = saved_done is not None and saved_total is not None and saved_total > 0
         if has_known_progress:
-            if saved_done >= saved_total:
+            # 下一章已满或已访也可作为顺序通道；进入后由实时进度决定是否收集并继续向后
+            if saved_done >= saved_total and not is_next:
                 continue
         elif not allow_unscanned:
             continue

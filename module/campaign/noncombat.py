@@ -442,6 +442,43 @@ class CampaignSceneController:
         self.session.record('scene_story', field=field, score=score, point=point)
         return True
 
+    def is_known_nonfield(self, field):
+        """判断当前画面是否命中必须交回上层场景控制器处理的已知非野外/换章页面。"""
+        if self.clear_seen or self.start_if_complete(field):
+            return True
+        if chapter_tab_selection(field) is not None:
+            return True
+        return any(
+            locate(field, self.templates, name)[1] is not None
+            for name in (
+                'unlock', 'battle_disabled', 'story_redirect',
+                'main_check', 'ark_check', 'outpost_check', 'command_center_check',
+                'gift_check', 'gift_confirm', 'chapter_redirect', 'chapter_list',
+            )
+        )
+
+    def resume_field(self, field, *, allow_battle_entry=False):
+        """在章节会话就地消化拾取弹窗或普通战前准备后，安全解除由本次中断触发的接管态。
+
+        若已触发换章、难度恢复、返回主页或当前画面仍为已知非野外页面，拒绝解除并交回上层。
+        """
+        if (
+            self.clear_seen
+            or self.transition_expected is not None
+            or self.difficulty_target is not None
+            or self.returning_home
+            or self.is_known_nonfield(field)
+        ):
+            return False
+        if not battle.field_visible(field):
+            if not (allow_battle_entry and battle.battle_state(field)['state'] == 'entry'):
+                return False
+        self.active = False
+        self.deadline = None
+        self.ark_arrow_at = None
+        self.last_page = None
+        return True
+
     def raise_if_needed(self, field, known_only=False):
         """仅检测章节会话是否应交还上层，不在导航输入闸门中执行页面点击。
 

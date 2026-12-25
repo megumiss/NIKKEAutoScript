@@ -17,6 +17,7 @@ from module.campaign.world.schema import ChapterWorld, DoorObj, PortalPair, Stag
 
 # 同一目标连续失败达该次数后本轮跳过，防止原地死循环。
 MAX_TARGET_FAILURES = 3
+COLLECTIBLE_BLOCKED_REASON = '受未开光幕门或单向电梯阻断，当前位置无法解锁'
 # 阴性判定已清空需要连续观测到的有效帧数，避免单帧漏检把存活敌人误判为已清。
 CLEAR_CONFIRM_FRAMES = 2
 # 已确认存活的 Boss 图标更大且易受边缘遮挡，提高阴性清空门槛避免战前误判已清。
@@ -114,6 +115,7 @@ class WorldState:
         self.collectible_progress: Optional[Tuple[int, int]] = None
         self.collectible_session_confirmed: int = 0
         self.collectible_target_delta: Optional[int] = None
+        self.collectible_blocked_retried = False
         # 本章所有主线必经机关集合（仅收集品模式区分主线门与支线门时使用）
         self._main_route_triggers: Set[str] = set()
         if world.route is not None:
@@ -214,6 +216,7 @@ class WorldState:
         if cur_zone <= self._highest_squad_zone:
             return []
         self._highest_squad_zone = cur_zone
+        self.collectible_blocked_retried = False
         unlocked: List[str] = []
         for tr in self.world.triggers:
             if self._trigger_zones.get(tr.id, 0) >= cur_zone:
@@ -318,14 +321,19 @@ class WorldState:
             if any(self.world.door_by_id[did].repeatable for did in door_ids if did in self.world.door_by_id):
                 continue
             trec.status = 'on'
+            unlocked_any = False
             for did in door_ids:
                 drec = self.doors.get(did)
                 if drec is not None and drec.status == 'closed':
                     drec.status = 'open'
+                    unlocked_any = True
             for pid in self.world.portals_by_trigger.get(t_obs.trigger_id, ()):
                 prec = self.portal_sets.get(pid)
                 if prec is not None and prec.status == 'locked':
                     prec.status = 'active'
+                    unlocked_any = True
+            if unlocked_any:
+                self.collectible_blocked_retried = False
 
         # 翻转电梯（portal_type=1）视觉判向：start 对应当前有效入口，end 对应当前出口
         if obs.portals:
@@ -343,8 +351,10 @@ class WorldState:
             for ps_id, dirs in votes.items():
                 if len(dirs) == 1:
                     prec = self.portal_sets.get(ps_id)
-                    if prec is not None:
-                        prec.reversed = next(iter(dirs))
+                    new_reversed = next(iter(dirs))
+                    if prec is not None and prec.reversed != new_reversed:
+                        prec.reversed = new_reversed
+                        self.collectible_blocked_retried = False
 
     def update(self, obs: FrameObservation) -> None:
         """并入单帧 3D 观测，更新关卡存活/清空状态、小队拓扑分区及收集品模式设施校准。"""
@@ -441,6 +451,8 @@ class WorldState:
                 prec.status = 'active'
                 if pobj is not None:
                     affected.append(f'{pobj.game_object}:active')
+        if affected:
+            self.collectible_blocked_retried = False
         for sid, srec in self.stages.items():
             if srec.status == 'unknown':
                 self.scouted_stages.discard(sid)
@@ -475,6 +487,7 @@ class WorldState:
         if self.pan_unreachable_scout_stages:
             self.scouted_stages.difference_update(self.pan_unreachable_scout_stages)
             self.pan_unreachable_scout_stages.clear()
+        self.collectible_blocked_retried = False
         pobj = self.world.portal_set_by_id.get(portal_set_id)
         prec = self.portal_sets.get(portal_set_id)
         if pobj is None or prec is None or pobj.portal_type != 1:
@@ -503,6 +516,7 @@ class WorldState:
         if pobj is None or prec is None or pobj.portal_type != 1:
             return False
         prec.reversed = not prec.reversed
+        self.collectible_blocked_retried = False
         return True
 
     def mark_trigger_failed(self, trigger_id: str):
@@ -589,6 +603,17 @@ class WorldState:
             return True
         return False
 
+    def mark_item_blocked(self, item_id: str, reason: str = COLLECTIBLE_BLOCKED_REASON):
+        """记录收集品在当前位置暂时无路可达，但不累计导航失败或改变未收集状态。
+
+        仅用于规划器无法找到通路或解锁机关的分支；转场、电梯换向或一次补规划后仍可重新选择该点。
+        实际执行导航后的失败仍由 `mark_item_failed` 计数，避免原地不可达被误写成永久失败。
+        """
+        rec = self.items.get(item_id)
+        if rec is None or rec.status != 'unknown':
+            return
+        rec.reason = reason
+
     def mark_item_failed(self, item_id: str, reason: str = '导航到达失败', *, immediate: bool = False):
         """累加收集品失败计数，超限或显式不可达时标为 unreachable。"""
         rec = self.items.get(item_id)
@@ -629,6 +654,23 @@ class WorldState:
                 rec.reason = f'本章计数 {done}/{total} 表明该点位尚未收集，但到位后未触发拾取提示'
                 changed += 1
         return changed
+
+    def allow_blocked_collectible_replan(self) -> int:
+        """允许本章暂时受阻的未收集点进行一次额外规划，并返回参与重规划的点位数。
+
+        每个连续场景最多放行一次，防止无路线时反复结束并重进章节；转场、跨区、机关解锁或
+        电梯换向后会重置该额度。这里只处理仍为 `unknown` 的点位，实际导航失败形成的 `unreachable` 不重开。
+        """
+        if self.collectible_blocked_retried:
+            return 0
+        count = 0
+        for rec in self.items.values():
+            if rec.status == 'unknown' and rec.reason == COLLECTIBLE_BLOCKED_REASON:
+                rec.reason = ''
+                count += 1
+        if count:
+            self.collectible_blocked_retried = True
+        return count
 
     def reopen_likely_collectibles(self) -> int:
         """当本章进度仍未满且已无未查点位时，重开一轮历史 likely_collected 点位进行复核。"""

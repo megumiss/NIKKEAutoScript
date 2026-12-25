@@ -18,12 +18,15 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 
 from module.campaign.planning.scout import choose_scout_target, estimate_frontier_rank
-from module.campaign.planning.state import MAX_TARGET_FAILURES, WorldState
+from module.campaign.planning.state import COLLECTIBLE_BLOCKED_REASON, MAX_TARGET_FAILURES, WorldState
 from module.campaign.world.navmesh import NavPath
 from module.campaign.world.schema import StageNode
 
 # 避让 EX 关的 3D 安全半径（世界单位）
 EX_AVOID_RADIUS = 5.5
+# 避让收集品旁同层电梯的 3D 安全半径与层高容差（世界单位）
+COLLECTIBLE_PORTAL_AVOID_RADIUS = 4.0
+COLLECTIBLE_PORTAL_VERTICAL_TOL = 3.5
 # 同分区内优先就近清理极近敌人的距离门槛（世界单位）
 NEARBY_ENEMY_OVERRIDE_DIST = 12.0
 
@@ -52,6 +55,27 @@ class PlannedAction:
     destination_enemy_kind: Optional[str] = None
     raw_target_xyz: Optional[Tuple[float, float, float]] = None
     near_ex_label: Optional[str] = None
+
+
+def collectible_nearby_portal_positions(
+    world,
+    target_xyz: Sequence[float],
+    *,
+    radius: float = 7.5,
+) -> Tuple[Tuple[float, float, float], ...]:
+    """返回收集品同层指定水平半径内的电梯坐标，供路径规划与贴近点击共同避让。
+
+    高差超过 3.5u 的电梯不参与，避免把其他楼层的入口误判为当前目标的障碍。
+    """
+    target = np.asarray(target_xyz, dtype=np.float64)
+    positions = []
+    for portal in world.portals:
+        pos = np.asarray(portal.pos, dtype=np.float64)
+        if abs(float(target[1] - pos[1])) > COLLECTIBLE_PORTAL_VERTICAL_TOL:
+            continue
+        if float(np.hypot(target[0] - pos[0], target[2] - pos[2])) <= radius:
+            positions.append(portal.pos)
+    return tuple(positions)
 
 
 class GoalPlanner:
@@ -539,7 +563,8 @@ class GoalPlanner:
 
         对偏出路边但在 4.5u 内的贴边收集品自动投影到最近可行走三角面；若目标紧邻未清 EX
         （<= 6.5u），向背离 EX 一侧偏移生成安全切入点；若此前已触发过 EX 弹窗（ex_hits > 0），
-        按次数切换切向偏角并拉远偏移，避免在相同角度反复擦碰 EX 触发圈。
+        按次数切换切向偏角并拉远偏移，避免在相同角度反复擦碰 EX 触发圈。停靠点仍保持
+        收集品附近的可行走位置；同层 7.5u 内的电梯由后续路径规划作为临时障碍绕行。
         """
         walk_pos = self.navmesh.project_to_walkable(item_pos, max_dist=4.5)
         if walk_pos is None:
@@ -699,37 +724,42 @@ class GoalPlanner:
         )
         reachable = []
         blocked = []
-        base_avoid_pts = self.state.alive_ex_positions()
-        base_avoid_rad = self.state.ex_avoid_radius(EX_AVOID_RADIUS)
+        ex_avoid_pts = tuple(self.state.alive_ex_positions())
+        ex_avoid_rad = self.state.ex_avoid_radius(EX_AVOID_RADIUS) if ex_avoid_pts else 0.0
         for idx, (it, approach_pos, near_ex_pos, near_ex_label) in enumerate(resolved):
             if idx not in reach_idx:
                 blocked.append((it, approach_pos))
                 continue
-            # 即使收集品紧邻某 EX，仍保留全部存活 EX 的梯度避让，迫使前半段从 EX 外缘绕行再靠边切入
+            portal_avoid_pts = collectible_nearby_portal_positions(self.world, it.pos)
+            avoid_pts = ex_avoid_pts + portal_avoid_pts
+            avoid_radii = (ex_avoid_rad,) * len(ex_avoid_pts) + (COLLECTIBLE_PORTAL_AVOID_RADIUS,) * len(portal_avoid_pts)
+            # 收集品紧邻 EX 或电梯时按各自半径保留绕行折线，防止直点穿过交互范围且互不放大半径
             path = self.navmesh.find_path(
                 squad_xyz,
                 approach_pos,
                 closed_doors=closed_doors,
                 portal_pairs=active_portals,
-                avoid_points=base_avoid_pts,
-                avoid_radius=base_avoid_rad if base_avoid_pts else 0.0,
+                avoid_points=avoid_pts,
+                avoid_radii=avoid_radii if avoid_pts else None,
                 simplify=False,
             )
             if path is not None:
                 uses_flip = 1 if self._path_uses_flip_portal(path) else 0
-                reachable.append((uses_flip, path.distance, it, approach_pos, near_ex_pos, near_ex_label, path))
+                reachable.append(
+                    (uses_flip, path.distance, it, approach_pos, near_ex_pos, near_ex_label, path, avoid_pts, avoid_radii)
+                )
             else:
                 blocked.append((it, approach_pos))
 
         if reachable:
             # 严格先清完当前连通区（不跨翻转电梯），再跨翻转电梯，减少单向翻转后折返
             reachable.sort(key=lambda item: (item[0], item[1]))
-            uses_flip, _, it, approach_pos, near_ex_pos, near_ex_label, path = reachable[0]
+            uses_flip, _, it, approach_pos, near_ex_pos, near_ex_label, path, avoid_pts, avoid_radii = reachable[0]
             final_path = self.navmesh.simplify_path(
                 path,
                 closed_doors=closed_doors,
-                avoid_points=base_avoid_pts,
-                avoid_radius=base_avoid_rad if base_avoid_pts else 0.0,
+                avoid_points=avoid_pts,
+                avoid_radii=avoid_radii if avoid_pts else None,
             )
             return PlannedAction(
                 kind='collectible',
@@ -755,9 +785,9 @@ class GoalPlanner:
             if unlock is not None:
                 return unlock
 
-        # 所有剩余收集品均受阻且无可达解锁机关：标记为不可达后优雅结束本章，不阻塞跨章
+        # 当前位置无路可达不等于点位永久不可达；保留未收集状态，由转场或一次补规划重新评估
         for it, _ in blocked:
-            self.state.mark_item_failed(it.id, '受未开光幕门或单向电梯阻断，当前位置无法解锁', immediate=True)
+            self.state.mark_item_blocked(it.id, COLLECTIBLE_BLOCKED_REASON)
         return PlannedAction(
             kind='done',
             target_id='collectibles_done',

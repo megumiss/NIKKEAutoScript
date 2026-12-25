@@ -9,7 +9,11 @@ import numpy as np
 from module.campaign.navigation.camera_pan import FIELD_SAFE_BOUNDS, inside_bounds
 from module.campaign.navigation.navigator import FIELD_CLAMPED_BOUNDS, Navigator
 from module.campaign.noncombat import SceneRequired
-from module.campaign.planning.planner import PlannedAction
+from module.campaign.planning.planner import (
+    COLLECTIBLE_PORTAL_AVOID_RADIUS,
+    PlannedAction,
+    collectible_nearby_portal_positions,
+)
 from module.campaign.planning.scout import choose_scout_target
 from module.campaign.scene_session import ENTRY_CLOSE_POINT, SETTLE_TAP_INTERVAL
 from module.campaign.vision import battle
@@ -500,6 +504,7 @@ def _handle_collectible_popup_or_battle(
     - `'reward_popup'`：捕获并关闭了非战斗拾取奖励/继续弹窗；
     - `'ex_hit'`：误触 EX 准备弹窗并已关闭；
     - `'battle_cleared'`：触发普通怪准备弹窗并已自动打完；
+    - `'nonfield'`：检测到必须交回上层场景控制器的已知非野外/换章页面；
     - `'none'`：未见弹窗，画面保持紧凑野外。
     """
     now = time.monotonic()
@@ -509,8 +514,12 @@ def _handle_collectible_popup_or_battle(
     field_frames = 0
     fallback_taps = 0
     cur_field = field
+    controller = getattr(session.owner, 'scene_controller', None)
 
     while True:
+        if controller is not None and controller.is_known_nonfield(cur_field):
+            return 'nonfield', None
+
         if session.battle_popup_visible(cur_field):
             if battle.ex_stage(cur_field):
                 session.popup(cur_field)
@@ -521,6 +530,8 @@ def _handle_collectible_popup_or_battle(
                 else:
                     logger.warning(f'收集品 {action.label} 触发 EX 准备弹窗，已关闭并准备换角重试。')
                 return 'ex_hit', None
+            if controller is not None and controller.active and not controller.resume_field(cur_field, allow_battle_entry=True):
+                return 'nonfield', None
             new_obs = finish_battle_takeover(
                 session,
                 fail_message=f'收集品 {action.label} 附近遇普通敌人战败达到上限，停止任务。',
@@ -641,9 +652,11 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
     """导航至野外收集品 3D 位置并执行多步到位 + 三级验证拾取（计数递增/弹窗/光点消失 -> 确定收集）。"""
     assert action.path is not None and action.target_xyz is not None
     raw_xyz = action.raw_target_xyz or action.target_xyz
+    portal_avoid_points = collectible_nearby_portal_positions(session.world, raw_xyz)
     logger.info(
         f'前往收集品 {action.label}（3D 距离 {action.path.distance:.1f}'
-        f'{f"，紧邻 EX {action.near_ex_label}" if action.near_ex_label else ""}）'
+        f'{f"，紧邻 EX {action.near_ex_label}" if action.near_ex_label else ""}'
+        f'{"，绕行邻近电梯" if portal_avoid_points else ""}）'
     )
 
     before_field = session.capture_field()
@@ -654,24 +667,52 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
         return obs
 
     try:
-        outcome = navigator.move_along_path(action.path, obs, arrival_tol=2.4, stop_on_battle=True)
+        outcome = navigator.move_along_path(
+            action.path,
+            obs,
+            arrival_tol=2.4,
+            stop_on_battle=True,
+            additional_avoid_points=portal_avoid_points,
+            additional_avoid_radius=COLLECTIBLE_PORTAL_AVOID_RADIUS if portal_avoid_points else 0.0,
+        )
     except SceneRequired:
-        # 途经触发剧情或奖励弹窗，先尝试就地清理非战斗弹窗；若是换章/解锁则交回上层
+        # 途经触发剧情或奖励弹窗，先尝试就地清理非战斗弹窗；若是换章/解锁/已知非野外页则交回上层
         cur_field = session.capture_field()
+        controller = getattr(session.owner, 'scene_controller', None)
+        if controller is not None and controller.is_known_nonfield(cur_field):
+            raise
         event, battle_obs = _handle_collectible_popup_or_battle(session, action, cur_field, wait_seconds=1.5)
-        if event == 'reward_popup':
-            new_obs = session.relocalize_after_transition()
-            after_field = session.capture_field()
-            _read_progress_safe(session, after_field)
-            session.state.mark_item_collected(action.target_id, '触发拾取弹窗确认已收集', confirmed_now=True)
-            session.sync_collectible_store()
-            return new_obs
+        if event == 'nonfield':
+            raise
         if event == 'battle_cleared' and battle_obs is not None:
             return battle_obs
         if event == 'ex_hit':
             session.sync_collectible_store()
+        after_field = session.capture_field()
+        if minimap_state(after_field) != 'compact':
+            raise
+        if controller is not None and not controller.resume_field(after_field):
+            raise
+        if event == 'ex_hit':
             return session.relocalize_after_transition()
-        raise
+        new_obs = session.relocalize_after_transition()
+        after_field = session.capture_field()
+        after_prog = _read_progress_safe(session, after_field)
+        counter_increased = bool(
+            before_prog is not None
+            and after_prog is not None
+            and after_prog[0] > before_prog[0]
+        )
+        if counter_increased:
+            session.state.mark_item_collected(
+                action.target_id,
+                f'转场前后小地图计数由 {before_prog[0]}/{before_prog[1]} 增至 {after_prog[0]}/{after_prog[1]} 确认拾取',
+                confirmed_now=True,
+            )
+        elif event == 'reward_popup':
+            session.state.mark_item_collected(action.target_id, '触发拾取弹窗确认已收集', confirmed_now=True)
+        session.sync_collectible_store()
+        return new_obs
 
     cur_obs = outcome.observation or obs
     cur_field = session.capture_field()
@@ -679,6 +720,9 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
     # 1. 途中触发战斗弹窗：EX 直接关闭并计次，普通怪自动打掉
     if outcome.status == 'triggered_battle' or session.battle_popup_visible(cur_field):
         event, battle_obs = _handle_collectible_popup_or_battle(session, action, cur_field, wait_seconds=0.8)
+        if event == 'nonfield':
+            session.raise_if_nonfield(session.capture_field())
+            raise SceneRequired('收集品交互途中进入非野外场景，交由上层场景接管。')
         if event == 'battle_cleared' and battle_obs is not None:
             return battle_obs
         session.sync_collectible_store()
@@ -704,7 +748,8 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
     # 实机中常在贴近一步后才弹出放大镜提示，因此贴近（最多 3 次）后必须重新观测并点击新出现的光点（最多 3 次）。
     had_indicator = False
     saw_reward_popup = False
-    fine_steps = 0
+    probe_idx = 0
+    fine_clicks = 0
     waited_idle = False
     indicator_clicks = 0
     after_prog = before_prog
@@ -722,6 +767,9 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
             session.pause(0.85)
             cur_field = session.capture_field()
             event, battle_obs = _handle_collectible_popup_or_battle(session, action, cur_field, wait_seconds=2.2)
+            if event == 'nonfield':
+                session.raise_if_nonfield(session.capture_field())
+                raise SceneRequired('收集品拾取途中进入非野外场景，交由上层场景接管。')
             if event == 'ex_hit':
                 session.sync_collectible_store()
                 return session.relocalize_after_transition()
@@ -742,11 +790,20 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
                 break
             continue
 
-        if fine_steps < MAX_APPROACH_RETRIES:
+        if probe_idx < MAX_APPROACH_RETRIES:
             stepped = False
             if cur_obs.squad_xyz is not None and action.near_ex_label is None and cur_obs.field_camera is not None:
-                probe_xyz = _collectible_probe_xyz(raw_xyz, action.target_xyz, cur_obs.squad_xyz, fine_steps)
-                if probe_xyz is not None:
+                while probe_idx < MAX_APPROACH_RETRIES:
+                    probe_xyz = _collectible_probe_xyz(raw_xyz, action.target_xyz, cur_obs.squad_xyz, probe_idx)
+                    probe_idx += 1
+                    if probe_xyz is None:
+                        break
+                    if collectible_nearby_portal_positions(session.world, probe_xyz, radius=3.2):
+                        logger.info(
+                            f'收集品 {action.label} 第 {probe_idx}/{MAX_APPROACH_RETRIES} 个贴近落点位于电梯交互范围，'
+                            '跳过该点并改试下一探步位置。'
+                        )
+                        continue
                     horiz_dist = float(
                         np.hypot(
                             float(cur_obs.squad_xyz[0]) - float(raw_xyz[0]),
@@ -758,17 +815,18 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
                         cur_obs.field_camera,
                     )
                     if ok[0] and _trigger_uv_clickable((float(uv[0, 0]), float(uv[0, 1])), allow_clamped=True):
-                        fine_steps += 1
+                        fine_clicks += 1
                         logger.info(
                             f'收集品 {action.label} 尚未弹出光点（水平距 {horiz_dist:.2f}，'
-                            f'第 {fine_steps}/{MAX_APPROACH_RETRIES} 次贴近），'
+                            f'第 {fine_clicks}/{MAX_APPROACH_RETRIES} 次贴近），'
                             f'点击 ({float(uv[0, 0]):.0f}, {float(uv[0, 1]):.0f}) 进一步贴近。'
                         )
                         session.click_client(float(uv[0, 0]), float(uv[0, 1]))
                         stepped = True
                         session.pause(1.15)
+                        break
             if not stepped:
-                # 紧邻 EX 不便前移或落点不可点击时，仅原地短等复核一次，避免空等 3 轮
+                # 紧邻 EX/电梯不便前移或落点不可点击时，仅原地短等复核一次，避免空等 3 轮
                 if waited_idle:
                     break
                 waited_idle = True
@@ -776,6 +834,9 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
 
             cur_field = session.capture_field()
             event, battle_obs = _handle_collectible_popup_or_battle(session, action, cur_field, wait_seconds=0.8)
+            if event == 'nonfield':
+                session.raise_if_nonfield(session.capture_field())
+                raise SceneRequired('收集品贴近途中进入非野外场景，交由上层场景接管。')
             if event == 'ex_hit':
                 session.sync_collectible_store()
                 return session.relocalize_after_transition()
@@ -833,7 +894,7 @@ def collect_item(session, navigator: Navigator, action: PlannedAction, obs: Fram
         logger.info(f'收集品 {action.label} 标记为可能已收集（已到位无提示）。')
     else:
         prog_text = f'{after_prog[0]}/{after_prog[1]}' if after_prog is not None else '未知'
-        reason = f'章节计数 {prog_text} 表明尚未收集，但到位贴近 {fine_steps} 次未触发拾取提示'
+        reason = f'章节计数 {prog_text} 表明尚未收集，但到位贴近 {fine_clicks} 次未触发拾取提示'
         session.state.mark_item_status(action.target_id, 'unreachable', reason)
         logger.warning(f'收集品 {action.label} 标记为不可达/待补漏（{reason}）。')
 

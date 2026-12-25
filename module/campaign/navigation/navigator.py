@@ -23,8 +23,6 @@ ARRIVAL_TOL_WORLD = 2.6
 PORTAL_APPROACH_TOL_WORLD = 2.2
 # 判定小队已停稳的相邻帧位移门槛（世界单位）
 SETTLE_DELTA_WORLD = 0.45
-# 点击避开小队脚下的最小像素距离（防游戏视为原地无效点击）
-MIN_CLICK_FROM_SQUAD_PX = 18.0
 # 最多连续无位移步数，超出判定受阻/卡死
 MAX_STALL_STEPS = 3
 # 跨屏拖屏把远距目标拉入视野的最大单次拖屏次数（配合 720px 拖幅可覆盖全图对角 200u+）
@@ -106,21 +104,27 @@ def _segment_clear_of_points(
     p_start: Sequence[float],
     p_end: Sequence[float],
     avoid_points: Sequence[Sequence[float]],
-    clear_radius: float,
+    clear_radius: float = 0.0,
+    avoid_radii: Optional[Sequence[float]] = None,
 ) -> bool:
-    """判断 3D 直线段 p_start -> p_end 是否远离所有避让点（用于决定能否跨屏直点目标而不擦碰 EX）。
+    """判断 3D 直线段 p_start -> p_end 是否远离所有避让点（用于决定能否跨屏直点目标而不擦碰 EX/电梯）。
 
-    若起点本身已落在 clear_radius 缓冲圈内，允许沿远离或切向脱困的线段（不比起点显著更靠近 EX
-    且不深踩核心红圈），避免在 EX 附近拒绝全部前向路点而原地卡死。
+    若起点本身已落在对应缓冲圈内，允许沿远离或切向脱困的线段（不比起点显著更靠近障碍
+    且不深踩核心区），避免在障碍附近拒绝全部前向路点而原地卡死。
     """
-    if not avoid_points or clear_radius <= 0.0:
+    if not avoid_points:
+        return True
+    if avoid_radii is None and clear_radius <= 0.0:
         return True
     a = np.asarray(p_start, dtype=np.float64)
     b = np.asarray(p_end, dtype=np.float64)
     ab_xz = np.array([b[0] - a[0], b[2] - a[2]], dtype=np.float64)
     ab2 = float(np.dot(ab_xz, ab_xz))
     mid_y = 0.5 * (float(a[1]) + float(b[1]))
-    for ap in avoid_points:
+    for idx, ap in enumerate(avoid_points):
+        r_i = float(avoid_radii[idx]) if avoid_radii is not None else float(clear_radius)
+        if r_i <= 0.0:
+            continue
         p = np.asarray(ap, dtype=np.float64)
         if abs(float(p[1]) - mid_y) > 3.5:
             continue
@@ -133,12 +137,12 @@ def _segment_clear_of_points(
         proj_z = float(a[2]) + float(ab_xz[1]) * t
         d_min = float(np.hypot(float(p[0]) - proj_x, float(p[2]) - proj_z))
         d_start = float(np.hypot(float(p[0]) - float(a[0]), float(p[2]) - float(a[2])))
-        if d_start >= clear_radius:
-            if d_min < clear_radius:
+        if d_start >= r_i:
+            if d_min < r_i:
                 return False
         else:
-            # 起点已在缓冲圈内：允许不更靠近 EX 的脱困步进，禁止往 EX 中心切近
-            allow_min = max(min(d_start - 0.35, clear_radius), min(d_start - 0.1, 4.6))
+            # 起点已在缓冲圈内：允许不更靠近障碍的脱困步进，禁止往中心切近
+            allow_min = max(min(d_start - 0.35, r_i), min(d_start - 0.1, min(4.6, r_i)))
             if d_min < allow_min:
                 return False
     return True
@@ -147,13 +151,16 @@ def _segment_clear_of_points(
 def _subpath_near_points(
     pts: Sequence[Sequence[float]],
     avoid_points: Sequence[Sequence[float]],
-    radius: float,
+    radius: float = 0.0,
+    avoid_radii: Optional[Sequence[float]] = None,
 ) -> bool:
-    """判断折线 pts 是否存在任何分段进入 avoid_points 的 radius 影响范围内。"""
-    if not avoid_points or radius <= 0.0 or len(pts) < 2:
+    """判断折线 pts 是否存在任何分段进入 avoid_points 的对应影响范围内。"""
+    if not avoid_points or len(pts) < 2:
+        return False
+    if avoid_radii is None and radius <= 0.0:
         return False
     for a, b in zip(pts[:-1], pts[1:]):
-        if not _segment_clear_of_points(a, b, avoid_points, radius):
+        if not _segment_clear_of_points(a, b, avoid_points, radius, avoid_radii=avoid_radii):
             return True
     return False
 
@@ -163,8 +170,9 @@ def _pick_direct_target(
     squad_xyz: np.ndarray,
     avoid_points: Sequence[Sequence[float]] = (),
     avoid_radius: float = 0.0,
+    avoid_radii: Optional[Sequence[float]] = None,
 ) -> Tuple[float, float, float]:
-    """跨屏直点选点：优先直接以本段终点为点击目标；若折线绕障且途经 EX 附近则沿绕行拐点分段推进。
+    """跨屏直点选点：优先直接以本段终点为点击目标；若折线绕障且途经 EX/电梯附近则沿绕行拐点分段推进。
 
     同时过滤与小队脚下重合（< 1.2u）的已抵达中间拐点，避免选中脚下点触发 0 步停滞。
     """
@@ -180,21 +188,33 @@ def _pick_direct_target(
     rem_pts.append(raw_rem[-1])
 
     goal = rem_pts[-1]
-    ex_clear = avoid_radius + 2.0 if avoid_radius > 0.0 else 0.0
-    if not avoid_points or ex_clear <= 0.0:
-        return goal
+    if avoid_radii is not None:
+        clear_radii = tuple(float(r) + 2.0 if float(r) > 0.0 else 0.0 for r in avoid_radii)
+        if not avoid_points or not any(r > 0.0 for r in clear_radii):
+            return goal
+        watch_radii = tuple(r + 6.0 if r > 0.0 else 0.0 for r in clear_radii)
+        ex_clear = 0.0
+        near_ex_watch = 0.0
+    else:
+        ex_clear = avoid_radius + 2.0 if avoid_radius > 0.0 else 0.0
+        if not avoid_points or ex_clear <= 0.0:
+            return goal
+        clear_radii = None
+        watch_radii = None
+        near_ex_watch = ex_clear + 6.0
 
-    # 由远及近寻找既不擦碰 EX、又不因跨障直点把绕 EX 折线交给游戏默认最短路的最远安全拐点
-    near_ex_watch = ex_clear + 6.0
+    # 由远及近寻找既不擦碰避让点、又不因跨障直点把绕行折线交给游戏默认最短路的最远安全拐点
     for idx in range(len(rem_pts) - 1, 0, -1):
         cand = rem_pts[idx]
-        if not _segment_clear_of_points(sq, cand, avoid_points, ex_clear):
+        if not _segment_clear_of_points(sq, cand, avoid_points, ex_clear, avoid_radii=clear_radii):
             continue
         if idx > 1:
             sub = rem_pts[:idx + 1]
             sub_len = _polyline_length(sub)
             direct_len = float(np.linalg.norm(np.asarray(cand, dtype=np.float64) - sq))
-            if sub_len > direct_len + 3.0 and _subpath_near_points(sub, avoid_points, near_ex_watch):
+            if sub_len > direct_len + 3.0 and _subpath_near_points(
+                sub, avoid_points, near_ex_watch, avoid_radii=watch_radii
+            ):
                 continue
         return cand
     return rem_pts[1] if len(rem_pts) > 1 else goal
@@ -480,11 +500,15 @@ class Navigator:
         goal_click_resolver: Optional[
             Callable[[FrameObservation, bool], Optional[Tuple[Tuple[float, float], str]]]
         ] = None,
+        additional_avoid_points: Sequence[Sequence[float]] = (),
+        additional_avoid_radius: float = 0.0,
     ) -> MoveOutcome:
         """沿 3D NavPath 执行步进步行与传送门跳转，直到抵达终点、触发战斗或受阻。
 
         可选传入 `goal_click_resolver(obs, allow_clamped)`：当当前步行步的目标即整条路径的最终终点时，
         优先使用解析器返回的实测屏幕坐标（例如地面机关的 YOLO 检测框中心），未命中再回退 3D 投影坐标。
+        `additional_avoid_points` 用于叠加规划阶段的临时障碍（如收集品旁电梯），确保直点选点
+        与 NavPath 使用同一组避让条件，不把已生成的绕行折线重新拉直穿过障碍。
         """
         obs = initial_obs
         if not obs.accepted or obs.squad_xyz is None:
@@ -549,15 +573,29 @@ class Navigator:
                     if self.session.world.navmesh.path_blocked_by_doors(rem_pts, closed_doors):
                         return MoveOutcome(status='blocked', observation=obs, reason='blocked_by_closed_door')
 
-                # 优先先拖屏移动视角直点本段终点（若直连经过 EX 避让区则取绕行拐点）；
+                # 优先先拖屏移动视角直点本段终点（若直连经过 EX/临时避让区则取绕行拐点）；
                 # 直点停滞时，只要距离较远或存在绕行折线（如隔墙/隔崖），立即回退沿折线近距步进
                 path_rem = _polyline_length(_remaining_points(seg.points, sq)) if len(seg.points) > 2 else rem
                 if stalls > 0 and (rem > STEP_FALLBACK_WORLD or path_rem > rem + 4.0):
                     step_target = _pick_step_point(seg.points, sq, STEP_FALLBACK_WORLD)
                 else:
-                    avoid_pts = self.session.state.alive_ex_positions()
-                    avoid_rad = self.session.state.ex_avoid_radius(EX_AVOID_RADIUS)
-                    step_target = _pick_direct_target(seg.points, sq, avoid_pts, avoid_rad)
+                    ex_avoid_pts = tuple(self.session.state.alive_ex_positions())
+                    ex_avoid_rad = self.session.state.ex_avoid_radius(EX_AVOID_RADIUS) if ex_avoid_pts else 0.0
+                    extra_avoid_pts = tuple(additional_avoid_points) if additional_avoid_radius > 0.0 else ()
+                    if next_is_portal and next_seg is not None and next_seg.enter_pos is not None and extra_avoid_pts:
+                        ent = np.asarray(next_seg.enter_pos, dtype=np.float64)
+                        extra_avoid_pts = tuple(
+                            pt for pt in extra_avoid_pts
+                            if float(np.linalg.norm(np.asarray(pt, dtype=np.float64) - ent)) > 1.5
+                        )
+                    avoid_pts = ex_avoid_pts + extra_avoid_pts
+                    avoid_radii = (ex_avoid_rad,) * len(ex_avoid_pts) + (float(additional_avoid_radius),) * len(extra_avoid_pts)
+                    step_target = _pick_direct_target(
+                        seg.points,
+                        sq,
+                        avoid_pts,
+                        avoid_radii=avoid_radii if avoid_pts else None,
+                    )
 
                 is_final_goal_step = (
                     goal_click_resolver is not None
@@ -579,34 +617,6 @@ class Navigator:
                             click_uv, click_source = resolved
                 if click_uv is None:
                     return MoveOutcome(status='stalled', observation=obs, reason='target_cannot_pan_into_view')
-
-                # 防止点在小队脚下过近被忽略；若距本段终点仍远则顺延更远的前向步进点，不直接 0 步判停滞
-                if obs.squad_screen_foot is not None:
-                    click_gap = float(np.hypot(
-                        click_uv[0] - obs.squad_screen_foot[0],
-                        click_uv[1] - obs.squad_screen_foot[1],
-                    ))
-                    if click_gap < MIN_CLICK_FROM_SQUAD_PX:
-                        if rem > seg_tol + 1.0:
-                            alt_target = _pick_step_point(seg.points, sq, max(STEP_FALLBACK_WORLD, 6.0))
-                            if float(np.linalg.norm(np.asarray(alt_target, dtype=np.float64) - np.asarray(step_target, dtype=np.float64))) > 1.0:
-                                alt_uv, obs = self.bring_into_view(alt_target, obs)
-                                if alt_uv is not None and (
-                                    obs.squad_screen_foot is None
-                                    or float(np.hypot(
-                                        alt_uv[0] - obs.squad_screen_foot[0],
-                                        alt_uv[1] - obs.squad_screen_foot[1],
-                                    )) >= MIN_CLICK_FROM_SQUAD_PX
-                                ):
-                                    step_target = alt_target
-                                    click_uv = alt_uv
-                                    click_source = ''
-                                else:
-                                    break
-                            else:
-                                break
-                        else:
-                            break
 
                 steps += 1
                 step_dist = float(np.linalg.norm(np.asarray(step_target, dtype=np.float64) - sq))
