@@ -86,7 +86,7 @@ class Conversation(UI):
     def get_next_target(self, skip_first_screenshot=True):
         # 是否进入到某个角色
         if DETAIL_CHECK.match(self.device.image, threshold=0.71) and GIFT.match_appear_on(
-            self.device.image, threshold=10
+            self.device.image, threshold=20
         ):
             # 没有次数
             if OPPORTUNITY_B.match(self.device.image, offset=5, threshold=0.96, static=False):
@@ -147,10 +147,10 @@ class Conversation(UI):
                 return
         else:
             try:
-                if not self.opportunity_remain:
-                    logger.warning('There are no remaining opportunities')
-                    raise NoOpportunitiesRemain
                 if CONVERSATION_CHECK.match(self.device.image, offset=5):
+                    # The remaining count is only visible on the list screen.
+                    if not self.opportunity_remain:
+                        raise NoOpportunitiesRemain
                     r = [
                         i.get('area')
                         for i in FAVOURITE_CHECK.match_several(self.device.image, threshold=0.71, static=False)
@@ -162,7 +162,9 @@ class Conversation(UI):
                         self.device.click_xy(380, 450)
                     # TODO
                     self.device.sleep(2)
-            except Exception:
+            except NoOpportunitiesRemain:
+                raise
+            except (ValueError, TypeError):
                 pass
 
         self.device.screenshot()
@@ -186,7 +188,7 @@ class Conversation(UI):
         )
         # 固定本轮按钮，避免快速咨询防抖或动画期间误点普通咨询。
         communicate_button = COMMUNICATE_QUICKLY if rank_max else COMMUNICATE
-        color_threshold = 6 if rank_max else 10
+        color_threshold = 6 if rank_max else 20
         if rank_max:
             logger.info('Use quick conversation for max-rank NIKKE %s', nikke)
         confirm_timer = Timer(1.6, count=2).start()
@@ -218,9 +220,9 @@ class Conversation(UI):
                 self.answer(nikke)
             elif (
                 # 快速咨询没有答题阶段，也通过普通咨询按钮失效判断完成。
-                not COMMUNICATE.match_appear_on(self.device.image, threshold=10)
+                not COMMUNICATE.match_appear_on(self.device.image, threshold=20)
                 and self.appear(DETAIL_CHECK, offset=(5, 5), static=False)
-                and GIFT.match_appear_on(self.device.image, threshold=10)
+                and GIFT.match_appear_on(self.device.image, threshold=20)
                 and confirm_timer.reached()
             ):
                 return self.communicate()
@@ -231,7 +233,7 @@ class Conversation(UI):
                 click_timer.reset()
                 continue
 
-            if click_timer.reached() and not GIFT.match_appear_on(self.device.image, threshold=10):
+            if click_timer.reached() and not GIFT.match_appear_on(self.device.image, threshold=20):
                 self.device.click_xy(100, 100)
                 click_timer.reset()
                 continue
@@ -246,7 +248,7 @@ class Conversation(UI):
                 self.device.screenshot()
 
             if self.appear(DETAIL_CHECK, offset=(30, 30), static=False) and GIFT.match_appear_on(
-                self.device.image, threshold=10
+                self.device.image, threshold=20
             ):
                 break
             if click_timer.reached() and self.appear_then_click(
@@ -345,8 +347,8 @@ class Conversation(UI):
                 self.communicate()
             except ChooseNextNIKKETooLong as e:
                 logger.error(e)
-            except NoOpportunitiesRemain as e:
-                logger.error(e)
+            except NoOpportunitiesRemain:
+                logger.info('There are no opportunities remaining')
             except ConversationQueueIsEmpty as e:
                 logger.error(e)
             except ConversationFavouriteDone:
