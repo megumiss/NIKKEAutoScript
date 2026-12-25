@@ -201,6 +201,7 @@ export const staticLabels: Record<string, Record<string, string>> = {
   '全部历史标为已读': { 'en-US': 'Mark all history as read', 'ja-JP': '履歴をすべて既読にする' },
   '仅标记当前公告，不会关闭窗口': { 'en-US': 'Marks only this announcement; keeps the window open', 'ja-JP': 'このお知らせのみ既読にします。ウィンドウは閉じません' },
   '仅标记本组更新历史，不影响其他公告': { 'en-US': 'Marks this update history only, not other announcements', 'ja-JP': 'この更新履歴のみ既読にします。他のお知らせは変更しません' },
+  '{seconds}s 后可关闭': { 'en-US': 'Close in {seconds}s', 'ja-JP': '{seconds}秒後に閉じる' },
   '标记已读失败，请重试': { 'en-US': 'Could not mark as read. Please try again.', 'ja-JP': '既読にできませんでした。もう一度お試しください' },
   '有新的系统通知。': { 'en-US': 'You have a new system notice.', 'ja-JP': '新しいシステム通知があります。' },
   '自动更新失败': { 'en-US': 'Auto-update failed', 'ja-JP': '自動更新に失敗しました' },

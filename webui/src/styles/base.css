@@ -150,6 +150,8 @@ table { width:100%; border-collapse:collapse; } th,td { padding:14px 18px; borde
 .announcement-head { display:flex; flex:none; align-items:center; margin-bottom:14px; }
 .announcement-head h3 { margin-bottom:0; }
 .announcement-close { flex:none; width:32px; height:32px; margin-left:auto; }
+.announcement-close.locked { width:auto; padding:0 10px; border:1px solid var(--border); color:var(--text-2); background:var(--card-2); font-size:12px; font-weight:500; font-variant-numeric:tabular-nums; white-space:nowrap; cursor:not-allowed; }
+.announcement-close.locked:hover { border:1px solid var(--border); color:var(--text-2); background:var(--card-2); }
 .announcement-body { display:grid; flex:1; min-height:0; grid-template-columns:minmax(200px,240px) minmax(0,1fr); gap:18px; }
 .announcement-list { min-height:0; overflow-y:auto; }
 .announcement-empty { padding:24px 8px; color:var(--text-3); font-size:13px; text-align:center; }

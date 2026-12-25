@@ -1,13 +1,56 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import AppIcon from './AppIcon.vue'
 import { t } from '../i18n'
 import { useAnnouncementsStore } from '../stores/announcements'
 
+const CLOSE_COUNTDOWN_SECONDS = 10
+
 const announcementsStore = useAnnouncementsStore()
-const { announcements, announcementCenterOpen, activeAnnouncementId, activeAnnouncement, markingReadId } = storeToRefs(announcementsStore)
+const { announcements, announcementCenterOpen, activeAnnouncementId, activeAnnouncement, markingReadId, unreadAnnouncementCount } = storeToRefs(announcementsStore)
 const { selectAnnouncement, markAnnouncementRead } = announcementsStore
+
+// 强制阅读倒计时：存在未读公告时打开弹窗启动 10 秒倒计时，归零前禁止通过遮罩或关闭按钮关闭
+const closeCountdown = ref(0)
+let closeTimer: number | undefined
+
+function clearCloseTimer() {
+  if (closeTimer !== undefined) {
+    window.clearInterval(closeTimer)
+    closeTimer = undefined
+  }
+}
+
+function startCloseCountdown() {
+  clearCloseTimer()
+  closeCountdown.value = CLOSE_COUNTDOWN_SECONDS
+  const deadline = Date.now() + CLOSE_COUNTDOWN_SECONDS * 1000
+  closeTimer = window.setInterval(() => {
+    const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+    closeCountdown.value = remaining
+    if (remaining <= 0) clearCloseTimer()
+  }, 200)
+}
+
+function closeAnnouncementCenter() {
+  if (closeCountdown.value > 0) return
+  announcementCenterOpen.value = false
+}
+
+const closeLocked = computed(() => closeCountdown.value > 0)
+const closeCountdownText = computed(() => t('{seconds}s 后可关闭').replace('{seconds}', String(closeCountdown.value)))
+
+watch(announcementCenterOpen, open => {
+  if (open && unreadAnnouncementCount.value > 0) {
+    startCloseCountdown()
+  } else {
+    clearCloseTimer()
+    closeCountdown.value = 0
+  }
+}, { immediate: true })
+
+onBeforeUnmount(clearCloseTimer)
 
 // 更新历史的展开状态只存在本地，换公告或重新打开时默认展开首条
 const openHistoryId = ref('')
@@ -18,11 +61,22 @@ function toggleHistoryItem(id: string) { openHistoryId.value = openHistoryId.val
 </script>
 
 <template>
-  <div v-if="announcementCenterOpen" class="modal-mask" @click.self="announcementCenterOpen = false">
+  <div v-if="announcementCenterOpen" class="modal-mask" @click.self="closeAnnouncementCenter">
     <div class="modal-card announcement-card">
       <div class="announcement-head">
         <h3>{{ t('公告中心') }}</h3>
-        <button class="tb-btn announcement-close" :title="t('关闭')" @click="announcementCenterOpen = false"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l8 8M14 6l-8 8"/></svg></button>
+        <button
+          type="button"
+          class="tb-btn announcement-close"
+          :class="{ locked: closeLocked }"
+          :disabled="closeLocked"
+          :title="closeLocked ? closeCountdownText : t('关闭')"
+          :aria-label="closeLocked ? closeCountdownText : t('关闭')"
+          @click="closeAnnouncementCenter"
+        >
+          <span v-if="closeLocked">{{ closeCountdownText }}</span>
+          <svg v-else viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l8 8M14 6l-8 8"/></svg>
+        </button>
       </div>
       <div class="announcement-body">
         <div class="announcement-list">
