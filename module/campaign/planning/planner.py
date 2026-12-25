@@ -19,8 +19,9 @@ import numpy as np
 
 from module.campaign.planning.scout import choose_scout_target, estimate_frontier_rank
 from module.campaign.planning.state import COLLECTIBLE_BLOCKED_REASON, MAX_TARGET_FAILURES, WorldState
-from module.campaign.world.navmesh import NavPath
+from module.campaign.world.navmesh import NavPath, NavSegment
 from module.campaign.world.schema import StageNode
+from module.logger import logger
 
 # 避让 EX 关的 3D 安全半径（世界单位）
 EX_AVOID_RADIUS = 5.5
@@ -152,6 +153,118 @@ class GoalPlanner:
             simplify=simplify,
         )
 
+    def _post_path_portals(self, path: NavPath, active_portals: Sequence) -> List:
+        """模拟沿 `path` 移动并翻转沿途 `portal_type == 1` 单向电梯后的活跃电梯列表。"""
+        flip_counts = {}
+        for seg in path.segments:
+            if seg.kind == 'portal' and seg.portal_id:
+                ps = self.world.portal_set_by_id.get(seg.portal_id)
+                if ps is not None and ps.portal_type == 1:
+                    flip_counts[seg.portal_id] = flip_counts.get(seg.portal_id, 0) + 1
+        if not flip_counts:
+            return list(active_portals)
+        return [
+            ps.flipped() if (flip_counts.get(ps.id, 0) % 2 == 1) else ps
+            for ps in active_portals
+        ]
+
+    @staticmethod
+    def _concat_portal_paths(leg1: NavPath, portal_pair, leg2: NavPath) -> NavPath:
+        """拼接「步行至电梯入口 -> 乘单向翻转电梯 -> 步行至目标」三段式 NavPath。"""
+        portal_seg = NavSegment(
+            kind='portal',
+            points=(portal_pair.enter_pos, portal_pair.exit_pos),
+            portal_id=portal_pair.id,
+            enter_pos=portal_pair.enter_pos,
+            exit_pos=portal_pair.exit_pos,
+        )
+        segments = tuple(leg1.segments) + (portal_seg,) + tuple(leg2.segments)
+        all_pts: List[Tuple[float, float, float]] = []
+        for seg in segments:
+            for pt in seg.points:
+                if not all_pts or all_pts[-1] != pt:
+                    all_pts.append(pt)
+        return NavPath(
+            points=tuple(all_pts),
+            segments=segments,
+            distance=round(float(leg1.distance) + float(leg2.distance), 2),
+            uses_portal=True,
+        )
+
+    def _resolve_repeatable_trigger_path(
+        self,
+        squad_xyz: Sequence[float],
+        trig,
+        goal_xyz: Sequence[float],
+        default_path: NavPath,
+        closed_doors: Sequence,
+        active_portals: Sequence,
+    ) -> Optional[NavPath]:
+        """校验互斥可重复机关的踩踏收益，避免反复开关死循环；必要时绕乘单向翻转电梯再踩机关。
+
+        例如第 16 章中 `LevelTrigger_D` 同时切换 `Door_D_1` 与 `Door_D_2`：若从当前路径直奔
+        `LevelTrigger_D` 会在踩下后关闭 `Door_D_1` 将小队困在未翻转电梯一侧，则自动规划先乘
+        单向翻转电梯反转朝向再踩机关的路线，或拒绝无进展的来回踩踏。
+        """
+        rep_doors = [
+            self.world.door_by_id[did]
+            for did in self.world.doors_by_trigger.get(trig.id, ())
+            if did in self.world.door_by_id and self.world.door_by_id[did].repeatable
+        ]
+        if not rep_doors:
+            return default_path
+
+        doors_to_close = [d for d in rep_doors if self.state.doors[d.id].status == 'open']
+        if not doors_to_close:
+            return default_path
+
+        doors_to_open_ids = {d.id for d in rep_doors if self.state.doors[d.id].status != 'open'}
+        post_closed = [d for d in closed_doors if d.id not in doors_to_open_ids] + doors_to_close
+
+        # 1. 按当前路径踩下机关后若目标立即可达，直接沿用原路径
+        post_portals = self._post_path_portals(default_path, active_portals)
+        if self.navmesh.can_reach(trig.pos, goal_xyz, closed_doors=post_closed, portal_pairs=post_portals):
+            return default_path
+
+        # 2. 若顺路先乘某部 portal_type=1 单向翻转电梯即可让踩完机关后直达目标，构造经电梯绕行路径
+        avoid_pts = self.state.alive_ex_positions()
+        avoid_rad = self.state.ex_avoid_radius(EX_AVOID_RADIUS)
+        for ps in active_portals:
+            if ps.portal_type != 1:
+                continue
+            flipped_portals = [p.flipped() if p.id == ps.id else p for p in active_portals]
+            if not self.navmesh.can_reach(trig.pos, goal_xyz, closed_doors=post_closed, portal_pairs=flipped_portals):
+                continue
+            leg1 = self._route(squad_xyz, ps.enter_pos, simplify=True)
+            if leg1 is None or any(seg.kind == 'portal' and seg.portal_id == ps.id for seg in leg1.segments):
+                continue
+            leg2 = self.navmesh.find_path(
+                ps.exit_pos,
+                trig.pos,
+                closed_doors=closed_doors,
+                portal_pairs=flipped_portals,
+                avoid_points=avoid_pts,
+                avoid_radius=avoid_rad,
+                simplify=True,
+            )
+            if leg2 is not None and not any(seg.kind == 'portal' and seg.portal_id == ps.id for seg in leg2.segments):
+                return self._concat_portal_paths(leg1, ps, leg2)
+
+        # 3. 若当前无法触达该翻转电梯入口、但先踩一次机关能打开通往入口的通道（为下步绕乘电梯铺路），允许本次踩踏
+        for ps in active_portals:
+            if ps.portal_type != 1:
+                continue
+            flipped_portals = [p.flipped() if p.id == ps.id else p for p in active_portals]
+            if not self.navmesh.can_reach(trig.pos, goal_xyz, closed_doors=closed_doors, portal_pairs=flipped_portals):
+                continue
+            if (
+                not self.navmesh.can_reach(squad_xyz, ps.enter_pos, closed_doors=closed_doors, portal_pairs=active_portals)
+                and self.navmesh.can_reach(trig.pos, ps.enter_pos, closed_doors=post_closed, portal_pairs=active_portals)
+            ):
+                return default_path
+
+        return None
+
     def _plan_unlock_for_blocked(
         self,
         squad_xyz: Sequence[float],
@@ -162,30 +275,55 @@ class GoalPlanner:
         dest_id: Optional[str] = None,
         dest_label: Optional[str] = None,
         dest_enemy_kind: Optional[str] = None,
+        _depth: int = 0,
+        _visiting_triggers: Optional[set] = None,
     ) -> Optional[PlannedAction]:
-        """目标被关闭光幕门或未通电电梯阻断时，统一反查其绑定机关并规划直接去踩。"""
+        """目标被关闭光幕门或未通电电梯阻断时，统一反查其绑定机关并规划去踩（支持多层串联机关递归解锁）。
+
+        优先解锁非重复（永久性）光幕门/电梯，再考虑翻转互斥可重复门；递归反查前置机关时将
+        已在当前依赖栈中的机关所绑定的门固定为不可移除障碍，避免绕不开「自锁近路门」环路。
+        """
         closed_doors = self.state.blocking_doors()
         active_portals = self.state.active_portal_sets()
+        visiting = _visiting_triggers if _visiting_triggers is not None else set()
+        fixed_closed = [
+            d for d in closed_doors
+            if visiting and d.bind_trigger_ids and all(tid in visiting for tid in d.bind_trigger_ids)
+        ]
+        active_portal_ids = {ps.id for ps in active_portals}
+        usable_all_portals = [
+            ps for ps in self.state.all_effective_portal_sets()
+            if ps.id in active_portal_ids
+            or not (visiting and ps.bind_trigger_ids and all(tid in visiting for tid in ps.bind_trigger_ids))
+        ]
         culprit_doors, culprit_portals = self.navmesh.find_blocking_facilities(
             squad_xyz,
             goal_xyz,
             closed_doors,
-            all_portal_sets=self.state.all_effective_portal_sets(),
+            all_portal_sets=usable_all_portals,
             active_portal_sets=active_portals,
+            fixed_closed_doors=fixed_closed,
         )
 
-        # 统一组织待解锁设施候选：(facility_id, bind_trigger_ids, allow_repeat)
+        # 统一组织待解锁设施候选：(is_repeatable, facility_id, bind_trigger_ids, allow_repeat)
+        # 永久性设施优先于互斥可重复门，避免先翻转互斥门又因永久门未开反复折返
         facilities = [
-            (door.id, door.bind_trigger_ids, door.repeatable)
+            (bool(door.repeatable), door.id, door.bind_trigger_ids, door.repeatable)
             for door in culprit_doors
         ] + [
-            (ps.id, ps.bind_trigger_ids, False)
+            (False, ps.id, ps.bind_trigger_ids, False)
             for ps in culprit_portals
         ]
+        facilities.sort(key=lambda item: item[0])
 
         dest_xyz = tuple(float(v) for v in goal_xyz) if dest_label is not None else None
-        for fac_id, bind_tids, allow_repeat in facilities:
+        blocked_triggers: List[Tuple[str, object]] = []
+
+        # 第一轮：优先直接走向当前可达的绑定机关（永久门机关优先于可重复门机关）
+        for _, fac_id, bind_tids, allow_repeat in facilities:
             for tid in bind_tids:
+                if tid in visiting:
+                    continue
                 if tried_triggers is not None and tid in tried_triggers:
                     continue
                 trig = self.world.trigger_by_id.get(tid)
@@ -199,6 +337,12 @@ class GoalPlanner:
                 rel_doors = (fac_id,) if fac_id in self.world.door_by_id else ()
                 path = self._route_to_trigger(squad_xyz, trig.pos, related_door_ids=rel_doors)
                 if path is not None:
+                    if allow_repeat:
+                        path = self._resolve_repeatable_trigger_path(
+                            squad_xyz, trig, goal_xyz, path, closed_doors, active_portals
+                        )
+                        if path is None:
+                            continue
                     return PlannedAction(
                         kind='trigger',
                         target_id=trig.id,
@@ -213,15 +357,63 @@ class GoalPlanner:
                         destination_xyz=dest_xyz,
                         destination_enemy_kind=dest_enemy_kind,
                     )
-                if tried_triggers is not None:
+                blocked_triggers.append((tid, trig))
+
+        # 第二轮：直接机关自身被前置门/电梯挡住时，沿依赖链递归查找当前可达的前置机关
+        if _depth < 8:
+            for tid, trig in blocked_triggers:
+                nested = self._plan_unlock_for_blocked(
+                    squad_xyz,
+                    trig.pos,
+                    tried_triggers=tried_triggers,
+                    dest_kind=dest_kind,
+                    dest_id=dest_id,
+                    dest_label=dest_label,
+                    dest_enemy_kind=dest_enemy_kind,
+                    _depth=_depth + 1,
+                    _visiting_triggers=visiting | {tid},
+                )
+                if nested is not None:
+                    return nested
+                if tried_triggers is not None and not visiting:
                     tried_triggers.add(tid)
+        elif tried_triggers is not None and not visiting:
+            for tid, _ in blocked_triggers:
+                tried_triggers.add(tid)
         return None
+
+    def _resolve_routing_squad(self, squad_xyz: Sequence[float]) -> Optional[Tuple[float, float, float]]:
+        """解析仅用于 NavMesh 寻路的小队起点，不改写原始观测坐标或状态记录。
+
+        当原始观测因狭长三角面质心偏远或微小定位偏移导致 `locate_triangle < 0` 时，
+        在 4.5u 容差内投影到最近可行走三角面；超出容差返回 None 交上层触发重定位。
+        """
+        if self.navmesh.locate_triangle(squad_xyz) >= 0:
+            return (float(squad_xyz[0]), float(squad_xyz[1]), float(squad_xyz[2]))
+        projected = self.navmesh.project_to_walkable(squad_xyz, max_dist=4.5)
+        if projected is not None:
+            dist = float(np.linalg.norm(np.asarray(projected, dtype=np.float64) - np.asarray(squad_xyz, dtype=np.float64)))
+            logger.info(
+                f'小队起点略偏离导航网格（偏移 {dist:.2f}u），'
+                f'寻路临时投影至 {np.round(projected, 2).tolist()}。'
+            )
+        return projected
 
     def plan(self, squad_xyz: Sequence[float]) -> PlannedAction:
         """根据当前小队 3D 位置与跨帧状态计算最优下一步动作。"""
+        routing_squad = self._resolve_routing_squad(squad_xyz)
+        if routing_squad is None:
+            return PlannedAction(
+                kind='none',
+                target_id='squad_off_mesh',
+                label='小队起点严重偏离导航网格，需重新定位',
+                target_xyz=None,
+                path=None,
+                reason='squad_off_mesh',
+            )
         if self.purpose == 'collectible':
-            return self._plan_collectible(squad_xyz)
-        return self._plan_story(squad_xyz)
+            return self._plan_collectible(routing_squad)
+        return self._plan_story(routing_squad)
 
     def _plan_route_trigger(
         self,

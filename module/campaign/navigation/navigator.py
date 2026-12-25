@@ -551,7 +551,7 @@ class Navigator:
                 if not obs.accepted or obs.squad_xyz is None:
                     return MoveOutcome(status='lost', observation=obs, reason='lost_localization')
                 sq = np.asarray(obs.squad_xyz, dtype=np.float64)
-                if next_is_portal and next_seg is not None:
+                if steps > 0 and next_is_portal and next_seg is not None:
                     d_exit = _teleported_to_portal_exit(sq, next_seg)
                     if d_exit is not None:
                         logger.info(

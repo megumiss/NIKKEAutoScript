@@ -122,6 +122,27 @@ class WorldState:
             for step in world.route.trigger_steps():
                 if step.blocks_main:
                     self._main_route_triggers.add(step.id)
+        if purpose == 'collectible' and world.squad_spawners and world.doors:
+            bosses = [st for st in world.stages if st.is_boss]
+            if bosses:
+                sp0 = world.squad_spawners[0]
+                boss_pos = bosses[-1].pos
+                for tr in world.triggers:
+                    if tr.id in self._main_route_triggers:
+                        continue
+                    tr_doors = [
+                        world.door_by_id[did]
+                        for did in world.doors_by_trigger.get(tr.id, ())
+                        if did in world.door_by_id
+                        and not world.door_by_id[did].repeatable
+                        and world.door_by_id[did].start_state == 0
+                    ]
+                    if tr_doors and not world.navmesh.can_reach(
+                        sp0, boss_pos, closed_doors=tr_doors, portal_pairs=world.portal_sets
+                    ):
+                        self._main_route_triggers.add(tr.id)
+        self._initial_portal_sync_done: bool = False
+        self._physically_used_portals: Set[str] = set()
 
         self.stages: Dict[int, StageRecord] = {
             st.stage_id: StageRecord(
@@ -196,6 +217,10 @@ class WorldState:
     def squad_zone(self, squad_xyz: Sequence[float]) -> int:
         """按小队当前所处 NavMesh 三角面返回精确拓扑分区编号（隔墙/贴门绝不误判高分区）。"""
         ti = self.world.navmesh.locate_triangle(squad_xyz)
+        if ti < 0:
+            projected = self.world.navmesh.project_to_walkable(squad_xyz, max_dist=4.5)
+            if projected is not None:
+                ti = self.world.navmesh.locate_triangle(projected)
         if ti >= 0 and ti in self._tri_zones:
             zone = self._tri_zones[ti]
             # 狭长跨门三角面覆盖关门两侧，单靠三角索引可能读到门后高分区，禁止凭此推高分区
@@ -206,12 +231,50 @@ class WorldState:
             return zone
         return self._highest_squad_zone
 
+    def _infer_initial_flip_portals(self, squad_xyz: Sequence[float]) -> None:
+        """首次定位若小队已位于单向翻转电梯（portal_type=1）的桥接对侧，反推对应电梯已翻转。
+
+        玩家推完主线后小队常停在 Boss 岛（即翻转电梯 exit 侧），此时游戏内桥接电梯已处于
+        exit->enter 方向；若不反推初始朝向，小队不在电梯视野内时会被误判无法返回前半张图。
+        仅对“不经过该电梯则无法从出生点到达当前位置”的拓扑必经翻转电梯执行一次反推。
+        """
+        if self._initial_portal_sync_done:
+            return
+        self._initial_portal_sync_done = True
+        if not self.world.squad_spawners:
+            return
+        flip_portals = [ps for ps in self.world.portal_sets if ps.portal_type == 1]
+        if not flip_portals:
+            return
+        routing_sq = squad_xyz
+        if self.world.navmesh.locate_triangle(routing_sq) < 0:
+            projected = self.world.navmesh.project_to_walkable(routing_sq, max_dist=4.5)
+            if projected is None:
+                return
+            routing_sq = projected
+        spawn = self.world.squad_spawners[0]
+        if not self.world.navmesh.can_reach(spawn, routing_sq, closed_doors=(), portal_pairs=self.world.portal_sets):
+            return
+        if self.world.navmesh.can_reach(routing_sq, spawn, closed_doors=(), portal_pairs=self.world.portal_sets):
+            return
+        for ps in flip_portals:
+            if ps.id in self._physically_used_portals:
+                continue
+            prec = self.portal_sets.get(ps.id)
+            if prec is None or prec.reversed:
+                continue
+            others = [p for p in self.world.portal_sets if p.id != ps.id]
+            if not self.world.navmesh.can_reach(spawn, routing_sq, closed_doors=(), portal_pairs=others):
+                prec.reversed = True
+                self.collectible_blocked_retried = False
+
     def sync_facilities_for_squad(self, squad_xyz: Sequence[float]) -> List[str]:
         """中途接手或跨区后自动同步：小队已身处更高分区时，将前置分区的非重复门/电梯标为已解锁。
 
         收集品模式下不凭高分区盲猜支线门（`blocks_main=False`）已开，避免玩家主线通关时
         从未踩过的支线机关门被误判为开启；仅放行主线必经门，支线门交由视觉观测与门旁卡阻自愈处理。
         """
+        self._infer_initial_flip_portals(squad_xyz)
         cur_zone = self.squad_zone(squad_xyz)
         if cur_zone <= self._highest_squad_zone:
             return []
@@ -487,6 +550,7 @@ class WorldState:
         if self.pan_unreachable_scout_stages:
             self.scouted_stages.difference_update(self.pan_unreachable_scout_stages)
             self.pan_unreachable_scout_stages.clear()
+        self._physically_used_portals.add(portal_set_id)
         self.collectible_blocked_retried = False
         pobj = self.world.portal_set_by_id.get(portal_set_id)
         prec = self.portal_sets.get(portal_set_id)

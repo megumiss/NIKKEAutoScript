@@ -1371,38 +1371,47 @@ class NavMesh:
         closed_doors: Sequence[DoorObj],
         all_portal_sets: Sequence[PortalPair] = (),
         active_portal_sets: Sequence[PortalPair] = (),
+        fixed_closed_doors: Sequence[DoorObj] = (),
     ) -> Tuple[List[DoorObj], List[PortalPair]]:
         """当目标在当前门/电梯限制下不可达、但全开放可达时，返回阻断路径的光幕门与未通电电梯。
 
         按单设施解锁优先；需串联多设施（如先开门再乘机关电梯）时，沿全开路径顺序返回最先遇到的阻断项。
+        `fixed_closed_doors` 中的门视为不可移除障碍（例如递归反查某扇门的绑定开关时，不能通过
+        先打开这扇门本身去踩它自己的开关），从而迫使搜索绕行真正的前置门链。
         """
         closed_list = list(closed_doors)
+        fixed_list = list(fixed_closed_doors)
+        fixed_ids = {d.id for d in fixed_list}
+        closed_ids = {d.id for d in closed_list}
+        effective_closed = closed_list + [d for d in fixed_list if d.id not in closed_ids]
+        removable_doors = [d for d in effective_closed if d.id not in fixed_ids]
+
         all_portals = list(all_portal_sets)
         active_portals = list(active_portal_sets)
         active_ids = {p.id for p in active_portals}
         locked_portals = [p for p in all_portals if p.id not in active_ids]
-        if not closed_list and not locked_portals:
+        if not removable_doors and not locked_portals:
             return [], []
-        if self.can_reach(start_xyz, goal_xyz, closed_doors=closed_list, portal_pairs=active_portals):
+        if self.can_reach(start_xyz, goal_xyz, closed_doors=effective_closed, portal_pairs=active_portals):
             return [], []
-        uncut = self.find_path(start_xyz, goal_xyz, closed_doors=(), portal_pairs=all_portals, simplify=False)
+        uncut = self.find_path(start_xyz, goal_xyz, closed_doors=fixed_list, portal_pairs=all_portals, simplify=False)
         if uncut is None:
             return [], []
 
-        # 1. 单设施试撤：单独打开一扇门或激活一组电梯即可贯通的即为直接阻断设施
+        # 1. 单设施试撤：在保持 fixed_closed_doors 关闭的前提下，单独打开一扇门或激活一组电梯即可贯通的为直接阻断设施
         culprit_doors: List[DoorObj] = []
-        for idx, door in enumerate(closed_list):
-            others = closed_list[:idx] + closed_list[idx + 1:]
+        for idx, door in enumerate(removable_doors):
+            others = fixed_list + removable_doors[:idx] + removable_doors[idx + 1:]
             if self.can_reach(start_xyz, goal_xyz, closed_doors=others, portal_pairs=active_portals):
                 culprit_doors.append(door)
         culprit_portals: List[PortalPair] = []
         for pair in locked_portals:
-            if self.can_reach(start_xyz, goal_xyz, closed_doors=closed_list, portal_pairs=active_portals + [pair]):
+            if self.can_reach(start_xyz, goal_xyz, closed_doors=effective_closed, portal_pairs=active_portals + [pair]):
                 culprit_portals.append(pair)
         if culprit_doors or culprit_portals:
             return culprit_doors, culprit_portals
 
-        # 2. 多设施串联：沿全开最短路径按遇阻顺序收集经过的关门与未激活电梯
+        # 2. 多设施串联：沿绕开 fixed_closed_doors 的全开最短路径按遇阻顺序收集经过的关门与未激活电梯
         locked_by_id = {p.id: p for p in locked_portals}
         crossed_doors: List[DoorObj] = []
         crossed_door_ids: Set[str] = set()
@@ -1410,7 +1419,7 @@ class NavMesh:
         used_portal_ids: Set[str] = set()
         for seg in uncut.segments:
             if seg.kind == 'walk':
-                for door in self.path_blocked_by_doors(seg.points, closed_list):
+                for door in self.path_blocked_by_doors(seg.points, removable_doors):
                     if door.id not in crossed_door_ids:
                         crossed_door_ids.add(door.id)
                         crossed_doors.append(door)

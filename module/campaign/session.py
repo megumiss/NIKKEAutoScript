@@ -806,6 +806,7 @@ class CampaignSession(CampaignBaseSession):
         logger.info(f'推图会话就绪：{describe_observation(obs)}')
 
         consecutive_lost = 0
+        off_mesh_recoveries = 0
         obs_fresh = True
         for round_idx in range(1, max_rounds + 1):
             self.check()
@@ -839,7 +840,20 @@ class CampaignSession(CampaignBaseSession):
             if action.kind == 'done':
                 return 'done'
             if action.kind == 'none':
-                return 'stalled'
+                if action.reason == 'squad_off_mesh' and off_mesh_recoveries < 2:
+                    off_mesh_recoveries += 1
+                    logger.warning(
+                        f'小队起点严重离网，尝试展开大地图重定位（第 {off_mesh_recoveries}/2 次）。'
+                    )
+                    self.clear_active_action()
+                    self.observer.reset_tracking()
+                    obs = ensure_localized_frame(self, prefer_expanded=True)
+                    if obs is not None and obs.accepted and obs.squad_xyz is not None:
+                        self.merge_observation(obs)
+                        obs_fresh = obs.minimap_mode == 'compact' and obs.field_camera is not None
+                    continue
+                return 'lost' if action.reason == 'squad_off_mesh' else 'stalled'
+            off_mesh_recoveries = 0
 
             prev_obs = obs
             if action.kind == 'enemy':

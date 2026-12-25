@@ -18,6 +18,7 @@ GOAL_REASONS = {
     'all_collectibles_processed': '本章收集品已全部处理完毕',
     'collectibles_chapter_full': '本章收集品进度已满，提前结束',
     'collectibles_unreachable': '剩余收集品被阻断或不可达',
+    'squad_off_mesh': '小队起点偏离导航网格，触发大地图重定位',
 }
 
 LOCALIZATION = {
