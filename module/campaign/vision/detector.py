@@ -13,7 +13,6 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 
 from module.campaign.vision.frame import (
     CLIENT_H,
@@ -40,6 +39,12 @@ class OnnxYoloDetector:
     """轻量 CPU ONNX Runtime YOLO11 推理器，按模型配套 JSON 自动读取类别名、尺寸与标定阈值。"""
 
     def __init__(self, onnx_path: Path):
+        """加载单个 ONNX 模型及元数据，并创建 CPU 推理会话。
+
+        运行库延迟到实例化时导入，保证任务入口可先执行 ensure_runtime 完成可选依赖安装。
+        """
+        import onnxruntime as ort
+
         self.path = Path(onnx_path)
         meta_path = self.path.with_suffix('.json')
         if not self.path.is_file() or not meta_path.is_file():
