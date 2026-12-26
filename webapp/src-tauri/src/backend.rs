@@ -121,6 +121,7 @@ pub fn start_and_wait(config: &DesktopConfig, log: LogSink, output: LogSink) -> 
     command
         .current_dir(&config.root)
         .args(["gui.py", "--port", port.as_str(), "--electron"])
+        .env("NKAS_LAUNCH_METHOD", "exe")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

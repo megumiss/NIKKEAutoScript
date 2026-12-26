@@ -186,7 +186,12 @@ def _run(config_name, today, state):
     """
     try:
         state['id'] = _get_client_id(state)
-        payload = {'id': state['id'], 'version': _get_version()}
+        launch_method = os.environ.get('NKAS_LAUNCH_METHOD')
+        payload = {
+            'id': state['id'],
+            'version': _get_version(),
+            'launch': launch_method if launch_method in ('exe', 'bat') else 'other',
+        }
         os_label = _get_os_label()
         if os_label:
             payload['os'] = os_label

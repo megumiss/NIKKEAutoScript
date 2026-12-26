@@ -79,6 +79,7 @@ if not errorlevel 1 (
     exit /b 0
 )
 
+set "NKAS_LAUNCH_METHOD=bat"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8:replace"
 set "PYTHONUNBUFFERED=1"

@@ -2,8 +2,8 @@
  * NKAS DAU 统计 Worker
  *
  * 接口：
- *   POST /report  Body: {"id": "<匿名ID>", "version": "...", "os": "...", "res": "..."}
- *                 按天（UTC+8）对匿名ID去重计数，并按版本/系统/分辨率/地区维度分别计数。
+ *   POST /report  Body: {"id": "<匿名ID>", "version": "...", "os": "...", "res": "...", "launch": "exe|bat|other"}
+ *                 按天（UTC+8）对匿名ID去重计数，并按版本/系统/分辨率/启动方式/地区维度分别计数。
  *                 地区无需客户端上报，由服务端从 request.cf.country 获取。
  *   GET  /stats?date=YYYY-MM-DD&token=<STATS_TOKEN>
  *                 返回当天 DAU 及各维度分布；date 缺省为今天。
@@ -47,6 +47,11 @@ function sanitizeRes(res) {
   if (typeof res !== 'string' || !res) return 'unknown';
   const m = /^(\d{3,5})[x*×](\d{3,5})$/i.exec(res.trim());
   return m ? `${m[1]}x${m[2]}` : 'other';
+}
+
+function sanitizeLaunch(launch) {
+  if (typeof launch !== 'string' || !launch) return 'unknown';
+  return ['exe', 'bat', 'other'].includes(launch) ? launch : 'other';
 }
 
 function sanitizeCountry(c) {
@@ -111,6 +116,7 @@ const INDEX_HTML = `<!DOCTYPE html>
     <div class="card"><h2>版本占比</h2><div id="dim-v"></div></div>
     <div class="card"><h2>系统占比</h2><div id="dim-os"></div></div>
     <div class="card"><h2>分辨率占比</h2><div id="dim-res"></div></div>
+    <div class="card"><h2>启动方式占比</h2><div id="dim-launch"></div></div>
     <div class="card"><h2>地区占比</h2><div id="dim-geo"></div></div>
   </div>
 </div>
@@ -171,7 +177,7 @@ async function load() {
     document.getElementById('dau').textContent = stats.dau;
     const trendEl = document.getElementById('trend');
     trendEl.innerHTML = trend.days.length ? trendChart(trend.days) : '暂无数据';
-    const dims = { v: stats.versions, os: stats.os, res: stats.res, geo: stats.geo };
+    const dims = { v: stats.versions, os: stats.os, res: stats.res, launch: stats.launch, geo: stats.geo };
     for (const [dim, dist] of Object.entries(dims)) {
       const rows = Object.entries(dist || {}).sort((a, b) => b[1] - a[1]);
       const total = rows.reduce((s, r) => s + r[1], 0);
@@ -230,14 +236,15 @@ export default {
         v: sanitizeVersion(body.version),
         os: sanitizeOs(body.os),
         res: sanitizeRes(body.res),
+        launch: sanitizeLaunch(body.launch),
         geo: sanitizeCountry(request.cf && request.cf.country),
       };
       const day = today();
       // 主键 (day, id) 去重：已存在则 INSERT OR IGNORE 不生效，changes 为 0
       const r = await env.STATS.prepare(
-        'INSERT OR IGNORE INTO reports (day, id, v, os, res, geo, reported_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        'INSERT OR IGNORE INTO reports (day, id, v, os, res, launch, geo, reported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       )
-        .bind(day, body.id, dims.v, dims.os, dims.res, dims.geo, new Date().toISOString())
+        .bind(day, body.id, dims.v, dims.os, dims.res, dims.launch, dims.geo, new Date().toISOString())
         .run();
       // 顺带清理过期数据，不阻塞响应
       ctx.waitUntil(
@@ -265,16 +272,17 @@ export default {
           `SELECT 'v' AS dim, v AS k, COUNT(*) AS n FROM reports WHERE day = ? GROUP BY v
            UNION ALL SELECT 'os', os, COUNT(*) FROM reports WHERE day = ? GROUP BY os
            UNION ALL SELECT 'res', res, COUNT(*) FROM reports WHERE day = ? GROUP BY res
+           UNION ALL SELECT 'launch', launch, COUNT(*) FROM reports WHERE day = ? GROUP BY launch
            UNION ALL SELECT 'geo', geo, COUNT(*) FROM reports WHERE day = ? GROUP BY geo`,
-        ).bind(date, date, date, date),
+        ).bind(date, date, date, date, date),
       ]);
       const dau = dauStmt.results[0].c;
-      const versions = {}, os = {}, res = {}, geo = {};
-      const dists = { v: versions, os, res, geo };
+      const versions = {}, os = {}, res = {}, launch = {}, geo = {};
+      const dists = { v: versions, os, res, launch, geo };
       for (const row of dimStmt.results) {
         dists[row.dim][row.k] = row.n;
       }
-      return json({ date, dau, versions, os, res, geo });
+      return json({ date, dau, versions, os, res, launch, geo });
     }
 
     if (path === '/trend' && request.method === 'GET') {
