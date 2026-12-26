@@ -32,6 +32,7 @@ class ConfigModel:
     InstallDependencies: bool = True
     RequirementsFile: str = "requirements.txt"
     OcrDevice: str = "cpu"
+    OcrThreads: int = 10
     PaddleCuda: str = "auto"
     OcrSidecar: bool = False
 

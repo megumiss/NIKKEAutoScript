@@ -80,6 +80,10 @@ Deploy:
     # 'gpu' requires an NVIDIA GPU with driver CUDA >= 11.8; the paddle package is swapped automatically at startup
     # [In most cases] Use 'cpu'
     OcrDevice: 'cpu'
+    # CPU threads used by PaddleOCR inference, shared by all instances; restart the backend after changing it
+    # Set to 1 on ARM64 devices if crashes occur
+    # [In most cases] Use 10
+    OcrThreads: 10
     # After changing this setting, fully exit and relaunch nkas.exe to install dependencies.
     # Restarting from the Web UI is not sufficient.
     # CUDA variant of paddlepaddle-gpu, used only when OcrDevice is 'gpu'

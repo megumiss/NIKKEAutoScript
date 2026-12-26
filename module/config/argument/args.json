@@ -31,10 +31,6 @@
           "server"
         ]
       },
-      "OcrThreads": {
-        "type": "input",
-        "value": 10
-      },
       "ClickRandomOffset": {
         "type": "input",
         "value": 5

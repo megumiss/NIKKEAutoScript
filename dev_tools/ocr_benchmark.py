@@ -233,7 +233,7 @@ def main():
     parser.add_argument('--images', required=True, help='Folder of saved 720x1280 RGB frames')
     parser.add_argument('--lang', default='ch', choices=('ch', 'en'))
     parser.add_argument('--model-type', default='mobile', choices=('mobile', 'server'))
-    parser.add_argument('--threads', type=int, default=0, help='Override Optimization.OcrThreads')
+    parser.add_argument('--threads', type=int, default=0, help='Override deploy OcrThreads')
     parser.add_argument('--rec-batch-size', type=int, default=0)
     parser.add_argument('--det-limit-side-len', type=int, default=0)
     parser.add_argument('--det-limit-type', choices=('min', 'max'))

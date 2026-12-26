@@ -1,8 +1,5 @@
-import json
-
 import numpy as np
 
-from module.config.utils import filepath_config
 from module.logger import logger
 from module.ocr.interval import OcrInterval
 from module.ocr.progress import OcrInitProgress
@@ -10,16 +7,16 @@ from module.ocr.progress import OcrInitProgress
 
 def get_ocr_cpu_threads() -> int:
     """
-    从配置文件读取 OCR 线程数设置（NKAS.Optimization.OcrThreads），
+    从 deploy.yaml 读取所有实例共用的 OCR 线程数（OcrThreads），
     缺失、非法或非正数时回退为默认值 10。
     """
+    from deploy.utils import DEPLOY_CONFIG, poor_yaml_read
+
     try:
-        with open(filepath_config('nkas'), encoding='utf-8') as f:
-            data = json.load(f)
-        threads = int(data.get('NKAS', {}).get('Optimization', {}).get('OcrThreads', 10) or 10)
+        threads = int(poor_yaml_read(DEPLOY_CONFIG).get('OcrThreads', 10) or 10)
         return threads if threads > 0 else 10
     except (OSError, ValueError, TypeError) as e:
-        logger.warning(f'Failed to read Optimization.OcrThreads from config: {e}')
+        logger.warning(f'Failed to read OcrThreads from deploy config: {e}')
         return 10
 
 

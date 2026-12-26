@@ -174,7 +174,6 @@ Optimization:
   OcrModelType:
     value: mobile
     option: [ mobile, server ]
-  OcrThreads: 10
   ClickRandomOffset: 5
   WhenTaskQueueEmpty:
     value: goto_main
