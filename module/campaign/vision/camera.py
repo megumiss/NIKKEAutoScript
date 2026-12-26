@@ -15,9 +15,12 @@ from scipy.optimize import least_squares
 
 from module.campaign.vision.frame import CLIENT_H, CLIENT_W
 from module.campaign.world.schema import ChapterWorld
+from module.logger import logger
 
 # 主场景小队头顶箭头中心到小队脚下地面的垂直像素偏移（1776×999 客户区实测值）
 ARROW_GROUND_OFFSET_PX = 90.0
+# 当前与历史留档共 380 次射线遗漏：p99=7.41px、最大 7.95px，按最大误差约 25% 余量设置
+MARKER_MESH_MAX_ERROR_PX = 10.0
 
 
 def rot_y(deg: float) -> np.ndarray:
@@ -96,6 +99,73 @@ class MiniMapCamera:
         cam_pos = self.cam_position(root_xyz, expanded=expanded)
         return project_perspective(pts_world, cam_pos, self.r_cam, focal, cx, cy)
 
+    def _project_marker_to_walkable(
+        self,
+        u: float,
+        v: float,
+        root_xyz: Sequence[float],
+        expanded: bool,
+        y_offset: float,
+    ) -> Tuple[Optional[np.ndarray], float]:
+        """在小队标记射线未命中时，求全部可见网格边上的最优回投点及像素误差。
+
+        对每条 3D 边 `p(t)=a+t(b-a)`，利用透视投影为直线的性质解析求误差驻点，再裁剪到
+        `0<=t<=1`，因此无需固定候选数量或逐边数值迭代。`y_offset` 用于补偿标记图层离地高度；
+        网格为空或所有边均不可见时返回 `(None, inf)`，成功点位于实际可行走网格边上。
+        """
+        nav = self.world.navmesh
+        if nav.num_tris == 0:
+            return None, float('inf')
+        shifted = nav.tris + np.array([0.0, y_offset, 0.0])
+        focal, cx, cy, _, _ = self.intrinsics(expanded=expanded)
+        cam_pos = self.cam_position(root_xyz, expanded=expanded)
+        rel = (shifted - cam_pos[None, None, :]) @ self.r_cam
+        starts = rel
+        ends = np.roll(rel, -1, axis=1)
+        delta = ends - starts
+        valid_tri = (rel[:, :, 2] > 0.1).all(axis=1)
+
+        normal_u = delta[:, :, 0] * starts[:, :, 2] - starts[:, :, 0] * delta[:, :, 2]
+        normal_v = delta[:, :, 1] * starts[:, :, 2] - starts[:, :, 1] * delta[:, :, 2]
+        marker_u = float(u) - cx
+        marker_v = float(v) - cy
+        p0 = focal * starts[:, :, 0] - marker_u * starts[:, :, 2]
+        q0 = focal * starts[:, :, 1] + marker_v * starts[:, :, 2]
+        p1 = focal * delta[:, :, 0] - marker_u * delta[:, :, 2]
+        q1 = focal * delta[:, :, 1] + marker_v * delta[:, :, 2]
+        numerator = p0 * normal_u + q0 * normal_v
+        denominator = p1 * normal_u + q1 * normal_v
+        fractions = np.zeros_like(denominator)
+        np.divide(
+            -numerator,
+            denominator,
+            out=fractions,
+            where=np.abs(denominator) > 1e-9,
+        )
+        fractions = np.clip(fractions, 0.0, 1.0)
+
+        closest = starts + fractions[:, :, None] * delta
+        depth = closest[:, :, 2]
+        safe_depth = np.where(depth > 0.1, depth, 1.0)
+        uv = np.empty((nav.num_tris, 3, 2), dtype=np.float64)
+        uv[:, :, 0] = cx + focal * closest[:, :, 0] / safe_depth
+        uv[:, :, 1] = cy - focal * closest[:, :, 1] / safe_depth
+        dist2 = np.sum((uv - np.array([u, v])[None, None, :]) ** 2, axis=2)
+        valid_edges = valid_tri[:, None] & (depth > 0.1) & np.isfinite(closest).all(axis=2)
+        dist2[~valid_edges] = np.inf
+
+        best_index = int(np.argmin(dist2))
+        best_error = float(np.sqrt(dist2.flat[best_index]))
+        if not np.isfinite(best_error):
+            return None, float('inf')
+        tri_idx, edge_idx = np.unravel_index(best_index, dist2.shape)
+        fraction = float(fractions[tri_idx, edge_idx])
+        a = shifted[tri_idx, edge_idx]
+        b = shifted[tri_idx, (edge_idx + 1) % 3]
+        point = a + fraction * (b - a)
+        point[1] -= y_offset
+        return point, best_error
+
     def panel_to_world(
         self,
         u: float,
@@ -103,14 +173,29 @@ class MiniMapCamera:
         root_xyz: Sequence[float],
         expanded: bool = False,
         y_offset: float = 0.0,
+        project_to_mesh: bool = False,
     ) -> Tuple[Optional[np.ndarray], bool]:
-        """将小地图面板像素 (u, v) 发射射线并与 bg_navi 三角网求交，返回 (world_xyz, on_mesh)。"""
+        """将小地图面板像素 (u, v) 反投到 bg_navi，返回 `(world_xyz, on_mesh)`。
+
+        默认沿用射线未命中时的中位数平面估计。`project_to_mesh=True` 用于小队定位：未命中时
+        改用屏幕空间网格反投影，仍无法可靠确认则返回 `(None, False)`，不输出错误高度坐标。
+        """
         focal, cx, cy, _, _ = self.intrinsics(expanded=expanded)
         cam_pos = self.cam_position(root_xyz, expanded=expanded)
         ray_cam = np.array([(u - cx) / focal, (cy - v) / focal, 1.0], dtype=np.float64)
         ray_world = self.r_cam @ ray_cam
         pt, _, on_mesh = self.world.navmesh.raycast(cam_pos, ray_world, y_offset=y_offset)
-        return pt, on_mesh
+        if on_mesh or not project_to_mesh:
+            return pt, on_mesh
+        projected, projection_error = self._project_marker_to_walkable(u, v, root_xyz, expanded, y_offset)
+        if projected is None or projection_error > MARKER_MESH_MAX_ERROR_PX:
+            logger.warning(f'小队标记网格反投影未确认：最佳回投误差 {projection_error:.2f}px。')
+            return None, False
+        logger.info(
+            f'小队标记射线未命中，网格反投影恢复至 {np.round(projected, 2).tolist()}，'
+            f'回投误差 {projection_error:.2f}px。'
+        )
+        return projected, True
 
     def render_road_mask(self, root_xyz: Sequence[float], expanded: bool = False) -> np.ndarray:
         """将本章 bg_navi 3D 导航网格光栅化到当前小地图面板，返回二值 uint8 掩码。"""

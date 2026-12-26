@@ -440,7 +440,7 @@ class CampaignObserver:
             else self.detectors.detect_compact(client_bgr)
         )
 
-        # 1. 小地图目标射线求交到 bg_navi，全部敌人经双域状态感知匈牙利匹配一对一绑定游戏 StageNode
+        # 1. 小地图目标反投到 bg_navi，全部敌人经双域状态感知匈牙利匹配一对一绑定游戏 StageNode
         squad_xyz = None
         squad_on_mesh = False
         squad_px = None
@@ -452,7 +452,14 @@ class CampaignObserver:
         for det in mm_dets:
             low = det.label.lower()
             if 'squad' in low or 'player' in low:
-                pt, on_m = self.mm_cam.panel_to_world(det.cx, det.cy, root_xyz, expanded=expanded, y_offset=y_sq)
+                pt, on_m = self.mm_cam.panel_to_world(
+                    det.cx,
+                    det.cy,
+                    root_xyz,
+                    expanded=expanded,
+                    y_offset=y_sq,
+                    project_to_mesh=True,
+                )
                 if pt is not None and det.confidence > squad_conf:
                     squad_xyz = (round(float(pt[0]), 3), round(float(pt[1]), 3), round(float(pt[2]), 3))
                     squad_on_mesh = on_m
