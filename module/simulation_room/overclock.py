@@ -101,7 +101,7 @@ class Overclock(UI):
             elif HARD_CHECK.match(img, threshold=0.75, static=False):
                 HARD_CHECK._button_offset = area
             elif SPECIAL_CHECK.match(img, threshold=0.75, static=False):
-                SPECIAL_CHECK._button_offset = area
+                SPECIAL_CHECK._button_offset = i.get('area')
 
         if NORMAL_CHECK._button_offset:
             from module.simulation_room.event import EnemyEvent
