@@ -923,13 +923,14 @@ class Blablalink(UI):
 
     def run(self, task):
         """
-        默认情况下，任务在北京时间 4:00–8:00 执行时会推迟到 8 点以后；
-        开启 immediate 选项后，任务将立即执行，不再延迟。
+        CDK 任务始终立即执行；其他任务默认在北京时间 4:00–8:00 执行时推迟到 8 点以后，
+        开启 immediate 选项后立即执行。
         """
         try:
             beijing_tz = timezone(timedelta(hours=8))
             utc_now = datetime.now(timezone.utc)
             beijing_now = utc_now.astimezone(beijing_tz)
+            immediate = task == 'cdk' or self.config.BlaDaily_Immediately
 
             target_time = beijing_now.replace(hour=8, minute=0, second=0, microsecond=0)
 
@@ -937,7 +938,7 @@ class Blablalink(UI):
             BEIJING_TZ = timezone(timedelta(hours=8))  # 北京时区
             utc_now = datetime.now(timezone.utc)
             beijing_now = utc_now.astimezone(BEIJING_TZ)
-            if 4 <= beijing_now.hour < 8 and not self.config.BlaDaily_Immediately:
+            if 4 <= beijing_now.hour < 8 and not immediate:
                 # 计算北京时间 8 点
                 target_beijing = beijing_now.replace(hour=8, minute=0, second=0, microsecond=0)
                 # 增加随机分钟（例如 5～30 分钟）
@@ -950,8 +951,8 @@ class Blablalink(UI):
                 self.config.task_delay(target=local_target)
                 return
 
-            # 情况2：立即执行（00–04点，>=8点，或 immediate=True）
-            if self.config.BlaDaily_Immediately or beijing_now.hour < 4 or beijing_now >= target_time:
+            # 情况2：立即执行（CDK、00–04点、>=8点，或 immediate=True）
+            if immediate or beijing_now.hour < 4 or beijing_now >= target_time:
                 if task == 'daily':
                     self.daily()
                     self.config.task_delay(schedule=True)
