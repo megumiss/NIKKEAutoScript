@@ -187,10 +187,12 @@ def _run(config_name, today, state):
     try:
         state['id'] = _get_client_id(state)
         launch_method = os.environ.get('NKAS_LAUNCH_METHOD')
+        if launch_method not in ('exe', 'bat'):
+            launch_method = 'exe' if '--electron' in sys.argv else 'other'
         payload = {
             'id': state['id'],
             'version': _get_version(),
-            'launch': launch_method if launch_method in ('exe', 'bat') else 'other',
+            'launch': launch_method,
         }
         os_label = _get_os_label()
         if os_label:
