@@ -1,8 +1,8 @@
 """按游戏真值 StageNode 进度前沿定点选择展开小地图侦察目标。
 
 取代旧 2D 体系盲目四向扫描与纯欧氏距离回扫：
-依据已清关卡与小队当前位置对应的最大 stage_id 建立主线进度前沿，优先向前侦察更高序号的
-未观测主线关卡（必要时再回扫更低序号点位），支持展开小地图连续多点连扫时动态切目标。
+依据已清关卡与小队当前位置对应的最大 stage_id 建立主线进度前沿，补漏优先核验位置固定的 EX，
+其余模式优先向前侦察更高序号的未观测主线关卡（必要时再回扫更低序号点位），支持展开小地图连续多点连扫时动态切目标。
 """
 
 from dataclasses import dataclass
@@ -66,11 +66,20 @@ def choose_scout_target(
     view_xyz: Optional[Sequence[float]] = None,
     exclude_ids: AbstractSet[int] = frozenset(),
 ) -> Optional[ScoutTarget]:
-    """选择下一个最值得展开小地图侦察的未观测关卡（沿静态路线前向主线优先，其次才回扫旧点）。
+    """选择下一个待核实关卡；补漏以未核实 EX 优先，其余按静态路线前向主线、回扫旧点排序。
 
     squad_xyz 用于计算进度前沿，view_xyz（连扫时为当前展开视口中心）用于同级目标的距离排序。
+    补漏卡片给出剩余数量时，已发现目标达到对应数量后停止该类别的后续选点。
     """
     candidates = [st for st in state.unobserved_combat_stages() if st.stage_id not in exclude_ids]
+    if state.purpose == 'cleanup' and candidates:
+        alive = state.alive_combat_stages()
+        ex_found = sum(st.is_ex for st in alive)
+        main_found = sum(st.stage_type_name == 'main' and not st.is_ex for st in alive)
+        if state.cleanup_ex_remaining is not None and ex_found >= state.cleanup_ex_remaining:
+            candidates = [st for st in candidates if not st.is_ex]
+        if state.cleanup_main_remaining is not None and main_found >= state.cleanup_main_remaining:
+            candidates = [st for st in candidates if st.is_ex]
     if not candidates:
         return None
     sq = np.asarray(squad_xyz, dtype=np.float64)
@@ -83,18 +92,21 @@ def choose_scout_target(
         is_main = st.stage_type_name == 'main'
         rank = _stage_rank(state, st.stage_id)
         is_forward = rank >= frontier_rank
-        if is_forward and is_main:
-            # Tier 0：前沿及前方的未观测主线，按静态路线顺序顺推
+        if state.purpose == 'cleanup' and st.is_ex:
+            # Tier 0：补漏先核验位置固定的 EX，借同屏观测顺带发现周边漏怪
             key = (0, rank, dist)
-        elif is_forward:
-            # Tier 1：前沿及前方的支线
+        elif is_forward and is_main:
+            # Tier 1：前沿及前方的未观测主线，按静态路线顺序顺推
             key = (1, rank, dist)
+        elif is_forward:
+            # Tier 2：前沿及前方的支线
+            key = (2, rank, dist)
         elif is_main:
-            # Tier 2：落后于前沿的未观测主线，从靠近前沿处往回核验
-            key = (2, -rank, dist)
+            # Tier 3：落后于前沿的未观测主线，从靠近前沿处往回核验
+            key = (3, -rank, dist)
         else:
-            # Tier 3：落后于前沿的支线
-            key = (3, dist, rank)
+            # Tier 4：落后于前沿的支线
+            key = (4, dist, rank)
         scored.append((key, dist, st))
 
     scored.sort(key=lambda item: item[0])

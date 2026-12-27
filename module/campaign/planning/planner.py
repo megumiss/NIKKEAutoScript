@@ -646,16 +646,18 @@ class GoalPlanner:
         if reachable:
             def _enemy_sort_key(item):
                 zone, prio, order, dist, _, _ = item
+                if self.purpose == 'cleanup':
+                    return (dist, zone, prio, order)
                 near_bucket = 0 if dist <= NEARBY_ENEMY_OVERRIDE_DIST else 1
                 return (zone, prio, near_bucket, dist if near_bucket == 0 else order, dist)
 
             reachable.sort(key=_enemy_sort_key)
             best_enemy = reachable[0]
 
-        # 2. 有可达敌人时：先检查静态路线中是否跳过了更前序的未侦察主线或未解锁机关，否则直接迎战
+        # 2. 普通推图可先补查前序主线；补漏已有存活目标时直接执行，避免反复展开小地图
         if best_enemy is not None:
             best_zone, _, best_order, best_dist, st, path = best_enemy
-            if best_dist > NEARBY_ENEMY_OVERRIDE_DIST:
+            if best_dist > NEARBY_ENEMY_OVERRIDE_DIST and self.purpose != 'cleanup':
                 earlier_scout = self._plan_earlier_reachable_scout(squad_xyz, best_zone, best_order)
                 if earlier_scout is not None:
                     return earlier_scout
@@ -679,9 +681,9 @@ class GoalPlanner:
                 stage_id=st.stage_id,
             )
 
-        # 3. 仅有受阻活怪时：若静态路线中更靠前的位置仍有未侦察的可达主线，优先侦察而非跳过主线去踩远端机关
+        # 3. 普通推图受阻时可先补查前序主线；补漏直接反查解锁机关，无法执行时才继续侦察
         if blocked:
-            if route is not None:
+            if route is not None and self.purpose != 'cleanup':
                 min_zone, min_order = min(
                     (route.stage_zone.get(st.stage_id, 0), route.stage_order.get(st.stage_id, 10**9))
                     for st in blocked
@@ -755,6 +757,11 @@ class GoalPlanner:
             if unlock is not None:
                 return unlock
 
+        if self.purpose == 'cleanup' and self.state.alive_combat_stages():
+            probe = self._plan_portal_inspection(squad_xyz)
+            if probe is not None:
+                return probe
+
         return PlannedAction(
             kind='done',
             target_id='chapter_complete',
@@ -763,6 +770,33 @@ class GoalPlanner:
             path=None,
             reason='no_remaining_targets',
         )
+
+    def _plan_portal_inspection(self, squad_xyz: Sequence[float]) -> Optional[PlannedAction]:
+        """为尚未实测失败的单向电梯入口生成观察路线。
+
+        两个方向分别独立记录，只生成到入口的步行路线，不直接生成进入动作。
+        实际到达后由 Navigator 先执行 ONNX 识别，再决定进入、重规划或点击实测。
+        """
+        for pair in self.world.portal_sets:
+            if pair.portal_type != 1 or self.state.portal_sets[pair.id].status != 'active':
+                continue
+            for used_reversed in (False, True):
+                if self.state.portal_probe_attempted(pair.id, used_reversed):
+                    continue
+                candidate = pair.flipped() if used_reversed else pair
+                path = self._route(squad_xyz, candidate.enter_pos)
+                if path is None:
+                    continue
+                return PlannedAction(
+                    kind='inspect',
+                    target_id=f'inspect_{pair.id}_{int(used_reversed)}',
+                    label=f'识别电梯 {pair.game_object}',
+                    target_xyz=candidate.enter_pos,
+                    path=path,
+                    reason='inspect_portal',
+                    blocking_door_id=pair.id,
+                )
+        return None
 
     def _resolve_collectible_approach(
         self,
