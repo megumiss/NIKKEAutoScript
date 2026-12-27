@@ -65,10 +65,9 @@ AUTO_ORANGE_RATIO = .5
 AUTO_NEUTRAL_RATIO = .9
 AUTO_HUD_ROI = (0, 0, 360, 180)
 AUTO_CONTROLS = ('shoot', 'burst')
-# 爆裂阶段六边形固定 ROI；彩色像素用于确认阶段存在，橙红色 III 阶段没有后续角色卡可点。
+# 爆裂阶段六边形固定 ROI；彩色像素用于确认阶段存在。
 BURST_STAGE_ROI = (1604, 386, 1648, 420)
 BURST_STAGE_MIN_COLOR_RATIO = .03
-BURST_STAGE_III_HUE_MAX = 18
 # 爆裂角色卡固定 ROI 与点击中心；底边和右边用于确认黑色矩形边框，卡内中央纯白倒计时数字用于排除冷却中角色。
 BURST_CARD_BORDER_DARK_RATIO = .65
 BURST_CD_CENTER_Y = (22, 68)
@@ -266,8 +265,8 @@ def ready_burst_points(image):
     """直接检查三个角色卡 ROI，按从上到下顺序返回可用爆裂角色中心。
 
     输入必须为 1776×999 BGR 客户区。先通过阶段六边形的彩色像素确认当前处于爆裂阶段，
-    橙红色 III 阶段没有后续爆裂可点，直接返回空列表；I/II 阶段再要求角色卡底边和右边
-    至少 65% 为灰度低于 70 的暗像素，且卡片中央未出现冷却倒计时数字。
+    I、II、III 阶段均要求角色卡底边和右边至少 65% 为灰度低于 70 的暗像素，
+    且卡片中央未出现冷却倒计时数字。
     """
     if image is None or image.shape != CLIENT_SHAPE:
         return []
@@ -275,8 +274,6 @@ def ready_burst_points(image):
     stage_hsv = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
     colored = (stage_hsv[:, :, 1] > 40) & (stage_hsv[:, :, 2] >= 180)
     if float(colored.mean()) < BURST_STAGE_MIN_COLOR_RATIO:
-        return []
-    if float(np.median(stage_hsv[:, :, 0][colored])) <= BURST_STAGE_III_HUE_MAX:
         return []
     points = []
     for (x1, y1, x2, y2), point in BURST_CARD_SLOTS:
