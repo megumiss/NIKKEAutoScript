@@ -849,18 +849,12 @@ def scan_and_enter_next_cleanup_chapter(
     def _is_card_complete(info: dict, ex_total: int) -> bool:
         done, total = info.get('stage_done'), info.get('stage_total')
         ex_done, ex_prog_total = info.get('ex_done'), info.get('ex_total')
-        sub_done, sub_prog_total = info.get('sub_done'), info.get('sub_total')
         main_complete = done is not None and total is not None and total >= 0 and done >= total
         ex_complete = (
             ex_total <= 0
             or (ex_done is not None and ex_prog_total is not None and ex_prog_total > 0 and ex_done >= ex_prog_total)
         )
-        sub_complete = (
-            sub_prog_total is None
-            or sub_prog_total <= 0
-            or (sub_done is not None and sub_done >= sub_prog_total)
-        )
-        return bool(info.get('is_complete')) or (main_complete and ex_complete and sub_complete)
+        return bool(info.get('is_complete')) or (main_complete and ex_complete)
 
     candidates = []
     chapter_ex_totals: Dict[int, int] = {}
