@@ -779,13 +779,18 @@ def scan_and_enter_next_cleanup_chapter(
     page_session,
     difficulty: str,
     visited_chapters: Set[int],
+    progress_out: Optional[dict] = None,
+    cards_cache: Optional[Dict[int, dict]] = None,
+    start_chapter: Optional[int] = None,
 ) -> Optional[int]:
     """从当前位置向低章单程扫描并从最低章进入一个有补漏缺口的章节。
 
     打开游戏内章节弹窗后直接逐页扫描当前及更低章节，直到第 01 章，不回顶后向高章补扫。
     汇总每章蓝色关卡进度以及数据包中的 EX/普通小怪数量。仅 `stage_done == stage_total`
     记为 COMPLETE；进度缺失按待补漏处理并进入实地复核。本轮已访问章节不重复进入，全部
-    完成或无法打开弹窗时关闭列表并返回 None。
+    完成或无法打开弹窗时关闭列表并返回 None。选中章节时将卡片进度写入 progress_out，
+    供章节内按剩余 EX 和主线目标数量停止对应侦察。首次全量扫描结果写入 cards_cache；
+    后续传入 start_chapter 时直接复用缓存选择后续待补漏章节，不重复识别全部章节。
     """
     templates = load_templates()
     if not _ensure_chapter_list_open(campaign, page_session, templates, difficulty):
@@ -806,6 +811,8 @@ def scan_and_enter_next_cleanup_chapter(
         if page is None:
             return None
         for ch, card in (page.get('cards') or {}).items():
+            if use_cache and ch < start_chapter:
+                continue
             prev = all_cards.get(ch)
             if prev is None:
                 all_cards[ch] = card
@@ -828,23 +835,33 @@ def scan_and_enter_next_cleanup_chapter(
         locked_chapters.update(page.get('locked_chapters') or ())
         return page
 
-    page = _scan_current_page()
-    stalls = 0
-    previous_visible = tuple(sorted((page or {}).get('cards') or {}))
-    for _ in range(LIST_MAX_SCROLL_STEPS_PER_DIR):
-        page_session.check()
-        if all_cards and min(all_cards) <= 1:
-            break
-        _scroll_list(page_session, 'toward_lower')
+    use_cache = start_chapter is not None and bool(cards_cache)
+    if use_cache:
+        all_cards.update({ch: dict(card) for ch, card in cards_cache.items() if ch >= start_chapter})
         page = _scan_current_page()
-        visible = tuple(sorted((page or {}).get('cards') or {}))
-        if not visible or visible == previous_visible:
-            stalls += 1
-            if stalls >= LIST_STALL_LIMIT:
+    else:
+        page = _scan_current_page()
+        stalls = 0
+        previous_visible = tuple(sorted((page or {}).get('cards') or {}))
+        for _ in range(LIST_MAX_SCROLL_STEPS_PER_DIR):
+            page_session.check()
+            if all_cards and min(all_cards) <= 1:
                 break
-        else:
-            stalls = 0
-            previous_visible = visible
+            _scroll_list(page_session, 'toward_lower')
+            page = _scan_current_page()
+            visible = tuple(sorted((page or {}).get('cards') or {}))
+            if not visible or visible == previous_visible:
+                stalls += 1
+                if stalls >= LIST_STALL_LIMIT:
+                    break
+            else:
+                stalls = 0
+                previous_visible = visible
+        if cards_cache is not None:
+            cards_cache.clear()
+            cards_cache.update(all_cards)
+        if start_chapter is not None:
+            all_cards = {ch: card for ch, card in all_cards.items() if ch >= start_chapter}
 
     def _is_card_complete(info: dict, ex_total: int) -> bool:
         done, total = info.get('stage_done'), info.get('stage_total')
@@ -937,6 +954,9 @@ def scan_and_enter_next_cleanup_chapter(
                     difficulty,
                 )
                 if chosen is not None:
+                    if progress_out is not None:
+                        progress_out.clear()
+                        progress_out.update(all_cards.get(target, cards[target]))
                     return chosen
                 break
             offset = _list_offset(cards)
