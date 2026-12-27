@@ -6,7 +6,13 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from module.campaign.navigation.camera_pan import CameraPan, FIELD_SAFE_BOUNDS, inside_bounds
+from module.campaign.navigation.camera_pan import (
+    CameraPan,
+    EX_ICON_SCREEN_RADIUS_PX,
+    FIELD_SAFE_BOUNDS,
+    inside_bounds,
+    project_world_to_screen,
+)
 from module.campaign.navigation.recovery import ensure_localized_frame, pan_usable_observation
 from module.campaign.planning.planner import EX_AVOID_RADIUS
 from module.campaign.vision import battle
@@ -320,6 +326,29 @@ class Navigator:
                 last_obs = self.session.enrich_scene(last_field, last_obs)
         return 'timeout', last_obs
 
+    def _ex_screen_points(self, obs: FrameObservation) -> list:
+        """返回当前可能存活的 EX 关卡在主场景中的投影坐标，缺主相机位姿时返回空列表。"""
+        if obs.field_camera is None:
+            return []
+        return project_world_to_screen(self.observer, obs.field_camera, self.session.state.alive_ex_positions())
+
+    def _click_on_ex_icon(
+        self,
+        uv: Sequence[float],
+        target_xyz: Sequence[float],
+        obs: FrameObservation,
+    ) -> bool:
+        """判断其他目标的点击落点是否被 EX 图标遮挡，主动攻击该 EX 时返回 False。"""
+        ex_positions = self.session.state.alive_ex_positions()
+        if self.session.state.clear_side_stages:
+            target = np.asarray(target_xyz, dtype=np.float64)
+            if any(float(np.linalg.norm(target - np.asarray(pos, dtype=np.float64))) <= 2.0 for pos in ex_positions):
+                return False
+        for ex_uv in self._ex_screen_points(obs):
+            if float(np.hypot(float(uv[0]) - ex_uv[0], float(uv[1]) - ex_uv[1])) <= EX_ICON_SCREEN_RADIUS_PX:
+                return True
+        return False
+
     def _project_clamped_click(
         self,
         target_xyz: Sequence[float],
@@ -336,6 +365,7 @@ class Navigator:
             ok[0]
             and inside_bounds(uv[0], FIELD_CLAMPED_BOUNDS)
             and not is_hud_point(float(uv[0, 0]), float(uv[0, 1]))
+            and not self._click_on_ex_icon(uv[0], target_xyz, obs)
         ):
             return (float(uv[0, 0]), float(uv[0, 1]))
         return None
@@ -359,10 +389,17 @@ class Navigator:
                 np.asarray(target_xyz, dtype=np.float64).reshape(1, 3),
                 cur_obs.field_camera,
             )
-            if ok[0] and inside_bounds(uv[0], FIELD_SAFE_BOUNDS):
+            if (
+                ok[0]
+                and inside_bounds(uv[0], FIELD_SAFE_BOUNDS)
+                and not self._click_on_ex_icon(uv[0], target_xyz, cur_obs)
+            ):
                 return (float(uv[0, 0]), float(uv[0, 1])), cur_obs
             p1, p2, exp_dcam = self.pan.compute_scene_drag(
-                cur_obs.field_camera, target_xyz, squad_foot=cur_obs.squad_screen_foot
+                cur_obs.field_camera,
+                target_xyz,
+                squad_foot=cur_obs.squad_screen_foot,
+                avoid_screen_points=self._ex_screen_points(cur_obs),
             )
             prev_xz = np.asarray(cur_obs.field_camera.target_xz, dtype=np.float64)
             prev_root = (
@@ -615,6 +652,17 @@ class Navigator:
                         resolved = goal_click_resolver(obs, True)
                         if resolved is not None:
                             click_uv, click_source = resolved
+                if click_uv is not None and self._click_on_ex_icon(click_uv, step_target, obs):
+                    click_uv = None
+                if click_uv is None:
+                    # 远距落点不可点击或盖住 EX 时，沿既定绕行折线改取近距路点，避免直接点中图标。
+                    near_target = _pick_step_point(seg.points, sq, 4.0)
+                    if float(np.linalg.norm(np.asarray(near_target, dtype=np.float64) - np.asarray(step_target))) > 1e-2:
+                        logger.info('导航落点与 EX 图标重叠或不可点击，改用近距路点避让。')
+                        step_target = near_target
+                        click_uv, obs = self.bring_into_view(step_target, obs)
+                        if click_uv is not None and self._click_on_ex_icon(click_uv, step_target, obs):
+                            click_uv = None
                 if click_uv is None:
                     return MoveOutcome(status='stalled', observation=obs, reason='target_cannot_pan_into_view')
 

@@ -17,6 +17,8 @@ FIELD_SAFE_BOUNDS = (280.0, 175.0, 1480.0, 845.0)
 PAN_REGIONS = ((60.0, 320.0, 1710.0, 740.0), (270.0, 110.0, 1490.0, 860.0))
 # 小队脚下排除半宽/半高（按下点避开小队角色，防止拖屏被游戏误读成原地点击）
 SQUAD_EXCLUDE_HALF = np.array([150.0, 180.0], dtype=np.float64)
+# 主场景 EX 图标及悬空标记的屏幕避让半径，点击和拖屏按下点共用
+EX_ICON_SCREEN_RADIUS_PX = 72.0
 # 单次拖屏最大像素长度与默认跟手增益
 MAX_SCENE_DRAG_PX = 720.0
 DEFAULT_PAN_GAIN = 0.47
@@ -29,15 +31,28 @@ def inside_bounds(uv: Sequence[float], bounds: Tuple[float, float, float, float]
     return bool(np.isfinite([u, v]).all() and bounds[0] <= u <= bounds[2] and bounds[1] <= v <= bounds[3])
 
 
+def project_world_to_screen(observer, pose, world_points: Sequence[Sequence[float]]) -> list:
+    """将一组 3D 世界点投影为主场景客户区像素坐标，丢弃位于相机后方的点。"""
+    if len(world_points) == 0:
+        return []
+    uv, _, valid = observer.field_cam.world_to_screen(
+        np.asarray(world_points, dtype=np.float64).reshape(-1, 3),
+        pose,
+    )
+    return [(float(point[0]), float(point[1])) for point, ok in zip(uv, valid) if ok]
+
+
 def _choose_pan_endpoints(
     drag_px: np.ndarray,
     squad_foot: Optional[Sequence[float]] = None,
     lateral_offset_px: float = 0.0,
+    avoid_points: Sequence[Sequence[float]] = (),
 ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
-    """选择容纳 drag_px 且按下点避开小队脚部（及可选垂直侧移）的安全拖屏起止坐标。
+    """选择容纳 drag_px 且按下点避开小队脚部与动态 EX 图标的安全拖屏起止坐标。
 
     lateral_offset_px 沿 drag_px 的法向平移整条拖拽线段并钳位在安全矩形内，
     用于在镜头回正时绕开位于「画面中心→离屏小队」射线边缘的离屏头像 UI 按钮。
+    avoid_points 为主场景客户区像素坐标；仅要求按下点避开，滑动经过图标不按点击处理。
     """
     dx, dy = float(drag_px[0]), float(drag_px[1])
     length = float(np.hypot(dx, dy))
@@ -76,24 +91,31 @@ def _choose_pan_endpoints(
         start = start + shift
         end = end + shift
 
-    if squad_foot is not None:
-        foot = np.asarray(squad_foot, dtype=np.float64)
-        if np.all(np.abs(start - foot) <= SQUAD_EXCLUDE_HALF):
-            # 在矩形内网格搜索离中心最近且起点避开小队排除盒的平移位置
-            best = None
-            for ox in range(-480, 500, 40):
-                for oy in range(-320, 340, 40):
-                    s_cand = start + np.array([ox, oy], dtype=np.float64)
-                    e_cand = end + np.array([ox, oy], dtype=np.float64)
-                    if not (l <= s_cand[0] <= r and t <= s_cand[1] <= b and l <= e_cand[0] <= r and t <= e_cand[1] <= b):
-                        continue
-                    if np.all(np.abs(s_cand - foot) <= SQUAD_EXCLUDE_HALF):
-                        continue
-                    cost = ox * ox + oy * oy
-                    if best is None or cost < best[0]:
-                        best = (cost, s_cand, e_cand)
-            if best is not None:
-                start, end = best[1], best[2]
+    avoid = [np.asarray(point, dtype=np.float64) for point in avoid_points]
+
+    def start_blocked(point):
+        if squad_foot is not None and np.all(
+            np.abs(point - np.asarray(squad_foot, dtype=np.float64)) <= SQUAD_EXCLUDE_HALF
+        ):
+            return True
+        return any(float(np.linalg.norm(point - ex_point)) <= EX_ICON_SCREEN_RADIUS_PX for ex_point in avoid)
+
+    if start_blocked(start):
+        # 在矩形内网格搜索离中心最近且起点避开小队排除盒与 EX 图标的平移位置
+        best = None
+        for ox in range(-480, 500, 40):
+            for oy in range(-320, 340, 40):
+                s_cand = start + np.array([ox, oy], dtype=np.float64)
+                e_cand = end + np.array([ox, oy], dtype=np.float64)
+                if not (l <= s_cand[0] <= r and t <= s_cand[1] <= b and l <= e_cand[0] <= r and t <= e_cand[1] <= b):
+                    continue
+                if start_blocked(s_cand):
+                    continue
+                cost = ox * ox + oy * oy
+                if best is None or cost < best[0]:
+                    best = (cost, s_cand, e_cand)
+        if best is not None:
+            start, end = best[1], best[2]
 
     return (int(round(start[0])), int(round(start[1]))), (int(round(end[0])), int(round(end[1])))
 
@@ -112,6 +134,7 @@ class CameraPan:
         desired_target_xyz: Sequence[float],
         squad_foot: Optional[Sequence[float]] = None,
         lateral_offset_px: float = 0.0,
+        avoid_screen_points: Sequence[Sequence[float]] = (),
     ) -> Tuple[Tuple[int, int], Tuple[int, int], np.ndarray]:
         """计算把主镜头中心移向 desired_target_xyz 所需的客户区安全拖屏起止点。
 
@@ -127,6 +150,7 @@ class CameraPan:
             drag_px,
             squad_foot=squad_foot,
             lateral_offset_px=lateral_offset_px,
+            avoid_points=avoid_screen_points,
         )
         actual_drag = np.array([p2[0] - p1[0], p2[1] - p1[1]], dtype=np.float64)
         expected_dcam = np.linalg.solve(j_mat, actual_drag * self.pan_gain)

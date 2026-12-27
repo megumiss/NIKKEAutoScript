@@ -11,7 +11,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from module.campaign.navigation.camera_pan import _choose_pan_endpoints
+from module.campaign.navigation.camera_pan import _choose_pan_endpoints, project_world_to_screen
 from module.campaign.vision.camera import ARROW_GROUND_OFFSET_PX
 from module.campaign.vision.frame import (
     CLIENT_H,
@@ -225,10 +225,20 @@ def _recenter_camera_to_squad(
             np.hypot(float(target_xyz[0]) - cur_cam_xz[0], float(target_xyz[2]) - cur_cam_xz[1])
         ) > RECENTER_TARGET_TOL
         lateral = RECENTER_LATERAL_OFFSETS[offset_idx]
+        state = getattr(session, 'state', None)
+        ex_screen_points = (
+            project_world_to_screen(session.observer, cur_pose, state.alive_ex_positions())
+            if state is not None
+            else ()
+        )
 
         if use_target:
             p1, p2, exp_dcam = pan.compute_scene_drag(
-                cur_pose, target_xyz, squad_foot=squad_foot, lateral_offset_px=lateral
+                cur_pose,
+                target_xyz,
+                squad_foot=squad_foot,
+                lateral_offset_px=lateral,
+                avoid_screen_points=ex_screen_points,
             )
             expected_root = (
                 float(cur_root[0] + exp_dcam[0]),
@@ -242,7 +252,12 @@ def _recenter_camera_to_squad(
                 [CLIENT_W * 0.5 - arrow_uv[0], CLIENT_H * 0.5 - arrow_uv[1]],
                 dtype=np.float64,
             ) / max(float(pan.pan_gain), 0.25)
-            p1, p2 = _choose_pan_endpoints(drag_px, squad_foot=squad_foot, lateral_offset_px=lateral)
+            p1, p2 = _choose_pan_endpoints(
+                drag_px,
+                squad_foot=squad_foot,
+                lateral_offset_px=lateral,
+                avoid_points=ex_screen_points,
+            )
             expected_root = None
             expected_cam_xz = None
             hint_desc = f'主场景小队箭头 ({arrow_uv[0]:.0f}, {arrow_uv[1]:.0f})'
