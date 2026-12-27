@@ -65,6 +65,23 @@ AUTO_ORANGE_RATIO = .5
 AUTO_NEUTRAL_RATIO = .9
 AUTO_HUD_ROI = (0, 0, 360, 180)
 AUTO_CONTROLS = ('shoot', 'burst')
+# 爆裂阶段六边形固定 ROI；彩色像素用于确认阶段存在，橙红色 III 阶段没有后续角色卡可点。
+BURST_STAGE_ROI = (1604, 386, 1648, 420)
+BURST_STAGE_MIN_COLOR_RATIO = .03
+BURST_STAGE_III_HUE_MAX = 18
+# 爆裂角色卡固定 ROI 与点击中心；底边和右边用于确认黑色矩形边框，卡内中央纯白倒计时数字用于排除冷却中角色。
+BURST_CARD_BORDER_DARK_RATIO = .65
+BURST_CD_CENTER_Y = (22, 68)
+BURST_CD_CENTER_X = (18, 84)
+BURST_CD_WHITE_MIN = 220
+BURST_CD_DIGIT_HEIGHT = (22, 30)
+BURST_CD_DIGIT_WIDTH = (6, 20)
+BURST_CD_DIGIT_MIN_AREA = 100
+BURST_CARD_SLOTS = (
+    ((1646, 427, 1747, 517), (1696., 472.)),
+    ((1646, 518, 1747, 608), (1696., 564.)),
+    ((1646, 609, 1747, 700), (1696., 655.)),
+)
 
 
 # 四个固定位置模板的裁剪搜索 ROI（1776×999 客户区像素，四周保留充足边距防 UI 微漂移）
@@ -213,6 +230,68 @@ def auto_control(image, template):
 def auto_controls(image):
     """分别读取自动射击准星和自动爆发 AUTO，不把两个独立开关当成同一个按钮。"""
     return dict(shoot=auto_control(image, AUTO_SHOOT_TPL), burst=auto_control(image, AUTO_TPL))
+
+
+def _burst_card_on_cooldown(roi):
+    """判断单个爆裂角色卡 ROI 是否处于冷却倒计时状态。
+
+    冷却中的角色卡会在卡片中央渲染纯白数字倒计时（约 26px 高，不贴近上下边缘）；
+    检测到此类独立纯白数字连通域即视为冷却未就绪，避免重复点击无法释放的卡槽。
+    """
+    y1, y2 = BURST_CD_CENTER_Y
+    x1, x2 = BURST_CD_CENTER_X
+    center = roi[y1:y2, x1:x2]
+    white = (
+        (center[:, :, 0] >= BURST_CD_WHITE_MIN)
+        & (center[:, :, 1] >= BURST_CD_WHITE_MIN)
+        & (center[:, :, 2] >= BURST_CD_WHITE_MIN)
+    ).astype(np.uint8)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(white)
+    height_limit = center.shape[0] - 3
+    for index in range(1, count):
+        _, y, width, height, area = (int(value) for value in stats[index])
+        if area < BURST_CD_DIGIT_MIN_AREA:
+            continue
+        if not (BURST_CD_DIGIT_HEIGHT[0] <= height <= BURST_CD_DIGIT_HEIGHT[1]):
+            continue
+        if not (BURST_CD_DIGIT_WIDTH[0] <= width <= BURST_CD_DIGIT_WIDTH[1]):
+            continue
+        if y < 3 or (y + height) > height_limit:
+            continue
+        return True
+    return False
+
+
+def ready_burst_points(image):
+    """直接检查三个角色卡 ROI，按从上到下顺序返回可用爆裂角色中心。
+
+    输入必须为 1776×999 BGR 客户区。先通过阶段六边形的彩色像素确认当前处于爆裂阶段，
+    橙红色 III 阶段没有后续爆裂可点，直接返回空列表；I/II 阶段再要求角色卡底边和右边
+    至少 65% 为灰度低于 70 的暗像素，且卡片中央未出现冷却倒计时数字。
+    """
+    if image is None or image.shape != CLIENT_SHAPE:
+        return []
+    x1, y1, x2, y2 = BURST_STAGE_ROI
+    stage_hsv = cv2.cvtColor(image[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+    colored = (stage_hsv[:, :, 1] > 40) & (stage_hsv[:, :, 2] >= 180)
+    if float(colored.mean()) < BURST_STAGE_MIN_COLOR_RATIO:
+        return []
+    if float(np.median(stage_hsv[:, :, 0][colored])) <= BURST_STAGE_III_HUE_MAX:
+        return []
+    points = []
+    for (x1, y1, x2, y2), point in BURST_CARD_SLOTS:
+        roi = image[y1:y2, x1:x2]
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        bottom = gray[-5:, 5:-5]
+        right = gray[5:-5, -5:]
+        if float((bottom < 70).mean()) < BURST_CARD_BORDER_DARK_RATIO:
+            continue
+        if float((right < 70).mean()) < BURST_CARD_BORDER_DARK_RATIO:
+            continue
+        if _burst_card_on_cooldown(roi):
+            continue
+        points.append(point)
+    return points
 
 
 def ex_stage(image):

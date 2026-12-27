@@ -761,9 +761,14 @@ class CampaignSceneController:
         state = battle.battle_state(field)
         kind = state['state']
         if kind in ('entry', 'battle', 'victory', 'continue', 'defeat'):
-            if kind == 'entry' and (self.returning_home or battle.ex_stage(field)):
+            skip_ex = kind == 'entry' and battle.ex_stage(field) and not getattr(
+                self.session.owner, 'clear_side_stages', False
+            )
+            if kind == 'entry' and (self.returning_home or skip_ex):
+                self.session.in_ex_battle = False
                 self.tap(ENTRY_CLOSE_POINT, '异常恢复关闭战斗准备' if self.returning_home else '启动 EX 弹窗关闭')
             elif kind == 'defeat':
+                self.session.in_ex_battle = False
                 self.tap(DEFEAT_BACK_POINT, '启动战败返回')
             else:
                 self.session.battle_step(close_entry=self.returning_home, field=field, state=state)

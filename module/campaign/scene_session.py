@@ -29,6 +29,7 @@ RED_CIRCLE_HOLD_SECONDS = 1.
 ENTRY_TAP_INTERVAL = 2.
 SETTLE_TAP_INTERVAL = 1.
 AUTO_TAP_INTERVAL = 5.
+BURST_TAP_INTERVAL = 0.5
 # 自动射击与爆发各自连续这么多帧可靠关闭才点，同一场每个开关最多点一次。实机里 AUTO 按钮
 # 叠在场景上、HUD 会淡出或整体挪动，单帧判据偶尔会把开着的读成关着；照单帧就点，那一下正好
 # 把自动射击关掉（开与关是同一个按钮），战斗会被拖长甚至打输。
@@ -79,7 +80,7 @@ class CampaignBattleActions:
 
         优先级与点法照仓库里已经跑熟的战斗循环（module/daemon/semi_combat.py、module/event/challenge.py）：
         准备弹窗（关掉／快速战斗／进入战斗）、结算及升级附加页（点继续）、剧情（点 SKIP）、
-        战斗中（优先处理红圈，没有红圈且 AUTO 关着才点 AUTO）；
+        战斗中（EX 关优先点击已充能爆裂，其次处理红圈，没有红圈且 AUTO 关着才点 AUTO）；
         每一拍只点一个按钮，认不出画面就什么都不点——加载与过场本来就没有按钮，硬猜只会点错。
         close_entry 用于战败返回之后：再看到准备弹窗只能关掉，不能又进一次战斗。
         调用方已获取当前帧与 battle_state 时可直接透传 field 与 state，避免同帧重复截图与二次匹配。
@@ -102,23 +103,39 @@ class CampaignBattleActions:
             # 剧情或加载不能证明新一场战斗开始，不能恢复 AUTO 切换额度。
             self.auto_taps = {key: 0 for key in battle.AUTO_CONTROLS}
             self.auto_skip_logged.clear()
+        if kind in ('victory', 'continue', 'field'):
+            self.in_ex_battle = False
         if kind == 'entry':
-            if battle.ex_stage(field):
+            is_ex = battle.ex_stage(field)
+            clear_side_stages = getattr(
+                getattr(self, 'state', None),
+                'clear_side_stages',
+                getattr(getattr(self, 'owner', None), 'clear_side_stages', False),
+            )
+            if is_ex and not clear_side_stages:
+                self.in_ex_battle = False
                 self.popup(field)
                 return state
             if close_entry:
+                self.in_ex_battle = False
                 if self.tap(ENTRY_CLOSE_POINT, SETTLE_TAP_INTERVAL):
                     logger.info(f"战斗弹窗再次出现（弹窗按钮命中度 {battle.score_text(scores, 'entry')}，"
                                 f"按钮橙色占比 {quick}）：已点击关闭，等待返回野外。")
             elif state['quick']:
+                self.in_ex_battle = False
                 if self.tap(QUICK_BATTLE_POINT, ENTRY_TAP_INTERVAL):
                     logger.info(f"快速战斗可用：已点击快速战斗（弹窗按钮命中度 {battle.score_text(scores, 'entry')}，"
                                 f"按钮橙色占比 {quick}）。")
-            elif self.tap(ENTER_BATTLE_POINT, ENTRY_TAP_INTERVAL):
-                logger.info(f"快速战斗不可用：已点击进入战斗（弹窗按钮命中度 {battle.score_text(scores, 'entry')}，"
-                            f"按钮橙色占比 {quick}）。")
+            else:
+                self.in_ex_battle = is_ex
+                if self.tap(ENTER_BATTLE_POINT, ENTRY_TAP_INTERVAL):
+                    logger.info(f"快速战斗不可用：已点击进入战斗（弹窗按钮命中度 {battle.score_text(scores, 'entry')}，"
+                                f"按钮橙色占比 {quick}）。")
         elif kind == 'battle':
-            if self.handle_red_circles(field):
+            if getattr(self, 'in_ex_battle', False) and self.handle_auto_burst(field):
+                self.auto_off_frames = {key: 0 for key in battle.AUTO_CONTROLS}
+                self.auto_last_points.clear()
+            elif self.handle_red_circles(field):
                 self.auto_off_frames = {key: 0 for key in battle.AUTO_CONTROLS}
                 self.auto_last_points.clear()
             else:
@@ -138,6 +155,21 @@ class CampaignBattleActions:
                 logger.info(f"战斗结算：{label(BATTLE_STATES, kind)}，已点击 END_FIGHTING 提示"
                             f"（命中度 {battle.score_text(scores, 'continue')}，客户区落点 {points_text(point)}）。")
         return state
+
+    def handle_auto_burst(self, field):
+        """直接点击当前最上方的爆裂角色卡，同一位置 0.5 秒内不重复点击。
+
+        每拍最多点击一张角色卡；返回是否实际发送了点击，供战斗拍保证爆裂、红圈与 AUTO
+        切换不会同时操作。角色卡是否可用完全由当帧 ROI 判定，不累计跨帧状态。
+        """
+        points = battle.ready_burst_points(field)
+        if not points:
+            return False
+        point = points[0]
+        if not self.tap(point, BURST_TAP_INTERVAL):
+            return False
+        logger.info(f'检测到可点击爆裂角色卡，已点击 {point}。')
+        return True
 
     def handle_auto(self, state):
         """分别开启自动射击与爆发，只点击连续两帧可靠关闭且落点稳定的当前按钮中心。
@@ -234,6 +266,7 @@ class CampaignBaseSession(CampaignBattleActions):
         self.auto_off_frames = {key: 0 for key in battle.AUTO_CONTROLS}
         self.auto_skip_logged = set()
         self.auto_last_points = {}
+        self.in_ex_battle = False
         self._stuck_clear_at = time.monotonic() + STUCK_REFRESH_SECONDS
 
     def check_stop(self):

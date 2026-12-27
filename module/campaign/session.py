@@ -747,6 +747,7 @@ class CampaignSession(CampaignBaseSession):
         self.auto_off_frames = {key: 0 for key in battle.AUTO_CONTROLS}
         self.auto_skip_logged.clear()
         self.auto_last_points.clear()
+        self.in_ex_battle = False
         defeats = 0
         deadline = time.monotonic() + BATTLE_TIMEOUT_SECONDS
         seen_combat = False
@@ -785,6 +786,7 @@ class CampaignSession(CampaignBaseSession):
                     seen_settlement = False
                     logger.warning(f'战斗失败（第 {defeats}/{max_retries} 次）。')
                     if defeats > max_retries:
+                        self.in_ex_battle = False
                         self.click_client(*DEFEAT_BACK_POINT)
                         self.pause(SETTLE_TAP_INTERVAL)
                         return 'defeat'
