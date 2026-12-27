@@ -8,7 +8,7 @@ import LinkifiedText from '../components/LinkifiedText.vue'
 import LiveLog from '../components/LiveLog.vue'
 import CampaignCollectiblePanel from '../components/CampaignCollectiblePanel.vue'
 import CampaignPanel from '../components/CampaignPanel.vue'
-import CampaignSettingsGroup from '../components/CampaignSettingsGroup.vue'
+import CampaignResourceBanner from '../components/CampaignResourceBanner.vue'
 import CampaignNotice from '../components/CampaignNotice.vue'
 import FieldItemTable from '../components/config/FieldItemTable.vue'
 import FieldNotify from '../components/config/FieldNotify.vue'
@@ -44,8 +44,7 @@ const selectedInstance = computed(() => instancesStore.instances.find(item => it
 const isStory = computed(() => selectedPage.value === 'tool' && selectedTask.value === 'AutoMainStory')
 const isCollectible = computed(() => selectedPage.value === 'tool' && selectedTask.value === 'AutoMainCollectible')
 const isCampaign = computed(() => isStory.value || isCollectible.value)
-const configGroups = computed(() => (taskSchema.value?.groups || [])
-  .filter((group: any) => !isCampaign.value || group.key !== 'CampaignSettings'))
+const configGroups = computed(() => taskSchema.value?.groups || [])
 const { blaLoginBusy } = storeToRefs(useBlaLoginStore())
 const { startBlaLogin } = useBlaLoginStore()
 const { bindBusy } = storeToRefs(useBlaBindBotStore())
@@ -85,9 +84,7 @@ watch(selectedTask, task => { if (task === 'PCClient') loadClientProfiles() }, {
           <div class="group-body special-empty" style="padding:16px 22px">{{ selectedPage === 'tool' ? t('请从列表选择工具') : t('请从任务列表选择任务') }}</div>
         </article>
         <CampaignNotice v-if="isCampaign" />
-        <CampaignSettingsGroup v-if="isCampaign" />
-        <CampaignCollectiblePanel v-if="isCollectible" :name="workspace.selectedName" />
-        <CampaignPanel v-if="isStory" :name="workspace.selectedName" />
+        <CampaignResourceBanner v-if="isCampaign" />
         <div class="cfg-groups">
           <article v-for="group in configGroups" :id="groupId(group)" :key="group.key" class="card group-card" :class="{ collapsed: collapsed[group.key] }">
             <button class="group-head" @click="collapsed[group.key] = !collapsed[group.key]">
@@ -171,11 +168,12 @@ watch(selectedTask, task => { if (task === 'PCClient') loadClientProfiles() }, {
         <article v-if="selectedTask && schemaReady && !taskSchema" class="card group-card">
           <div class="group-body special-empty" style="padding:16px 22px">{{ t('未知任务') }}: {{ selectedTask }}</div>
         </article>
+        <CampaignCollectiblePanel v-if="isCollectible" :name="workspace.selectedName" />
+        <CampaignPanel v-if="isStory" :name="workspace.selectedName" />
         <LiveLog v-if="selectedPage === 'tool'" class="tool-log" />
       </div>
       <aside class="card anchor-nav">
         <div class="side-label">{{ t('本页分组') }}</div>
-        <button v-if="isCampaign" class="anchor-nav-item" :class="{ active: activeGroup === 'CampaignSettings' }" @click="jumpToGroup({ key: 'CampaignSettings' })">{{ t('推图设置') }}</button>
         <button v-for="group in configGroups" :key="group.key" class="anchor-nav-item" :class="{ active: activeGroup === group.key }" @click="jumpToGroup(group)">{{ group.name }}</button>
       </aside>
     </div>
