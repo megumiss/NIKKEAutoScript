@@ -14,6 +14,7 @@ from module.campaign.navigation.interact import (
     collect_item,
     engage_enemy,
     finish_battle_takeover,
+    inspect_portal,
     scout_target,
 )
 from module.campaign.navigation.navigator import Navigator
@@ -864,6 +865,8 @@ class CampaignSession(CampaignBaseSession):
                 obs = activate_trigger(self, self.navigator, action, obs)
             elif action.kind == 'collectible':
                 obs = collect_item(self, self.navigator, action, obs)
+            elif action.kind == 'inspect':
+                obs = inspect_portal(self, self.navigator, action, obs)
             elif action.kind == 'scout':
                 obs = scout_target(self, action, obs)
             elif action.kind == 'advance' and action.path is not None:

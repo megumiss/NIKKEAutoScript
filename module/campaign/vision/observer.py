@@ -31,6 +31,7 @@ from module.campaign.vision.frame import (
 from module.campaign.vision.localizer import LocalizationResult, MinimapLocalizer
 from module.campaign.world.catalog import DEFAULT_CAMPAIGN_DATA_ROOT, load_chapter_world
 from module.campaign.world.schema import ChapterWorld, StageNode
+from module.logger import logger
 
 # 小地图射线求交与已知 StageSpawner 关联的最大三维误差（世界单位）
 STAGE_MATCH_MAX_DIST = 5.0
@@ -688,4 +689,10 @@ class CampaignObserver:
             else:
                 role = 'unknown'
             results.append(ObservedPortal(portal.id, portal.game_object, (round(det.cx, 1), round(det.cy, 1)), det.confidence, role))
+        if results:
+            detail = '，'.join(
+                f'{p.game_object}[{p.portal_id[:8]}]={p.role}({p.confidence:.2f})'
+                for p in results
+            )
+            logger.info(f'主场景电梯 ONNX 观测：{detail}')
         return results
