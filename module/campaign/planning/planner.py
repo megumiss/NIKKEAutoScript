@@ -10,6 +10,9 @@
 
 收集品模式（collectible）：
 优先规划可达且未收集的 ItemSpawner；遇门或未通电电梯阻断同样自动先踩绑定机关。
+
+推图模式（story）把 EX 并入既有观测、侦察与战斗规划，Boss 放行条件保持原逻辑。
+补漏模式（cleanup）只处理 EX 与普通小怪，Boss 视为已完成。
 """
 
 from dataclasses import dataclass
@@ -599,7 +602,9 @@ class GoalPlanner:
         boss_ok = self.state.boss_ready()
         candidates = [
             st for st in alive
-            if st.category_name in ('normal', 'scenario') or (st.is_boss and boss_ok)
+            if st.category_name in ('normal', 'scenario')
+            or (self.state.clear_side_stages and st.is_ex)
+            or (st.is_boss and boss_ok)
         ]
 
         route = self.world.route
@@ -618,11 +623,16 @@ class GoalPlanner:
             if idx not in reach_idx:
                 blocked.append(st)
                 continue
-            path = self._route(squad_xyz, st.pos, simplify=False)
+            path = self._route(
+                squad_xyz,
+                st.pos,
+                avoid_ex=not (self.state.clear_side_stages and st.is_ex),
+                simplify=False,
+            )
             if path is not None:
                 # 仅对未拉直距离接近极近门槛的候选做精确拉直，保证 near_bucket 判定严格一致
                 if path.distance <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0:
-                    path = self._simplify_route(path)
+                    path = self._simplify_route(path, avoid_ex=not (self.state.clear_side_stages and st.is_ex))
                 zone = route.stage_zone.get(st.stage_id, 0) if route is not None else 0
                 order = route.stage_order.get(st.stage_id, 10**6 + st.stage_id) if route is not None else st.stage_id
                 prio = 0 if st.stage_type_name == 'main' else 1
@@ -653,7 +663,11 @@ class GoalPlanner:
             if trig_action is not None:
                 return trig_action
             # 仅对最终选中的执行目标执行原地路径拉直，不重复跑 A*
-            final_path = path if best_dist <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0 else self._simplify_route(path)
+            final_path = (
+                path
+                if best_dist <= NEARBY_ENEMY_OVERRIDE_DIST + 4.0
+                else self._simplify_route(path, avoid_ex=not (self.state.clear_side_stages and st.is_ex))
+            )
             return PlannedAction(
                 kind='enemy',
                 target_id=str(st.stage_id),
@@ -715,7 +729,12 @@ class GoalPlanner:
                     reason='scout_recheck_spawned_stage' if recheck_triggered else 'scout_unobserved_stage',
                     stage_id=scout.stage_id,
                 )
-            path = self._route(squad_xyz, scout.world_xyz)
+            scout_stage = self.world.stage_by_id.get(scout.stage_id)
+            path = self._route(
+                squad_xyz,
+                scout.world_xyz,
+                avoid_ex=not (self.state.clear_side_stages and scout_stage is not None and scout_stage.is_ex),
+            )
             if path is not None:
                 return PlannedAction(
                     kind='advance',

@@ -4094,6 +4094,14 @@
       "DebugMode": {
         "type": "checkbox",
         "value": false
+      },
+      "Mode": {
+        "type": "select",
+        "value": "story",
+        "option": [
+          "story",
+          "cleanup"
+        ]
       }
     },
     "Storage": {
@@ -4106,7 +4114,7 @@
     }
   },
   "AutoMainCollectible": {
-    "CampaignSettings": {
+    "CampaignCollectibleSettings": {
       "DebugMode": {
         "type": "checkbox",
         "value": false

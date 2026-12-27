@@ -233,7 +233,7 @@ Tool:
     AutoMainStory:
       - CampaignSettings
     AutoMainCollectible:
-      - CampaignSettings
+      - CampaignCollectibleSettings
     AutoTower:
       - AutoTower
     SemiCombat:

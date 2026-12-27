@@ -51,7 +51,7 @@ class CampaignInput:
     def __getattr__(self, name):
         """仅包装产生输入的方法；mouse_up 直通，保证取消后仍能释放已按下鼠标。"""
         value = getattr(self.handler, name)
-        if name not in ('mouse_click', 'mouse_swipe', 'mouse_down', 'mouse_move', 'press_mouse_click'):
+        if name not in ('mouse_click', 'mouse_swipe', 'mouse_down', 'mouse_move', 'mouse_scroll', 'press_mouse_click'):
             return value
 
         def send(*args, **kwargs):
@@ -252,7 +252,13 @@ class CampaignBaseSession(CampaignBattleActions):
 
     def __init__(self, owner, trace_root: Path, trace_meta: dict):
         self.owner = owner
-        self.debug_mode = getattr(owner.config, 'CampaignSettings_DebugMode', False)
+        command = str(getattr(getattr(owner.config, 'task', None), 'command', '') or '')
+        debug_key = (
+            'CampaignCollectibleSettings_DebugMode'
+            if command in ('AutoMainCollectible', 'auto_main_collectible')
+            else 'CampaignSettings_DebugMode'
+        )
+        self.debug_mode = getattr(owner.config, debug_key, False)
         self.trace = CampaignTrace(trace_root, trace_meta)
         self.win = CampaignWindow(owner)
         self.win.trace = self.trace
@@ -313,6 +319,33 @@ class CampaignBaseSession(CampaignBattleActions):
         else:
             self.before_input()
             self.owner.device.click_xy(int(round(px)), int(round(py)))
+
+    def scroll_client(self, point, count: int, direction: int):
+        """把鼠标移到客户区指定位置并滚动滚轮，输入校验与留档沿用 CampaignInput。
+
+        direction 与桌面输入层一致：正数向上滚动查看更小章节，负数向下滚动查看更大章节。
+        count 必须为正整数，坐标限定在 1776×999 客户区内。
+        """
+        x, y = float(point[0]), float(point[1])
+        self._validate_client_point(x, y)
+        count = int(count)
+        if count <= 0 or direction not in (-1, 1):
+            raise ValueError('滚轮次数必须为正整数，方向只能为 -1 或 1。')
+        if self.handler is not None:
+            origin = self.win.origin or self.win.client_origin()
+            if origin is None:
+                self.before_input()
+                origin = self.win.origin
+            screen_point = (int(round(origin[0] + x)), int(round(origin[1] + y)))
+            self.handler.mouse_move(*screen_point)
+            self.handler.mouse_scroll(count, direction=direction)
+            return
+        self.before_input()
+        origin = self.win.origin or self.win.client_origin()
+        if origin is None:
+            raise WindowChanged('滚轮操作需要有效游戏窗口原点。')
+        self.owner.device.mouse_move(int(round(origin[0] + x)), int(round(origin[1] + y)))
+        self.owner.device.mouse_scroll(count, direction=direction)
 
     def drag_client(self, p1, p2, speed: float = 1.2):
         """发送客户区拖拽；经由 CampaignInput 统一完成窗口校验与操作留档。"""

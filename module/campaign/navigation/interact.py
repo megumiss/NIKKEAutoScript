@@ -74,7 +74,11 @@ def _resolve_cleared_stage(
     nearest_pending = None
     nearest_any = None
     for st in world.stages:
-        if not (st.is_combat or (st.is_scenario and st.stage_type_name == 'main')):
+        if not (
+            st.is_combat
+            or (state.clear_side_stages and st.is_ex)
+            or (st.is_scenario and st.stage_type_name == 'main')
+        ):
             continue
         rec = state.stages.get(st.stage_id)
         if rec is None or rec.status == 'dormant':
@@ -313,7 +317,7 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
     # 踩机关途中若撞到拦路小怪触发战斗，先正常打完；若误触 EX 准备弹窗则直接关闭、计入失败次数防止死循环
     cur_field = session.capture_field()
     if outcome.status == 'triggered_battle' or session.battle_popup_visible(cur_field):
-        if battle.ex_stage(cur_field):
+        if battle.ex_stage(cur_field) and not session.state.clear_side_stages:
             session.popup(cur_field)
             session.pause(0.6)
             session.state.mark_trigger_failed(action.target_id)
@@ -360,7 +364,7 @@ def activate_trigger(session, navigator: Navigator, action: PlannedAction, obs: 
             )
             if wait_state == 'triggered_battle':
                 retry_field = session.capture_field()
-                if battle.ex_stage(retry_field):
+                if battle.ex_stage(retry_field) and not session.state.clear_side_stages:
                     session.popup(retry_field)
                     session.pause(0.6)
                     session.state.mark_trigger_failed(action.target_id)

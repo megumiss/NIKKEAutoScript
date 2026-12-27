@@ -250,6 +250,10 @@ class GeneratedConfig:
 
     # Group `CampaignSettings`
     CampaignSettings_DebugMode = False
+    CampaignSettings_Mode = 'story'  # story, cleanup
+
+    # Group `CampaignCollectibleSettings`
+    CampaignCollectibleSettings_DebugMode = False
 
     # Group `AutoTower`
     AutoTower_Enable = True

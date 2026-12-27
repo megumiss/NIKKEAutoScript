@@ -104,9 +104,10 @@ COLLECTIBLE_PORTAL_ROLE_CONFIRM_CONF = 0.75
 class WorldState:
     """单章单难度的跨帧动态事实记忆。"""
 
-    def __init__(self, world: ChapterWorld, purpose: str = 'story'):
+    def __init__(self, world: ChapterWorld, purpose: str = 'story', clear_side_stages: bool = False):
         self.world = world
-        self.purpose = purpose  # 'story' | 'collectible'
+        self.purpose = purpose  # 'story' | 'collectible' | 'cleanup'
+        self.clear_side_stages = bool(clear_side_stages or purpose == 'cleanup')
         self.chapter = world.chapter
         self.difficulty = world.difficulty
         self.tick = 0
@@ -147,8 +148,14 @@ class WorldState:
         self.stages: Dict[int, StageRecord] = {
             st.stage_id: StageRecord(
                 stage_id=st.stage_id,
-                # 收集品模式通常在已推进/已通关章节运行，后波刷出的 EX 大概率已在场上，保守标 unknown 提前防护
-                status='unknown' if (st.awake_load or (purpose == 'collectible' and st.is_ex)) else 'dormant',
+                # 已通关章节补漏时后波关卡可能已在场上，全部标为待观测；收集品模式至少提前防护 EX
+                status=(
+                    'empty'
+                    if purpose == 'cleanup' and st.is_boss
+                    else 'unknown'
+                    if st.awake_load or purpose == 'cleanup' or (purpose == 'collectible' and st.is_ex)
+                    else 'dormant'
+                ),
             )
             for st in world.stages
         }
@@ -773,13 +780,19 @@ class WorldState:
         ]
 
     def alive_combat_stages(self) -> List[StageNode]:
-        """返回当前已确认存活、未超失败上限的普通敌、Boss 及主线剧情交互点。"""
+        """返回当前已确认存活的可处理关卡；启用补漏时包含 EX，否则维持 EX 规避。"""
         out: List[StageNode] = []
         for st in self.world.stages:
             rec = self.stages[st.stage_id]
             if rec.status != 'alive' or rec.failures >= MAX_TARGET_FAILURES:
                 continue
-            if st.is_combat or (st.is_scenario and st.stage_type_name == 'main'):
+            if self.purpose == 'cleanup' and st.is_boss:
+                continue
+            if (
+                st.is_combat
+                or (self.clear_side_stages and st.is_ex)
+                or (st.is_scenario and st.stage_type_name == 'main')
+            ):
                 out.append(st)
         return out
 
@@ -841,10 +854,16 @@ class WorldState:
         return not any(st.category_name in ('normal', 'scenario') for st in self.alive_combat_stages())
 
     def unobserved_combat_stages(self) -> List[StageNode]:
-        """返回预期已刷出但尚未观测的战斗与主线剧情关卡（跳过尚未唤醒的 dormant）。"""
+        """返回预期已刷出但尚未观测的目标；补漏模式包含 EX 与全部支线小怪。"""
         out = []
         for st in self.world.stages:
-            if not (st.is_combat or (st.is_scenario and st.stage_type_name == 'main')):
+            if self.purpose == 'cleanup' and st.is_boss:
+                continue
+            if not (
+                st.is_combat
+                or (self.clear_side_stages and st.is_ex)
+                or (st.is_scenario and st.stage_type_name == 'main')
+            ):
                 continue
             rec = self.stages[st.stage_id]
             if rec.status == 'unknown' and rec.failures < MAX_TARGET_FAILURES:
@@ -856,7 +875,10 @@ class WorldState:
         """防提前 done 兜底：在关底 Boss 未确认清空前，按顺序重开未复核的 dormant/empty 主线关。
 
         每个关卡最多触发一次兜底复核（由 rechecked_empty 标记保证不死循环）。
+        补漏以主线 Boss 已清为前提，不重开 Boss 或围绕 Boss 状态推回主线关卡。
         """
+        if self.purpose == 'cleanup':
+            return []
         bosses = [st for st in self.world.stages if st.is_boss]
         if bosses and all(self.stages[b.stage_id].status == 'cleared' for b in bosses):
             return []

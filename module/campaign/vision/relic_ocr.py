@@ -38,13 +38,34 @@ MIN_ORANGE_PIXELS = 12
 BLUE_ICON_LOW = (92, 110, 130)
 BLUE_ICON_HIGH = (122, 255, 255)
 MIN_BLUE_PIXELS = 10
+# 章节卡片下方红色菱形 EX 关卡进度图标 HSV 阈值（色相跨 0/180 边界）
+RED_ICON_LOW_1 = (0, 110, 120)
+RED_ICON_HIGH_1 = (12, 255, 255)
+RED_ICON_LOW_2 = (165, 110, 120)
+RED_ICON_HIGH_2 = (179, 255, 255)
+MIN_RED_PIXELS = 10
+# 章节卡片下方黄色支线关卡进度图标 HSV 阈值
+YELLOW_ICON_LOW = (14, 110, 120)
+YELLOW_ICON_HIGH = (32, 255, 255)
+MIN_YELLOW_PIXELS = 10
+COMPLETE_BAR_MIN_BLUE_RATIO = 0.25
 
 
-def _get_rec_model(reader):
-    """获取 Ocr 实例底层的 PaddleX 单行文字识别模型；不可用时返回 None 回退通用 ocr。"""
+def _get_recognizer(reader):
+    """获取单行文本识别调用器，兼容本地 NIKKEOcr、共享进程 SharedOcrClient 与侧车 RemoteOcr。
+
+    GUI 多进程模式下 `reader.paddleocr` 是代理对象，不暴露 `paddlex_pipeline` 属性，
+    但统一提供 `recognize(images)` 接口；优先调用该接口避免退化回整图 det+rec 截坏窄数字。
+    """
     paddleocr = getattr(reader, 'paddleocr', None)
+    recognize = getattr(paddleocr, 'recognize', None)
+    if callable(recognize):
+        return lambda img: list(recognize([img]) or ())
     pipe = getattr(paddleocr, 'paddlex_pipeline', None)
-    return getattr(pipe, 'text_rec_model', None)
+    rec_model = getattr(pipe, 'text_rec_model', None)
+    if rec_model is not None and callable(getattr(rec_model, 'predict', None)):
+        return lambda img: list(rec_model.predict(img) or ())
+    return None
 
 
 def _crop_after_orange_icon(strip_bgr: np.ndarray, max_width: int = 58) -> Optional[np.ndarray]:
@@ -115,15 +136,25 @@ def _parse_slash_pair(text: str, expected_total: Optional[int] = None) -> Option
     return None
 
 
-def _recognize_pair(crop_bgr: np.ndarray, reader, expected_total: Optional[int] = None) -> Optional[Tuple[int, int]]:
-    """对裁出的数字小图执行多尺度识别（优先直调 rec 模型），返回校验通过的 `(done, total)`。"""
-    rec_model = _get_rec_model(reader)
+def _recognize_pair_detail(
+    crop_bgr: np.ndarray,
+    reader,
+    expected_total: Optional[int] = None,
+) -> Tuple[Optional[Tuple[int, int]], bool]:
+    """对裁出的数字小图执行多尺度单行识别，返回 `((done, total) | None, is_strict)`。
+
+    `is_strict=True` 表示文本显式包含斜杠分隔且分母校验通过，调用方可据此在多候选预处理图间
+    优先采信严格匹配，避免宽松 fallback 提前短路后续清晰候选。
+    """
+    recognizer = _get_recognizer(reader)
     fallback: Optional[Tuple[int, int]] = None
 
-    for scale in (3.0, 2.5, 2.0):
-        up = cv2.resize(crop_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        if rec_model is not None:
-            res = list(rec_model.predict(up))
+    # NIKKE 卡片小字为窄体字体，等比放大下 `7` 的顶横容易压缩误读为 `1`（如 `7/7` -> `117`）；
+    # 优先使用 1.5x 横向拉伸展开字形，再回退等比缩放兼顾宽数字（如 `44/44`）。
+    for fx, fy in ((4.5, 3.0), (3.0, 3.0), (3.75, 2.5), (2.5, 2.5), (2.0, 2.0)):
+        up = cv2.resize(crop_bgr, None, fx=fx, fy=fy, interpolation=cv2.INTER_CUBIC)
+        if recognizer is not None:
+            res = recognizer(up)
             txt = str(res[0].get('rec_text', '')) if res else ''
         else:
             bg = tuple(int(v) for v in np.median(crop_bgr.reshape(-1, 3), axis=0))
@@ -138,11 +169,17 @@ def _recognize_pair(crop_bgr: np.ndarray, reader, expected_total: Optional[int] 
             done, total = int(strict.group(1)), int(strict.group(2))
             if total > 0 and 0 <= done <= total:
                 if expected_total is None or total == expected_total:
-                    return done, total
+                    return (done, total), True
         parsed = _parse_slash_pair(txt, expected_total=expected_total)
         if parsed is not None and fallback is None:
             fallback = parsed
-    return fallback
+    return fallback, False
+
+
+def _recognize_pair(crop_bgr: np.ndarray, reader, expected_total: Optional[int] = None) -> Optional[Tuple[int, int]]:
+    """对裁出的数字小图执行多尺度识别（优先直调单行 rec 模型），返回校验通过的 `(done, total)`。"""
+    pair, _ = _recognize_pair_detail(crop_bgr, reader, expected_total=expected_total)
+    return pair
 
 
 def read_minimap_relic_progress(
@@ -179,6 +216,28 @@ def read_top_right_quest_chapter(client_bgr: np.ndarray, reader) -> Optional[int
     return ch if 1 <= ch <= 99 else None
 
 
+def _card_has_complete_banner(client_bgr: np.ndarray, card_center: Sequence[float]) -> bool:
+    """检测章节卡片下方是否呈现全清蓝色 COMPLETE 横条。
+
+    全清卡片在标题下方 `(cy+22..cy+42, col_x±60)` 区域为高占比蓝色横条（实测蓝像素占比
+    0.51~0.59），未全清卡片该带为白/灰底收集品进度行（蓝像素占比 0.00）。直接按蓝色占比
+    判定可规避整页 OCR 偶发漏检或拼错 COMPLETE 的问题。
+    """
+    if client_bgr is None or client_bgr.shape != CLIENT_SHAPE:
+        return False
+    cx, cy = float(card_center[0]), float(card_center[1])
+    col_x = 734 if cx < 888.0 else 1041
+    y1 = max(CHAPTER_CARD_ROI[1], int(round(cy + 22)))
+    y2 = min(CHAPTER_CARD_ROI[3], int(round(cy + 42)))
+    x1 = max(CHAPTER_CARD_ROI[0], col_x - 60)
+    x2 = min(CHAPTER_CARD_ROI[2], col_x + 60)
+    if y2 - y1 < 10 or x2 - x1 < 60:
+        return False
+    hsv = cv2.cvtColor(client_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, BLUE_ICON_LOW, BLUE_ICON_HIGH)
+    return float(np.mean(mask > 0)) >= COMPLETE_BAR_MIN_BLUE_RATIO
+
+
 def read_card_main_stage_progress(
     client_bgr: np.ndarray,
     card_center: Sequence[float],
@@ -186,41 +245,118 @@ def read_card_main_stage_progress(
     expected_total: Optional[int] = None,
 ) -> Optional[Tuple[int, int]]:
     """在章节列表弹窗中读取指定章节卡片下方蓝菱形主线关卡进度 `(done, total)`。"""
+    return _read_card_row_icon_progress(
+        client_bgr,
+        card_center,
+        reader,
+        x_offset=(-62, 14),
+        max_width=48,
+        mask_fn=lambda hsv: cv2.inRange(hsv, BLUE_ICON_LOW, BLUE_ICON_HIGH),
+        min_pixels=MIN_BLUE_PIXELS,
+        expected_total=expected_total,
+    )
+
+
+def _read_card_row_icon_progress(
+    client_bgr: np.ndarray,
+    card_center: Sequence[float],
+    reader,
+    *,
+    x_offset: Tuple[int, int],
+    max_width: int,
+    mask_fn,
+    min_pixels: int,
+    expected_total: Optional[int] = None,
+) -> Optional[Tuple[int, int]]:
+    """按颜色掩码在章节卡片第二行定位图标并识别其右侧 `done/total` 进度。
+
+    在图标右缘额外跳过 2px 避免边缘抗锯齿像素粘连到首位数字（如 `7/7` 被误读成 `117`），
+    优先对带背景留白的小图识别，失败时回退原图与对比度拉伸图（兼容困难模式暗底浅字）。
+    """
     if client_bgr is None or client_bgr.shape != CLIENT_SHAPE or reader is None:
         return None
     cx, cy = float(card_center[0]), float(card_center[1])
     col_x = 734 if cx < 888.0 else 1041
     y1 = max(CHAPTER_CARD_ROI[1], int(round(cy + 43)))
     y2 = min(CHAPTER_CARD_ROI[3], int(round(cy + 67)))
-    x1 = max(CHAPTER_CARD_ROI[0], col_x - 62)
-    x2 = min(CHAPTER_CARD_ROI[2], col_x + 14)
-    if y2 - y1 < 12 or x2 - x1 < 40:
+    x1 = max(CHAPTER_CARD_ROI[0], col_x + x_offset[0])
+    x2 = min(CHAPTER_CARD_ROI[2], col_x + x_offset[1])
+    if y2 - y1 < 12 or x2 - x1 < 30:
         return None
     roi = client_bgr[y1:y2, x1:x2]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, BLUE_ICON_LOW, BLUE_ICON_HIGH)
+    mask = mask_fn(hsv)
     oy, ox = np.where(mask > 0)
-    if len(ox) < MIN_BLUE_PIXELS:
+    if len(ox) < min_pixels:
         return None
-    rx1 = int(ox.max()) + 1
+    rx1 = int(ox.max()) + 2
     ry1 = max(0, int(oy.min()) - 2)
     ry2 = min(roi.shape[0], int(oy.max()) + 3)
-    rx2 = min(roi.shape[1], rx1 + 48)
-    if rx2 - rx1 < 10 or ry2 - ry1 < 6:
+    rx2 = min(roi.shape[1], rx1 + max_width)
+    if rx2 - rx1 < 8 or ry2 - ry1 < 6:
         return None
     sub = roi[ry1:ry2, rx1:rx2]
     gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
-    # 困难模式下方主线进度为深底浅灰字，普通模式为浅底深字；统一对比度拉伸供单行识别模型读取
     lo, hi = float(np.percentile(gray, 5)), float(np.percentile(gray, 95))
     if hi - lo >= 20.0:
         norm = np.clip((gray.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
         sub_enh = cv2.cvtColor(norm, cv2.COLOR_GRAY2BGR)
     else:
         sub_enh = sub
-    pair = _recognize_pair(sub, reader, expected_total=expected_total)
-    if pair is not None:
-        return pair
-    return _recognize_pair(sub_enh, reader, expected_total=expected_total)
+    bg = tuple(int(v) for v in np.median(sub.reshape(-1, 3), axis=0))
+    sub_pad = cv2.copyMakeBorder(sub, 3, 3, 3, 3, cv2.BORDER_CONSTANT, value=bg)
+    fallback: Optional[Tuple[int, int]] = None
+    for candidate in (sub_pad, sub, sub_enh):
+        pair, is_strict = _recognize_pair_detail(candidate, reader, expected_total=expected_total)
+        if pair is None:
+            continue
+        if is_strict:
+            return pair
+        if fallback is None:
+            fallback = pair
+    return fallback
+
+
+def read_card_ex_stage_progress(
+    client_bgr: np.ndarray,
+    card_center: Sequence[float],
+    reader,
+    expected_total: Optional[int] = None,
+) -> Optional[Tuple[int, int]]:
+    """在章节列表弹窗中读取指定章节卡片下方红菱形 EX 关卡进度 `(done, total)`。"""
+    return _read_card_row_icon_progress(
+        client_bgr,
+        card_center,
+        reader,
+        x_offset=(-25, 70),
+        max_width=26,
+        mask_fn=lambda hsv: cv2.bitwise_or(
+            cv2.inRange(hsv, RED_ICON_LOW_1, RED_ICON_HIGH_1),
+            cv2.inRange(hsv, RED_ICON_LOW_2, RED_ICON_HIGH_2),
+        ),
+        min_pixels=MIN_RED_PIXELS,
+        expected_total=expected_total,
+    )
+
+
+def read_card_sub_stage_progress(
+    client_bgr: np.ndarray,
+    card_center: Sequence[float],
+    reader,
+    expected_total: Optional[int] = None,
+) -> Optional[Tuple[int, int]]:
+    """在章节列表弹窗中读取指定章节卡片下方黄色支线关卡进度 `(done, total)`。"""
+    max_width = 26 if expected_total is not None and expected_total < 10 else 32
+    return _read_card_row_icon_progress(
+        client_bgr,
+        card_center,
+        reader,
+        x_offset=(15, 85),
+        max_width=max_width,
+        mask_fn=lambda hsv: cv2.inRange(hsv, YELLOW_ICON_LOW, YELLOW_ICON_HIGH),
+        min_pixels=MIN_YELLOW_PIXELS,
+        expected_total=expected_total,
+    )
 
 
 def read_card_relic_progress(
@@ -256,7 +392,8 @@ def scan_chapter_list_page(
 
     返回字典：
     - `difficulty`：当前选中的难度标签（`'normal'` | `'hard'`）；
-    - `cards`：`Dict[int, dict]`，每项含 `chapter`、`center`、`is_current`、`collected`、`total`、`expected_total`；
+    - `cards`：`Dict[int, dict]`，每项含 `chapter`、`center`、`is_current`、`is_complete`、`collected`、`total`、
+      `expected_total`；卡片显示蓝色 `COMPLETE` 横条且数据包提供有效总数时，收集品与关卡进度直接记为满额；
     - `locked_chapters`：当前页识别到的上锁章节号升序列表（用于界定已解锁上界）。
     弹窗未就绪或非普通/困难模式时返回 None。
     """
@@ -321,6 +458,8 @@ def scan_chapter_list_page(
             if region.shape[0] >= lock_tpl.shape[0] and region.shape[1] >= lock_tpl.shape[1]:
                 if float(cv2.matchTemplate(region, lock_tpl, cv2.TM_CCOEFF_NORMED).max()) >= lock_thr:
                     locked_chapters.add(cand_ch)
+        # 顺序解锁下，低章锁标记与更高已解锁卡同时出现只可能是 OCR 或模板误判。
+        locked_chapters = {ch for ch in locked_chapters if ch > max_unlocked}
 
     # 3. 逐张读取已解锁卡片的「正在执行作战」/主线徽章、收集品进度与蓝菱形主线进度
     cards_out: Dict[int, dict] = {}
@@ -328,6 +467,10 @@ def scan_chapter_list_page(
         cx, cy = unlocked_cards[ch]
         is_current = any(
             text == '正在执行作战' and abs(cx - px) < 65 and 15 < cy - py < 45
+            for text, (px, py) in lines
+        )
+        is_complete = _card_has_complete_banner(client_bgr, (cx, cy)) or any(
+            'COMPLETE' in ''.join(text.split()).upper() and abs(cx - px) < 65 and 15 < py - cy < 55
             for text, (px, py) in lines
         )
         has_main_quest = False
@@ -343,26 +486,52 @@ def scan_chapter_list_page(
 
         expected_total: Optional[int] = None
         expected_main_total: Optional[int] = None
+        expected_ex_total: Optional[int] = None
+        expected_sub_total: Optional[int] = None
         try:
             world = load_chapter_world(ch, difficulty)
             expected_total = len(world.items)
             main_cnt = sum(1 for st in world.stages if st.stage_type_name == 'main')
+            ex_cnt = sum(1 for st in world.stages if st.is_ex)
+            sub_cnt = sum(1 for st in world.stages if st.stage_type_name == 'sub' and not st.is_ex)
             if main_cnt > 0:
                 expected_main_total = main_cnt
+            if ex_cnt > 0:
+                expected_ex_total = ex_cnt
+            if sub_cnt > 0:
+                expected_sub_total = sub_cnt
         except (FileNotFoundError, KeyError, ValueError):
             expected_total = None
 
-        pair = read_card_relic_progress(client_bgr, (cx, cy), reader, expected_total=expected_total)
-        stage_pair = read_card_main_stage_progress(
-            client_bgr,
-            (cx, cy),
-            reader,
-            expected_total=expected_main_total,
-        )
+        if is_complete:
+            # 游戏对全清章节以蓝色 COMPLETE 横条替代收集品与关卡数字进度，直接视为满额
+            pair = (expected_total, expected_total) if expected_total is not None else None
+            stage_pair = (expected_main_total, expected_main_total) if expected_main_total is not None else None
+            ex_pair = (expected_ex_total, expected_ex_total) if expected_ex_total is not None else None
+            sub_pair = (expected_sub_total, expected_sub_total) if expected_sub_total is not None else None
+        else:
+            pair = read_card_relic_progress(client_bgr, (cx, cy), reader, expected_total=expected_total)
+            stage_pair = read_card_main_stage_progress(
+                client_bgr,
+                (cx, cy),
+                reader,
+                expected_total=expected_main_total,
+            )
+            ex_pair = (
+                read_card_ex_stage_progress(client_bgr, (cx, cy), reader, expected_total=expected_ex_total)
+                if expected_ex_total is not None
+                else None
+            )
+            sub_pair = (
+                read_card_sub_stage_progress(client_bgr, (cx, cy), reader, expected_total=expected_sub_total)
+                if expected_sub_total is not None
+                else None
+            )
         cards_out[ch] = {
             'chapter': ch,
             'center': [round(cx, 1), round(cy, 1)],
             'is_current': is_current,
+            'is_complete': is_complete,
             'has_main_quest': has_main_quest,
             'has_new_chapter': has_new_chapter,
             'collected': pair[0] if pair is not None else None,
@@ -370,6 +539,10 @@ def scan_chapter_list_page(
             'expected_total': expected_total,
             'stage_done': stage_pair[0] if stage_pair is not None else None,
             'stage_total': stage_pair[1] if stage_pair is not None else expected_main_total,
+            'ex_done': ex_pair[0] if ex_pair is not None else None,
+            'ex_total': ex_pair[1] if ex_pair is not None else expected_ex_total,
+            'sub_done': sub_pair[0] if sub_pair is not None else None,
+            'sub_total': sub_pair[1] if sub_pair is not None else expected_sub_total,
         }
 
     return {

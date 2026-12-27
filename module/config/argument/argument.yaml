@@ -482,6 +482,11 @@ Overclock:
     mode: lines
 CampaignSettings:
   DebugMode: false
+  Mode:
+    value: story
+    option: [ story, cleanup ]
+CampaignCollectibleSettings:
+  DebugMode: false
 AutoTower:
   Enable:
     value: true

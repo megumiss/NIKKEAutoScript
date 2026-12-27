@@ -935,14 +935,15 @@
   },
   "AutoMainStory": {
     "CampaignSettings": {
-      "DebugMode": false
+      "DebugMode": false,
+      "Mode": "story"
     },
     "Storage": {
       "Storage": {}
     }
   },
   "AutoMainCollectible": {
-    "CampaignSettings": {
+    "CampaignCollectibleSettings": {
       "DebugMode": false
     },
     "Storage": {

@@ -1,4 +1,4 @@
-"""纯 3D 自动主线剧情与收集品任务统一入口。"""
+"""纯 3D 自动主线剧情、跨章补漏与收集品任务统一入口。"""
 
 from functools import cached_property
 import time
@@ -9,6 +9,7 @@ from module.base.base import ModuleBase
 from module.base.utils import publish_preview_frame
 from module.campaign.collectible_runner import (
     scan_and_enter_next_chapter,
+    scan_and_enter_next_cleanup_chapter,
     verify_chapter_cleared_for_collectibles,
 )
 from module.campaign.collectible_store import CollectibleStore
@@ -51,7 +52,7 @@ CAMPAIGN_HOME_RESTART_LIMIT = 1
 
 
 class Campaign(ModuleBase):
-    """自动主线（auto_main_story）与收集品（auto_main_collectible）统一 3D 任务入口。"""
+    """自动主线推图/补漏（auto_main_story）与收集品（auto_main_collectible）统一 3D 任务入口。"""
 
     RESOLUTION = CLIENT_SIZE
 
@@ -61,6 +62,7 @@ class Campaign(ModuleBase):
         self.current_difficulty = None
         self.last_observation = None
         self.scene_controller = None
+        self.clear_side_stages = False
 
     @cached_property
     def chapter_ocr(self):
@@ -261,14 +263,18 @@ class Campaign(ModuleBase):
         cmd = str(getattr(getattr(self.config, 'task', None), 'command', '') or '')
         if purpose is None:
             purpose = 'collectible' if cmd in ('AutoMainCollectible', 'auto_main_collectible') else 'story'
+        if purpose == 'story' and getattr(self.config, 'CampaignSettings_Mode', 'story') == 'cleanup':
+            purpose = 'cleanup'
+        self.clear_side_stages = purpose in ('story', 'cleanup')
+        mode_labels = {'story': '自动主线剧情', 'collectible': '自动主线收集品', 'cleanup': '自动主线补漏'}
         logger.hr(cmd or purpose, level=1)
-        logger.info(f'推图模式：{"自动主线收集品" if purpose == "collectible" else "自动主线剧情"}（command={cmd}）')
+        logger.info(f'推图模式：{mode_labels[purpose]}（command={cmd}）')
         watch = Stopwatch()
         ensure_runtime(self.config.stop_event)
         self.ensure_resources()
         self.prepare_client()
 
-        allow_story = purpose != 'collectible'
+        allow_story = purpose == 'story'
         page_session = CampaignSceneSession(self)
         self.scene_controller = CampaignSceneController(page_session, allow_story=allow_story)
         collectible_store = (
@@ -277,6 +283,8 @@ class Campaign(ModuleBase):
             else None
         )
         visited_collectible_chapters = set()
+        visited_cleanup_chapters = set()
+        cleanup_select = purpose == 'cleanup'
         states_by_key = {}
         home_restarts = 0
 
@@ -287,6 +295,22 @@ class Campaign(ModuleBase):
                 state = None
                 try:
                     confirmed_identity = self.scene_controller.ensure_field()
+                    if cleanup_select:
+                        next_ch = scan_and_enter_next_cleanup_chapter(
+                            self,
+                            page_session,
+                            confirmed_identity[1],
+                            visited_cleanup_chapters,
+                        )
+                        cleanup_select = False
+                        if next_ch is None:
+                            logger.info(f'自动主线补漏结束，累计耗时 {watch}。')
+                            return
+                        if next_ch != confirmed_identity[0]:
+                            self.scene_controller.difficulty_target = (next_ch, confirmed_identity[1])
+                            self.observer.reset_tracking()
+                            self.scene_controller.activate()
+                            continue
                     confirmed_image = getattr(self.scene_controller, 'last_field_bgr', None)
                     chapter = self.detect_current_chapter(
                         confirmed_identity=confirmed_identity,
@@ -300,7 +324,7 @@ class Campaign(ModuleBase):
                     state_key = (chapter, self.current_difficulty, world.digest)
                     state = states_by_key.get(state_key)
                     if state is None:
-                        state = WorldState(world, purpose=purpose)
+                        state = WorldState(world, purpose=purpose, clear_side_stages=self.clear_side_stages)
                         if purpose == 'collectible' and collectible_store is not None:
                             state.hydrate_collectibles(
                                 collectible_store.get_chapter_items(self.current_difficulty, chapter),
@@ -431,6 +455,10 @@ class Campaign(ModuleBase):
                             raise RuntimeError(
                                 f'第 {chapter} 章仍有 {len(remaining_alive)} 个存活目标无法到达或机关失败耗尽，终止空转循环'
                             )
+                        if purpose == 'cleanup':
+                            visited_cleanup_chapters.add(chapter)
+                            cleanup_select = True
+                            logger.info(f'第 {chapter} 章补漏处理结束，重新扫描章节进度。')
                         # 普通/困难/剧情主线清空后交由场景控制器检查 MISSION CLEAR / 换章
                         self.scene_controller.activate()
                         continue

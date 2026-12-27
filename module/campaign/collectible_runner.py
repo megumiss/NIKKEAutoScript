@@ -2,7 +2,7 @@
 
 职责边界：
 - 在野外打开右下角章节列表弹窗并切换到指定难度（Normal / Hard）；
-- 通过列表中央安全区拖拽平滑上下滚动，扫描可见已解锁章节的收集品进度 `done/total`
+- 通过列表中央安全区鼠标滚轮上下滚动，扫描可见已解锁章节的收集品进度 `done/total`
   并实时同步写入 `CollectibleStore`（满额自动核销）；
 - 收集时跳过已满章节与本轮已尝试章节；右下角下一章允许穿过这些章节，避免列表跨页跳选；
 - 当全部已解锁章节均已满额或本轮已全部尝试时，关闭章节列表并结束任务。
@@ -42,15 +42,18 @@ from module.logger import logger
 DIRECT_ADJACENT_MAX_RETRIES = 3
 
 # 章节列表窗口几何标定（1776×999 客户区，沿用已验证的 7904dce9 实机标定值）：
-# 贴顶时 00 章卡片中心 y=200，相邻章行距 94px；拖动起止沿中央空白走廊 x=888 围绕 y=500 对称展开。
+# 贴顶时 00 章卡片中心 y=200，相邻章行距 94px；滚轮位置固定在中央空白走廊 x=888, y=500。
 LIST_TOP_Y = 200.0
 LIST_PITCH = 94.0
 LIST_TARGET_Y = 500.0
 LIST_SCROLL_X = 888.0
-# 保护系数 2.0：向目标章逼近时手势位移取剩余像素的一半，即便惯性放大 2 倍也不会越过目标行来回震荡
+# 保护系数 2.0：向目标章逼近时按剩余像素的一半换算滚轮格数，减少惯性越过目标行后的震荡
 LIST_STEP_GUARD = 2.0
-LIST_DRAG_LIMIT = 240.0
-LIST_SCROLL_SPEED = 0.55
+# 实机留档标定（1776×999）：单格滚轮实际位移约 52px（3 格约 156px / 1.66 章）；
+# 单次上限 7 格（约 364px / 3.9 章）：兼顾翻页效率、6~7 章视口内留出重叠避免漏扫，
+# 且在 PostMessage 滚动降级（65px/格，中心 y=500）下仍严格落在客户区纵坐标范围内。
+LIST_WHEEL_PIXELS = 52.0
+LIST_WHEEL_LIMIT = 7
 # 灰度帧间差静止判定（对齐 7904dce9：阈值 0.5、最长 4.0s、轮询 0.25s），彻底停稳后再 OCR/点击
 LIST_SETTLE_ROI = (620, 155, 1140, 820)
 LIST_STILL_DIFF = 0.5
@@ -82,8 +85,8 @@ def _infer_card_story_cleared(
     """根据章节列表当前页信息判定第 `ch` 章主线是否已推完（True/False，无法判断返回 None）。
 
     规则：
-    - 非最后一章只看 `ch + 1` 是否解锁（不要求蓝菱形满额，因打完 Boss 解锁下一章后支线怪可能仍在）：
-      `ch + 1` 在 `locked_chapters` 中 → False；`ch + 1` 在已解锁 `cards` 中 → True；
+    - 章节按顺序解锁，任何大于 `ch` 的已解锁卡片都能证明当前章已推完，并优先于低章锁标记的 OCR 矛盾结果；
+      否则 `ch + 1` 在 `locked_chapters` 中 → False（不要求蓝菱形满额，因 Boss 后支线怪可能仍在）；
     - 卡片自身带有 `MAIN QUEST` / `NEW CHAPTER` 徽章 → False；
     - 最后一章（无下一章按钮）：普通模式无 `MAIN QUEST` / `NEW CHAPTER` 即视为已推完；
       困难模式因无主线徽章且无法区分“Boss 已清”与“未打到 Boss 前置”，保守要求蓝菱形 `stage_done >= stage_total`。
@@ -94,10 +97,10 @@ def _infer_card_story_cleared(
     locked = set(page.get('locked_chapters') or ())
     info = cards.get(int(ch))
 
+    if any(int(card_ch) > int(ch) for card_ch in cards):
+        return True
     if (int(ch) + 1) in locked:
         return False
-    if (int(ch) + 1) in cards:
-        return True
     if info is None:
         return None
 
@@ -264,27 +267,28 @@ def _wait_list_settled(page_session, timeout: float = LIST_STILL_TIMEOUT) -> np.
     return prev
 
 
-def _drag_list_by_delta(page_session, delta: float) -> float:
-    """沿列表中央走廊按有符号位移拖拽：delta > 0 内容上移（看更大章），delta < 0 内容下移（看更小章）。
+def _scroll_list_by_delta(page_session, delta: float) -> float:
+    """按有符号像素位移换算鼠标滚轮：delta > 0 看更大章，delta < 0 看更小章。
 
-    松手后通过 `_wait_list_settled` 等待惯性完全停稳再返回。
+    按标定的单格位移（LIST_WHEEL_PIXELS）换算滚轮格数并限制上限（LIST_WHEEL_LIMIT）；
+    滚轮结束后等待惯性完全停稳再返回估算位移。
+    实际位置仍由调用方重新 OCR 卡片中心闭环校正，不把估算位移当作真实滚动距离。
     """
-    clamped = max(-LIST_DRAG_LIMIT, min(LIST_DRAG_LIMIT, float(delta)))
-    if abs(clamped) < 10.0:
+    if abs(float(delta)) < 10.0:
         return 0.0
-    half = clamped * 0.5
-    start = (LIST_SCROLL_X, LIST_TARGET_Y + half)
-    end = (LIST_SCROLL_X, LIST_TARGET_Y - half)
-    page_session.drag_client(start, end, speed=LIST_SCROLL_SPEED)
+    count = max(1, min(LIST_WHEEL_LIMIT, int(round(abs(float(delta)) / LIST_WHEEL_PIXELS))))
+    direction = -1 if delta > 0 else 1
+    page_session.scroll_client((LIST_SCROLL_X, LIST_TARGET_Y), count, direction)
     _wait_list_settled(page_session)
-    return clamped
+    return float(count * LIST_WHEEL_PIXELS * (1 if delta > 0 else -1))
 
 
 def _scroll_list(page_session, direction: str, *, span: Optional[float] = None) -> float:
-    """按方向翻页拖拽（'toward_lower' 看更小章 / 'toward_higher' 看更大章），返回实际发送位移。"""
-    dist = LIST_DRAG_LIMIT if span is None else min(LIST_DRAG_LIMIT, max(40.0, float(span)))
+    """按方向滚动滚轮（'toward_lower' 看更小章 / 'toward_higher' 看更大章），返回估算位移。"""
+    max_delta = LIST_WHEEL_LIMIT * LIST_WHEEL_PIXELS
+    dist = max_delta if span is None else min(max_delta, max(40.0, float(span)))
     delta = -dist if direction == 'toward_lower' else dist
-    return _drag_list_by_delta(page_session, delta)
+    return _scroll_list_by_delta(page_session, delta)
 
 
 def _select_chapter_on_current_page(
@@ -307,11 +311,14 @@ def _select_chapter_on_current_page(
         # 卡片落于安全点击带外时，按 remaining / LIST_STEP_GUARD 闭环微调居中至 LIST_TARGET_Y
         if cy < LIST_CARD_SAFE_Y_MIN or cy > LIST_CARD_SAFE_Y_MAX:
             remaining = float(cy) - LIST_TARGET_Y
-            drag = (1.0 if remaining >= 0 else -1.0) * min(LIST_DRAG_LIMIT, max(60.0, abs(remaining) / LIST_STEP_GUARD))
-            logger.info(
-                f'收集品跨章：第 {ch} 章卡片位于边缘 y={cy:.0f}，闭环微调 delta={drag:+.0f}px 居中后再点击。'
+            delta = (1.0 if remaining >= 0 else -1.0) * min(
+                LIST_WHEEL_LIMIT * LIST_WHEEL_PIXELS,
+                max(60.0, abs(remaining) / LIST_STEP_GUARD),
             )
-            _drag_list_by_delta(page_session, drag)
+            logger.info(
+                f'收集品跨章：第 {ch} 章卡片位于边缘 y={cy:.0f}，闭环微调 delta={delta:+.0f}px 居中后再点击。'
+            )
+            _scroll_list_by_delta(page_session, delta)
             field = page_session.win.client()
             refreshed = scan_chapter_list_page(field, campaign.chapter_ocr, templates, expected_difficulty=difficulty)
             if refreshed and ch in refreshed.get('cards', {}):
@@ -696,10 +703,10 @@ def scan_and_enter_next_chapter(
                 remaining = _list_entry_y(expected_next) - offset - LIST_TARGET_Y
                 if abs(remaining) < 20.0:
                     break
-                drag = (1.0 if remaining >= 0 else -1.0) * min(
-                    LIST_DRAG_LIMIT, max(50.0, abs(remaining) / LIST_STEP_GUARD)
+                delta = (1.0 if remaining >= 0 else -1.0) * min(
+                    (LIST_WHEEL_LIMIT * LIST_WHEEL_PIXELS), max(50.0, abs(remaining) / LIST_STEP_GUARD)
                 )
-                _drag_list_by_delta(page_session, drag)
+                _scroll_list_by_delta(page_session, delta)
             else:
                 _scroll_list(page_session, 'toward_lower')
             page, pick = _scan_and_pick(prefer_after_current=True)
@@ -752,5 +759,237 @@ def scan_and_enter_next_chapter(
         f'收集品跨章：已遍历 {difficulty.upper()} 章节列表 {len(scanned_chapters)} 章'
         f'（已满 {full_cnt} 章），无更多可收集章节，关闭列表结束任务。'
     )
+    _close_chapter_list(page_session, templates)
+    return None
+
+
+def _cleanup_chapter_counts(chapter: int, difficulty: str) -> Tuple[int, int]:
+    """返回章节数据包中的 EX 与普通小怪总数；资源缺失时返回两个零供上层保守跳过。"""
+    try:
+        world = load_chapter_world(int(chapter), str(difficulty).lower())
+    except (FileNotFoundError, KeyError, ValueError):
+        return 0, 0
+    ex_total = sum(1 for stage in world.stages if stage.is_ex)
+    normal_total = sum(1 for stage in world.stages if stage.category_name == 'normal')
+    return ex_total, normal_total
+
+
+def scan_and_enter_next_cleanup_chapter(
+    campaign,
+    page_session,
+    difficulty: str,
+    visited_chapters: Set[int],
+) -> Optional[int]:
+    """单程扫描当前难度全部已解锁章节并从最低章进入一个有补漏缺口的章节。
+
+    打开游戏内章节弹窗后根据首帧位置决定唯一扫描方向：
+    - 首帧已见锁章区：直接向低章单程扫到第 01 章；
+    - 否则先无 OCR 滚到顶部第 01 章（若已在顶部则跳过），再向高章单程扫到锁章区。
+    汇总每章蓝色关卡进度以及数据包中的 EX/普通小怪数量。仅 `stage_done == stage_total`
+    记为 COMPLETE；进度缺失按待补漏处理并进入实地复核。本轮已访问章节不重复进入，全部
+    完成或无法打开弹窗时关闭列表并返回 None。
+    """
+    templates = load_templates()
+    if not _ensure_chapter_list_open(campaign, page_session, templates, difficulty):
+        logger.warning(f'补漏扫描：打开 {difficulty.upper()} 章节列表超时。')
+        return None
+    _wait_list_settled(page_session)
+
+    all_cards: Dict[int, dict] = {}
+    locked_chapters: Set[int] = set()
+
+    def _scan_current_page() -> Optional[dict]:
+        page = scan_chapter_list_page(
+            page_session.win.client(),
+            campaign.chapter_ocr,
+            templates,
+            expected_difficulty=difficulty,
+        )
+        if page is None:
+            return None
+        for ch, card in (page.get('cards') or {}).items():
+            prev = all_cards.get(ch)
+            if prev is None:
+                all_cards[ch] = card
+                continue
+            merged = dict(card)
+            if prev.get('is_complete'):
+                merged['is_complete'] = True
+            for done_key, total_key in (
+                ('stage_done', 'stage_total'),
+                ('ex_done', 'ex_total'),
+                ('sub_done', 'sub_total'),
+            ):
+                cur_done = merged.get(done_key)
+                prev_done = prev.get(done_key)
+                # 单次弹窗扫描内进度单调不减，跨页取较大值可防边缘截字（如 40/40 误读成 4/40）覆盖前帧真值
+                if prev_done is not None and (cur_done is None or prev_done > cur_done):
+                    merged[done_key] = prev_done
+                    merged[total_key] = prev.get(total_key)
+            all_cards[ch] = merged
+        locked_chapters.update(page.get('locked_chapters') or ())
+        return page
+
+    page = _scan_current_page()
+    if locked_chapters:
+        scan_direction = 'toward_lower'
+    else:
+        scan_direction = 'toward_higher'
+        if not (all_cards and min(all_cards) <= 1):
+            prev_gray = _grab_list_gray(page_session)
+            for _ in range(LIST_MAX_SCROLL_STEPS_PER_DIR):
+                page_session.check()
+                _scroll_list(page_session, 'toward_lower')
+                cur_gray = _grab_list_gray(page_session)
+                if float(np.mean(np.abs(cur_gray - prev_gray))) < LIST_STILL_DIFF:
+                    break
+                prev_gray = cur_gray
+            page = _scan_current_page()
+
+    stalls = 0
+    previous_visible = tuple(sorted((page or {}).get('cards') or {}))
+    for _ in range(LIST_MAX_SCROLL_STEPS_PER_DIR):
+        page_session.check()
+        if scan_direction == 'toward_lower' and all_cards and min(all_cards) <= 1:
+            break
+        if scan_direction == 'toward_higher' and locked_chapters:
+            break
+        _scroll_list(page_session, scan_direction)
+        page = _scan_current_page()
+        visible = tuple(sorted((page or {}).get('cards') or {}))
+        if not visible or visible == previous_visible:
+            stalls += 1
+            if stalls >= LIST_STALL_LIMIT:
+                break
+        else:
+            stalls = 0
+            previous_visible = visible
+
+    def _is_card_complete(info: dict, ex_total: int) -> bool:
+        done, total = info.get('stage_done'), info.get('stage_total')
+        ex_done, ex_prog_total = info.get('ex_done'), info.get('ex_total')
+        sub_done, sub_prog_total = info.get('sub_done'), info.get('sub_total')
+        main_complete = done is not None and total is not None and total >= 0 and done >= total
+        ex_complete = (
+            ex_total <= 0
+            or (ex_done is not None and ex_prog_total is not None and ex_prog_total > 0 and ex_done >= ex_prog_total)
+        )
+        sub_complete = (
+            sub_prog_total is None
+            or sub_prog_total <= 0
+            or (sub_done is not None and sub_done >= sub_prog_total)
+        )
+        return bool(info.get('is_complete')) or (main_complete and ex_complete and sub_complete)
+
+    candidates = []
+    chapter_ex_totals: Dict[int, int] = {}
+    for chapter in sorted(all_cards):
+        info = all_cards[chapter]
+        ex_total, normal_total = _cleanup_chapter_counts(chapter, difficulty)
+        chapter_ex_totals[chapter] = ex_total
+        done, total = info.get('stage_done'), info.get('stage_total')
+        ex_done, ex_prog_total = info.get('ex_done'), info.get('ex_total')
+        sub_done, sub_prog_total = info.get('sub_done'), info.get('sub_total')
+        complete = _is_card_complete(info, ex_total)
+
+        if info.get('is_complete'):
+            progress = 'COMPLETE'
+        else:
+            parts = [f'主线 {done}/{total}' if done is not None and total is not None else '主线 未识别']
+            if ex_total > 0:
+                parts.append(
+                    f'EX {ex_done}/{ex_prog_total}'
+                    if ex_done is not None and ex_prog_total is not None
+                    else 'EX 未识别'
+                )
+            if sub_prog_total is not None and sub_prog_total > 0:
+                parts.append(f'支线 {sub_done}/{sub_prog_total}' if sub_done is not None else '支线 未识别')
+            progress = '，'.join(parts)
+        if complete:
+            status = 'COMPLETE'
+        elif chapter in visited_chapters:
+            status = '本轮已处理'
+        else:
+            status = '待补漏'
+            if ex_total or normal_total:
+                candidates.append(chapter)
+        logger.info(
+            f'补漏扫描：{difficulty.upper()} 第 {chapter:02d} 章 {status}，'
+            f'EX {ex_total}，小怪 {normal_total}，关卡进度 {progress}。'
+        )
+    for chapter in sorted(locked_chapters):
+        if chapter not in all_cards:
+            logger.info(f'补漏扫描：{difficulty.upper()} 第 {chapter:02d} 章 LOCKED。')
+
+    if not candidates:
+        logger.info('补漏扫描：全部已解锁章节均 COMPLETE 或已在本轮处理。')
+        _close_chapter_list(page_session, templates)
+        return None
+
+    stride = LIST_WHEEL_LIMIT * LIST_WHEEL_PIXELS
+    while candidates:
+        target = candidates[0]
+        logger.info(f'补漏扫描：从低章节开始处理，目标为 {difficulty.upper()} 第 {target:02d} 章。')
+        recheck_complete = False
+        for step in range(LIST_MAX_SCROLL_STEPS_PER_DIR * 2):
+            page_session.check()
+            if step > 0 or page is None:
+                page = _scan_current_page()
+            cards = (page or {}).get('cards') or {}
+            if target in cards:
+                # 选择函数会在点击前自行居中；补漏必须先完成这一步再复核，避免沿用过期的低进度读数。
+                _, cy = cards[target]['center']
+                if cy < LIST_CARD_SAFE_Y_MIN or cy > LIST_CARD_SAFE_Y_MAX:
+                    remaining = float(cy) - LIST_TARGET_Y
+                    delta = (1.0 if remaining >= 0 else -1.0) * min(
+                        LIST_WHEEL_LIMIT * LIST_WHEEL_PIXELS,
+                        max(60.0, abs(remaining) / LIST_STEP_GUARD),
+                    )
+                    _scroll_list_by_delta(page_session, delta)
+                    continue
+                if _is_card_complete(all_cards.get(target, cards[target]), chapter_ex_totals.get(target, 0)):
+                    logger.info(
+                        f'补漏扫描：定位复核确认 {difficulty.upper()} 第 {target:02d} 章进度已满，跳过并切换下一候选。'
+                    )
+                    candidates.pop(0)
+                    recheck_complete = True
+                    break
+                chosen = _select_chapter_on_current_page(
+                    campaign,
+                    page_session,
+                    templates,
+                    cards[target],
+                    difficulty,
+                )
+                if chosen is not None:
+                    return chosen
+                break
+            offset = _list_offset(cards)
+            if offset is None:
+                break
+            remaining = _list_entry_y(target) - offset - LIST_TARGET_Y
+            if abs(remaining) < 20.0:
+                break
+            # 距目标超过 1.5 页时按标定步幅连续滚轮直达目标附近（跳过中间页 OCR），再闭环微调
+            if abs(remaining) > stride * 1.5:
+                fast_steps = max(1, min(LIST_MAX_SCROLL_STEPS_PER_DIR, int((abs(remaining) - stride) // stride)))
+                direction = -1 if remaining > 0 else 1
+                for _ in range(fast_steps):
+                    page_session.check()
+                    page_session.scroll_client((LIST_SCROLL_X, LIST_TARGET_Y), LIST_WHEEL_LIMIT, direction)
+                _wait_list_settled(page_session)
+                continue
+            delta = (1.0 if remaining >= 0 else -1.0) * min(
+                stride,
+                max(50.0, abs(remaining) / LIST_STEP_GUARD),
+            )
+            _scroll_list_by_delta(page_session, delta)
+        if recheck_complete:
+            continue
+        logger.warning(f'补漏扫描：未能将第 {target:02d} 章滚动到可点击位置。')
+        _close_chapter_list(page_session, templates)
+        return None
+
+    logger.info('补漏扫描：全部候选章节经复核均已 COMPLETE，结束本轮扫描。')
     _close_chapter_list(page_session, templates)
     return None
