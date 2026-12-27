@@ -98,7 +98,6 @@ class ItemRecord:
 # 收集品模式视觉辅助校准设施的置信度门槛（主线模式不启用视觉改写拓扑）
 COLLECTIBLE_CURTAIN_CONFIRM_CONF = 0.65
 COLLECTIBLE_TRIGGER_ON_CONFIRM_CONF = 0.72
-COLLECTIBLE_PORTAL_ROLE_CONFIRM_CONF = 0.75
 
 
 class WorldState:
@@ -114,6 +113,9 @@ class WorldState:
         self.last_squad_xyz: Optional[Tuple[float, float, float]] = None
         # 收集品模式实时追踪本章小地图/章节列表进度，用于满额早停与实拾增量确认
         self.collectible_progress: Optional[Tuple[int, int]] = None
+        # 补漏章节卡片给出的剩余目标数；None 表示卡片未识别，按全部未知目标处理
+        self.cleanup_ex_remaining: Optional[int] = None
+        self.cleanup_main_remaining: Optional[int] = None
         self.collectible_session_confirmed: int = 0
         self.collectible_target_delta: Optional[int] = None
         self.collectible_blocked_retried = False
@@ -144,6 +146,8 @@ class WorldState:
                         self._main_route_triggers.add(tr.id)
         self._initial_portal_sync_done: bool = False
         self._physically_used_portals: Set[str] = set()
+        self._portal_probe_attempts: Set[Tuple[str, bool]] = set()
+        self._confirmed_closed_doors: Set[str] = set()
 
         self.stages: Dict[int, StageRecord] = {
             st.stage_id: StageRecord(
@@ -209,6 +213,20 @@ class WorldState:
     def highest_squad_zone(self) -> int:
         """返回小队已抵达过的最高拓扑分区编号。"""
         return self._highest_squad_zone
+
+    def set_cleanup_progress(self, info: dict) -> None:
+        """记录补漏卡片中的 EX 与主线剩余数量，供侦察达到发现数量后停止对应类别。
+
+        任一完成数或总数缺失时仅将该类别置为未知，不影响另一类；数值下限为零，
+        防止跨页 OCR 抖动产生负剩余量。此信息只用于补漏，不改变收集品状态。
+        """
+        def remaining(done, total):
+            if done is None or total is None:
+                return None
+            return max(0, int(total) - int(done))
+
+        self.cleanup_ex_remaining = remaining(info.get('ex_done'), info.get('ex_total'))
+        self.cleanup_main_remaining = remaining(info.get('stage_done'), info.get('stage_total'))
 
     def trigger_zone(self, trigger_id: str) -> int:
         """返回机关所在 NavMesh 拓扑分区编号（与 squad_zone / highest_squad_zone 同源）。"""
@@ -363,13 +381,79 @@ class WorldState:
             spawned.extend(self._wake_children(pid, from_combat_clear=False))
         return spawned
 
+    def _sync_route_facilities_from_progress(self) -> None:
+        """按主线通关位置和小队当前位置恢复必经永久门与机关电梯。
+
+        分别分析出生点到静态路线最后一个非 Boss 主线关、以及到小队当前位置的阻断设施；
+        主线历史使用原生电梯初始方向，当前位置使用实测当前方向，不能用当前方向反推历史。
+        主线已通证明主线必经设施已解锁，小队进入支线区域同样证明其必经永久门曾开启。
+        与两条路径无关的门、可重复翻转门及暂避电梯均不参与；普通推图仍逐步踩机关解锁。
+        """
+        route = self.world.route
+        if self.purpose not in ('cleanup', 'collectible') or route is None or not self.world.squad_spawners:
+            return
+        main_stages = [
+            stage for stage in self.world.stages
+            if stage.stage_type_name == 'main' and not stage.is_boss
+        ]
+        if not main_stages:
+            return
+        frontier_stage = max(
+            main_stages,
+            key=lambda stage: route.stage_order.get(stage.stage_id, stage.stage_id),
+        )
+
+        targets = [(frontier_stage.pos, True)]
+        if self.last_squad_xyz is not None:
+            targets.append((self.last_squad_xyz, False))
+        closed_doors = self.blocking_doors()
+        doors = []
+        portals = []
+        for target, historical in targets:
+            if historical:
+                all_portals = list(self.world.portal_sets)
+                active_portals = [pair for pair in all_portals if not pair.bind_trigger_ids]
+            else:
+                all_portals = self.all_effective_portal_sets()
+                active_portals = self.active_portal_sets()
+            target_doors, target_portals = self.world.navmesh.find_blocking_facilities(
+                self.world.squad_spawners[0],
+                target,
+                closed_doors,
+                all_portal_sets=all_portals,
+                active_portal_sets=active_portals,
+            )
+            doors.extend(target_doors)
+            portals.extend(target_portals)
+        changed = False
+        affected_triggers: Set[str] = set()
+        for door in doors:
+            if door.repeatable or door.id in self._confirmed_closed_doors:
+                continue
+            rec = self.doors.get(door.id)
+            if rec is not None and rec.status == 'closed':
+                rec.status = 'open'
+                affected_triggers.update(door.bind_trigger_ids)
+                changed = True
+        for pair in portals:
+            rec = self.portal_sets.get(pair.id)
+            if rec is not None and rec.status == 'locked':
+                rec.status = 'active'
+                affected_triggers.update(pair.bind_trigger_ids)
+                changed = True
+        if changed:
+            for trigger_id in affected_triggers:
+                trigger = self.triggers.get(trigger_id)
+                if trigger is not None:
+                    trigger.status = 'on'
+            self.collectible_blocked_retried = False
+
     def _sync_collectible_visual_facilities(self, obs: FrameObservation) -> None:
-        """收集品模式下利用高置信度主场景视觉检测校准未知初始态的光幕门、支线机关与翻转电梯方向。
+        """收集品模式下利用高置信度主场景视觉检测校准未知初始态的光幕门与支线机关。
 
         仅在 purpose == 'collectible' 且存在可信主场景观测时调用，不改动主线推图模式既有契约：
         - 检到高置信度能量幕且门当前标为 open（且非本会话实踩开启）-> 标回 closed；
-        - 检到高置信度已激活地面机关 -> 同步解锁其绑定的非重复门/电梯；
-        - 检到 portal_type=1 翻转电梯的起终点视觉角色（start/end）且同组无矛盾 -> 同步 reversed 朝向。
+        - 检到高置信度已激活地面机关 -> 同步解锁其绑定的非重复门/电梯。
         """
         if self.purpose != 'collectible' or obs.minimap_mode != 'compact':
             return
@@ -396,6 +480,7 @@ class WorldState:
                 drec = self.doors.get(did)
                 if drec is not None and drec.status == 'closed':
                     drec.status = 'open'
+                    self._confirmed_closed_doors.discard(did)
                     unlocked_any = True
             for pid in self.world.portals_by_trigger.get(t_obs.trigger_id, ()):
                 prec = self.portal_sets.get(pid)
@@ -405,29 +490,8 @@ class WorldState:
             if unlocked_any:
                 self.collectible_blocked_retried = False
 
-        # 翻转电梯（portal_type=1）视觉判向：start 对应当前有效入口，end 对应当前出口
-        if obs.portals:
-            votes: Dict[str, Set[bool]] = {}
-            for p_obs in obs.portals:
-                if p_obs.role not in ('start', 'end') or p_obs.confidence < COLLECTIBLE_PORTAL_ROLE_CONFIRM_CONF:
-                    continue
-                for ps in self.world.portal_sets:
-                    if ps.portal_type != 1:
-                        continue
-                    if p_obs.portal_id == ps.enter_id:
-                        votes.setdefault(ps.id, set()).add(p_obs.role == 'end')
-                    elif p_obs.portal_id == ps.exit_id:
-                        votes.setdefault(ps.id, set()).add(p_obs.role == 'start')
-            for ps_id, dirs in votes.items():
-                if len(dirs) == 1:
-                    prec = self.portal_sets.get(ps_id)
-                    new_reversed = next(iter(dirs))
-                    if prec is not None and prec.reversed != new_reversed:
-                        prec.reversed = new_reversed
-                        self.collectible_blocked_retried = False
-
     def update(self, obs: FrameObservation) -> None:
-        """并入单帧 3D 观测，更新关卡存活/清空状态、小队拓扑分区及收集品模式设施校准。"""
+        """并入单帧 3D 观测，更新关卡、设施、小队拓扑分区及收集品状态。"""
         self.tick += 1
         if not obs.accepted:
             return
@@ -474,6 +538,8 @@ class WorldState:
                     rec.status = 'empty'
                     self._wake_children(sid, from_combat_clear=False)
 
+        self._sync_route_facilities_from_progress()
+
     def mark_stage_engaged(self, stage_id: int):
         """战斗触发或完成后标记该关卡已交战，重置阴性确认计数等待战后复核。"""
         rec = self.stages.get(stage_id)
@@ -513,6 +579,7 @@ class WorldState:
                 affected.append(f'{dobj.game_object}:{drec.status}')
             else:
                 drec.status = 'open'
+                self._confirmed_closed_doors.discard(door_id)
                 affected.append(f'{dobj.game_object}:open')
         for portal_id in self.world.portals_by_trigger.get(trigger_id, ()):
             prec = self.portal_sets.get(portal_id)
@@ -535,6 +602,7 @@ class WorldState:
         if drec is None or dobj is None:
             return False
         drec.status = 'closed'
+        self._confirmed_closed_doors.add(door_id)
         for tid in dobj.bind_trigger_ids:
             self._activated_triggers.discard(tid)
             trec = self.triggers.get(tid)
@@ -552,8 +620,11 @@ class WorldState:
         self.scouted_stages.add(stage_id)
         self.pan_unreachable_scout_stages.add(stage_id)
 
-    def mark_portal_used(self, portal_set_id: str) -> bool:
-        """确认通过传送门后更新状态：清除跨区暂跳侦察标记，并对 portal_type=1 单向翻转电梯翻转通行方向。"""
+    def mark_portal_used(self, portal_set_id: str, used_reversed: Optional[bool] = None) -> bool:
+        """确认实际跃迁后清除暂跳标记，并按真实入口方向更新单向电梯。
+
+        used_reversed 为本次实际使用的方向；缺失时兼容旧调用，直接翻转当前状态。
+        """
         if self.pan_unreachable_scout_stages:
             self.scouted_stages.difference_update(self.pan_unreachable_scout_stages)
             self.pan_unreachable_scout_stages.clear()
@@ -563,7 +634,7 @@ class WorldState:
         prec = self.portal_sets.get(portal_set_id)
         if pobj is None or prec is None or pobj.portal_type != 1:
             return False
-        prec.reversed = not prec.reversed
+        prec.reversed = not prec.reversed if used_reversed is None else not used_reversed
         return True
 
     def mark_portal_locked(self, portal_set_id: str) -> bool:
@@ -580,15 +651,24 @@ class WorldState:
                 trec.failures = 0
         return True
 
-    def mark_portal_stalled_flip(self, portal_set_id: str) -> bool:
-        """单向翻转电梯入口受阻自愈：仅翻转 portal_type=1 电梯朝向，不触发跨区侦察重置。"""
+    def mark_portal_stalled_flip(self, portal_set_id: str, used_reversed: Optional[bool] = None) -> bool:
+        """记录单向电梯入口实测失败并切换到另一方向。
+
+        used_reversed 指明刚失败的入口方向，供规划器避免重复检查同一入口；
+        未提供时按当前记录方向翻转，保持既有调用行为。
+        """
         pobj = self.world.portal_set_by_id.get(portal_set_id)
         prec = self.portal_sets.get(portal_set_id)
         if pobj is None or prec is None or pobj.portal_type != 1:
             return False
-        prec.reversed = not prec.reversed
-        self.collectible_blocked_retried = False
+        attempted = prec.reversed if used_reversed is None else bool(used_reversed)
+        self._portal_probe_attempts.add((portal_set_id, attempted))
+        prec.reversed = not attempted
         return True
+
+    def portal_probe_attempted(self, portal_set_id: str, used_reversed: bool) -> bool:
+        """判断指定电梯的某一方向是否已经识别并实测失败。"""
+        return (portal_set_id, bool(used_reversed)) in self._portal_probe_attempts
 
     def mark_trigger_failed(self, trigger_id: str):
         rec = self.triggers.get(trigger_id)
