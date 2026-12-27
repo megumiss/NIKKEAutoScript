@@ -780,11 +780,9 @@ def scan_and_enter_next_cleanup_chapter(
     difficulty: str,
     visited_chapters: Set[int],
 ) -> Optional[int]:
-    """单程扫描当前难度全部已解锁章节并从最低章进入一个有补漏缺口的章节。
+    """从当前位置向低章单程扫描并从最低章进入一个有补漏缺口的章节。
 
-    打开游戏内章节弹窗后根据首帧位置决定唯一扫描方向：
-    - 首帧已见锁章区：直接向低章单程扫到第 01 章；
-    - 否则先无 OCR 滚到顶部第 01 章（若已在顶部则跳过），再向高章单程扫到锁章区。
+    打开游戏内章节弹窗后直接逐页扫描当前及更低章节，直到第 01 章，不回顶后向高章补扫。
     汇总每章蓝色关卡进度以及数据包中的 EX/普通小怪数量。仅 `stage_done == stage_total`
     记为 COMPLETE；进度缺失按待补漏处理并进入实地复核。本轮已访问章节不重复进入，全部
     完成或无法打开弹窗时关闭列表并返回 None。
@@ -831,30 +829,13 @@ def scan_and_enter_next_cleanup_chapter(
         return page
 
     page = _scan_current_page()
-    if locked_chapters:
-        scan_direction = 'toward_lower'
-    else:
-        scan_direction = 'toward_higher'
-        if not (all_cards and min(all_cards) <= 1):
-            prev_gray = _grab_list_gray(page_session)
-            for _ in range(LIST_MAX_SCROLL_STEPS_PER_DIR):
-                page_session.check()
-                _scroll_list(page_session, 'toward_lower')
-                cur_gray = _grab_list_gray(page_session)
-                if float(np.mean(np.abs(cur_gray - prev_gray))) < LIST_STILL_DIFF:
-                    break
-                prev_gray = cur_gray
-            page = _scan_current_page()
-
     stalls = 0
     previous_visible = tuple(sorted((page or {}).get('cards') or {}))
     for _ in range(LIST_MAX_SCROLL_STEPS_PER_DIR):
         page_session.check()
-        if scan_direction == 'toward_lower' and all_cards and min(all_cards) <= 1:
+        if all_cards and min(all_cards) <= 1:
             break
-        if scan_direction == 'toward_higher' and locked_chapters:
-            break
-        _scroll_list(page_session, scan_direction)
+        _scroll_list(page_session, 'toward_lower')
         page = _scan_current_page()
         visible = tuple(sorted((page or {}).get('cards') or {}))
         if not visible or visible == previous_visible:
