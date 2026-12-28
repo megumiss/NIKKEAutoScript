@@ -248,8 +248,9 @@ class Navigator:
         当 verify_global_on_settle=True（如步行逼近传送门可能自动跃迁）或途中发生过定位丢失/全局回退时，
         停稳返回前强制做一次无 Warm-Start 的全局定位复核；若全局定位落入对称地形歧义则返回 `'ambiguous'`，
         交由上层展开大地图多帧消歧，避免被旧入口侧 Warm-Start 误吸附。
+        `timeout` 限制连续无有效定位进展的等待；观测到新的站位会重新计时，避免绕障移动被固定总时长提前打断。
         """
-        t0 = time.monotonic()
+        last_progress_at = time.monotonic()
         last_sq: Optional[np.ndarray] = None
         stable = 0
         no_squad_polls = 0
@@ -279,7 +280,7 @@ class Navigator:
             full_obs = self.session.enrich_scene(field_bgr, cur_obs)
             return status_name, full_obs
 
-        while time.monotonic() - t0 < timeout:
+        while time.monotonic() - last_progress_at < timeout:
             self.session.pause(0.38)
             field = self.session.capture_field()
             if stop_on_battle and self.session.battle_popup_visible(field):
@@ -320,6 +321,7 @@ class Navigator:
                     return _finalize(field, obs, 'settled')
             else:
                 stable = 0
+                last_progress_at = time.monotonic()
             last_sq = sq
         if last_obs is not None and last_field is not None and last_obs.accepted:
             if verify_global_on_settle or had_lost_frame:
