@@ -3,7 +3,6 @@ from module.base.timer import Timer
 from module.base.utils import (
     _area_offset,
     crop,
-    find_center,
     point2str,
 )
 from module.conversation.assets import *
@@ -28,13 +27,7 @@ class ConversationQueueIsEmpty(Exception):
     pass
 
 
-class ConversationFavouriteDone(Exception):
-    pass
-
-
 class Conversation(UI):
-    _confirm_timer = Timer(4, count=30)
-
     @property
     def opportunity_remain(self):
         model_type = self.config.Optimization_OcrModelType
@@ -83,90 +76,117 @@ class Conversation(UI):
 
         return ANSWER.ocr(self.device.image)['text']
 
-    def get_next_target(self, skip_first_screenshot=True):
-        # 是否进入到某个角色
-        if DETAIL_CHECK.match(self.device.image, threshold=0.71) and GIFT.match_appear_on(
-            self.device.image, threshold=10
-        ):
-            # 没有次数
-            if OPPORTUNITY_B.match(self.device.image, offset=5, threshold=0.96, static=False):
-                logger.warning('There are no remaining opportunities')
-                raise NoOpportunitiesRemain
+    def should_consult(self, clear_opportunities=False) -> bool:
+        """根据当前妮姬的实机状态判断是否咨询。
 
-            # 只咨询收藏
-            if self.config.Conversation_OnlyFavourite and not self.appear(
-                FAVOURITE, offset=10, threshold=0.9, static=False
-            ):
-                logger.info('All favorite nikke consultations done')
-                raise ConversationFavouriteDone
+        调用前必须处于包含送礼按钮的角色详情页，当天已咨询的角色始终跳过。
+        常规阶段在补日志模式只检查日志，默认模式在好感或日志任一未满时咨询；
+        清次数阶段不再检查培养目标。日志 OCR 失败时抛出 ValueError，由调用方重新截图。
+        """
+        if self.appear(COMMUNICATE_DONE, offset=5, threshold=0.95):
+            return False
+        self._has_unconsulted_nikke = True
+        if clear_opportunities:
+            return True
 
-            # 强制模式只绕过培养进度筛选，当天已咨询的角色无法重复消耗次数。
-            # 补日志模式以日志数量为准，避免满好感角色被提前排除。
-            if (
-                self.appear(COMMUNICATE_DONE, offset=5, threshold=0.95)
-                or (
-                    not self.config.Conversation_ForceConsultation
-                    and (
-                        (
-                            not self.config.Conversation_OnlyLogsNotMax
-                            and self.appear(RANK_MAX_CHECK, offset=5, threshold=0.95)
-                        )
-                        or (self.config.Conversation_OnlyLogsNotMax and self.logs_quantity >= 20)
-                    )
+        logs_not_max = self.logs_quantity < 20
+        if self.config.Conversation_OnlyLogsNotMax:
+            return logs_not_max
+
+        rank_max = self.appear(RANK_MAX_CHECK, offset=5, threshold=0.95)
+        return not rank_max or logs_not_max
+
+    def _switch_to_next_nikke(self):
+        """切换到下一个妮姬，并通过头像变化确认切换完成。
+
+        每次点击后等待 3 秒并连续确认，最多点击 3 次；头像始终未变化时
+        抛出 ChooseNextNIKKETooLong，避免在角色详情页无限点击。
+        """
+        self.device.sleep(0.5)
+        previous_avatar = crop(self.device.image, COMMUNICATE_NIKKE_AVATAR.area)
+        for _ in range(3):
+            logger.info('Click %s @ %s' % (point2str(690, 560), 'NEXT_NIKKE'))
+            self.device.click_xy(690, 560)
+            confirm_timer = Timer(3, count=3).start()
+            while 1:
+                self.device.screenshot()
+                avatar = Button(
+                    COMMUNICATE_NIKKE_AVATAR.area,
+                    None,
+                    button=COMMUNICATE_NIKKE_AVATAR.area,
                 )
+                avatar._match_init = True
+                avatar.image = previous_avatar
+                if not self.appear(avatar, offset=5, threshold=0.95):
+                    self.device.stuck_record_clear()
+                    return
+                if confirm_timer.reached():
+                    break
+
+        raise ChooseNextNIKKETooLong('Failed to switch to the next NIKKE')
+
+    def get_next_target(self):
+        """按列表顺序寻找符合当前配置的妮姬，全程不根据收藏状态筛选。
+
+        首次进入详情时记录起始头像。第一轮按培养目标筛选，有未咨询角色时回到起点进入清次数阶段；
+        全部已咨询或第二轮仍无可咨询对象时结束。次数为零也会结束，日志 OCR 最多重试 3 次。
+        """
+        ocr_retry = 0
+        while 1:
+            self.device.screenshot()
+            if DETAIL_CHECK.match(self.device.image, threshold=0.71) and GIFT.match_appear_on(
+                self.device.image, threshold=20
             ):
-                if self._confirm_timer.reached():
-                    logger.warning('Perhaps all selected NIKKE already had a conversation')
-                    raise ChooseNextNIKKETooLong
-                # 下一个
-                self.device.sleep(0.5)
-                tmp_image = self.device.image
-                logger.info('Click %s @ %s' % (point2str(690, 560), 'NEXT_NIKKE'))
-                self.device.click_xy(690, 560)
-                # 比较头像是否变化
-                confirm_timer = Timer(3, count=3).start()
-                while 1:
-                    self.device.screenshot()
+                if OPPORTUNITY_B.match(self.device.image, offset=5, threshold=0.96, static=False):
+                    logger.info('There are no remaining opportunities')
+                    raise NoOpportunitiesRemain
+
+                if self._initial_avatar is None:
+                    self._initial_avatar = crop(self.device.image, COMMUNICATE_NIKKE_AVATAR.area)
+                else:
                     avatar = Button(
                         COMMUNICATE_NIKKE_AVATAR.area,
                         None,
                         button=COMMUNICATE_NIKKE_AVATAR.area,
                     )
                     avatar._match_init = True
-                    avatar.image = crop(tmp_image, COMMUNICATE_NIKKE_AVATAR.area)
-                    if not self.appear(avatar, offset=5, threshold=0.95):
-                        break
-                    if confirm_timer.reached():
-                        logger.info('Click %s @ %s' % (point2str(690, 560), 'NEXT_NIKKE'))
-                        self.device.click_xy(690, 560)
-                        confirm_timer.reset()
-            else:
-                self._confirm_timer.reset()
-                self.device.stuck_record_clear()
-                self.device.click_record_clear()
-                return
-        else:
-            try:
-                if not self.opportunity_remain:
-                    logger.warning('There are no remaining opportunities')
-                    raise NoOpportunitiesRemain
-                if CONVERSATION_CHECK.match(self.device.image, offset=5):
-                    r = [
-                        i.get('area')
-                        for i in FAVOURITE_CHECK.match_several(self.device.image, threshold=0.71, static=False)
-                    ]
-                    r.sort(key=lambda x: x[1])
-                    if len(r) > 0:
-                        self.device.click_xy(*find_center(r[0]))
-                    else:
-                        self.device.click_xy(380, 450)
-                    # TODO
-                    self.device.sleep(2)
-            except Exception:
-                pass
+                    avatar.image = self._initial_avatar
+                    if self.appear(avatar, offset=5, threshold=0.95):
+                        if not self._clearing_opportunities and not self._has_unconsulted_nikke:
+                            logger.info('All NIKKE already consulted')
+                            raise ConversationQueueIsEmpty
+                        if not self._clearing_opportunities:
+                            logger.info('No NIKKE matching the training filters, clear remaining opportunities')
+                            self._clearing_opportunities = True
+                        else:
+                            logger.warning('No NIKKE available to clear remaining opportunities')
+                            raise ConversationQueueIsEmpty
 
-        self.device.screenshot()
-        self.get_next_target()
+                try:
+                    consult = self.should_consult(clear_opportunities=self._clearing_opportunities)
+                except ValueError:
+                    ocr_retry += 1
+                    if ocr_retry >= 3:
+                        raise
+                    logger.warning('Failed to recognize conversation logs, retry %s/3', ocr_retry)
+                    self.device.sleep(0.5)
+                    continue
+
+                ocr_retry = 0
+                if consult:
+                    self.device.stuck_record_clear()
+                    self.device.click_record_clear()
+                    return
+
+                self._switch_to_next_nikke()
+                continue
+
+            if CONVERSATION_CHECK.match(self.device.image, offset=5):
+                if not self.opportunity_remain:
+                    logger.info('There are no remaining opportunities')
+                    raise NoOpportunitiesRemain
+                self.device.click_xy(380, 450)
+                self.device.sleep(2)
 
     def communicate(self):
         logger.hr('Start a conversation')
@@ -178,13 +198,7 @@ class Conversation(UI):
         if not skip_first_screenshot:
             self.device.screenshot()
             skip_first_screenshot = True
-        # 此处识别好感满级仅用于选择咨询方式，强制模式也需要保留。
-        # 补日志模式下满好感角色仍须普通咨询，快速咨询没有答题阶段、不产生咨询日志。
-        rank_max = (
-            not self.config.Conversation_OnlyLogsNotMax
-            and self.appear(RANK_MAX_CHECK, offset=5, threshold=0.95)
-        )
-        # 固定本轮按钮，避免快速咨询防抖或动画期间误点普通咨询。
+        rank_max = self._clearing_opportunities and self.appear(RANK_MAX_CHECK, offset=5, threshold=0.95)
         communicate_button = COMMUNICATE_QUICKLY if rank_max else COMMUNICATE
         color_threshold = 6 if rank_max else 10
         if rank_max:
@@ -217,12 +231,12 @@ class Conversation(UI):
             if self.appear(ANSWER_CHECK, offset=1, threshold=0.9, static=False):
                 self.answer(nikke)
             elif (
-                # 快速咨询没有答题阶段，也通过普通咨询按钮失效判断完成。
-                not COMMUNICATE.match_appear_on(self.device.image, threshold=10)
+                not COMMUNICATE.match_appear_on(self.device.image, threshold=20)
                 and self.appear(DETAIL_CHECK, offset=(5, 5), static=False)
-                and GIFT.match_appear_on(self.device.image, threshold=10)
+                and GIFT.match_appear_on(self.device.image, threshold=20)
                 and confirm_timer.reached()
             ):
+                self._switch_to_next_nikke()
                 return self.communicate()
             # 点击对话
             if self.appear(AUTO_CLICK_CHECK, offset=(30, 30), interval=0.3):
@@ -231,7 +245,7 @@ class Conversation(UI):
                 click_timer.reset()
                 continue
 
-            if click_timer.reached() and not GIFT.match_appear_on(self.device.image, threshold=10):
+            if click_timer.reached() and not GIFT.match_appear_on(self.device.image, threshold=20):
                 self.device.click_xy(100, 100)
                 click_timer.reset()
                 continue
@@ -246,7 +260,7 @@ class Conversation(UI):
                 self.device.screenshot()
 
             if self.appear(DETAIL_CHECK, offset=(30, 30), static=False) and GIFT.match_appear_on(
-                self.device.image, threshold=10
+                self.device.image, threshold=20
             ):
                 break
             if click_timer.reached() and self.appear_then_click(
@@ -340,16 +354,14 @@ class Conversation(UI):
     def run(self):
         self.ui_ensure(page_conversation, confirm_wait=2)
         if self.ensure_opportunity_remain():
-            self._confirm_timer.reset().start()
+            self._initial_avatar = None
+            self._clearing_opportunities = False
+            self._has_unconsulted_nikke = False
             try:
                 self.communicate()
             except ChooseNextNIKKETooLong as e:
                 logger.error(e)
-            except NoOpportunitiesRemain as e:
-                logger.error(e)
-            except ConversationQueueIsEmpty as e:
-                logger.error(e)
-            except ConversationFavouriteDone:
+            except (NoOpportunitiesRemain, ConversationQueueIsEmpty):
                 pass
         else:
             logger.info('There are no opportunities remaining')
