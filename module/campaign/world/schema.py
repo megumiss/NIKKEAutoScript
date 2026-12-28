@@ -74,7 +74,7 @@ class StageNode:
 
     @property
     def is_ex(self) -> bool:
-        """是否为 EX 挑战关（自动主线默认规避）。"""
+        """是否为 EX 挑战关。"""
         return self.category_name == 'ex'
 
     @property

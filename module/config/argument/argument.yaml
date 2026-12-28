@@ -481,10 +481,11 @@ Overclock:
     type: textarea
     mode: lines
 CampaignSettings:
-  DebugMode: false
   Mode:
     value: story
     option: [ story, cleanup ]
+  AutoEx: true
+  DebugMode: false
 CampaignCollectibleSettings:
   DebugMode: false
 AutoTower:

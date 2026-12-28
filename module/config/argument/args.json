@@ -4091,10 +4091,6 @@
   },
   "AutoMainStory": {
     "CampaignSettings": {
-      "DebugMode": {
-        "type": "checkbox",
-        "value": false
-      },
       "Mode": {
         "type": "select",
         "value": "story",
@@ -4102,6 +4098,14 @@
           "story",
           "cleanup"
         ]
+      },
+      "AutoEx": {
+        "type": "checkbox",
+        "value": true
+      },
+      "DebugMode": {
+        "type": "checkbox",
+        "value": false
       }
     },
     "Storage": {

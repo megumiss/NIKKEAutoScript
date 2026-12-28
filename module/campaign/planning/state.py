@@ -103,10 +103,10 @@ COLLECTIBLE_TRIGGER_ON_CONFIRM_CONF = 0.72
 class WorldState:
     """单章单难度的跨帧动态事实记忆。"""
 
-    def __init__(self, world: ChapterWorld, purpose: str = 'story', clear_side_stages: bool = False):
+    def __init__(self, world: ChapterWorld, purpose: str = 'story', clear_side_stages: Optional[bool] = None):
         self.world = world
         self.purpose = purpose  # 'story' | 'collectible' | 'cleanup'
-        self.clear_side_stages = bool(clear_side_stages or purpose == 'cleanup')
+        self.clear_side_stages = bool(purpose == 'cleanup' if clear_side_stages is None else clear_side_stages)
         self.chapter = world.chapter
         self.difficulty = world.difficulty
         self.tick = 0
@@ -218,14 +218,17 @@ class WorldState:
         """记录补漏卡片中的 EX 与主线剩余数量，供侦察达到发现数量后停止对应类别。
 
         任一完成数或总数缺失时仅将该类别置为未知，不影响另一类；数值下限为零，
-        防止跨页 OCR 抖动产生负剩余量。此信息只用于补漏，不改变收集品状态。
+        防止跨页 OCR 抖动产生负剩余量。自动 EX 关闭时 EX 剩余量直接记为零。
+        此信息只用于补漏，不改变收集品状态。
         """
         def remaining(done, total):
             if done is None or total is None:
                 return None
             return max(0, int(total) - int(done))
 
-        self.cleanup_ex_remaining = remaining(info.get('ex_done'), info.get('ex_total'))
+        self.cleanup_ex_remaining = (
+            remaining(info.get('ex_done'), info.get('ex_total')) if self.clear_side_stages else 0
+        )
         self.cleanup_main_remaining = remaining(info.get('stage_done'), info.get('stage_total'))
 
     def trigger_zone(self, trigger_id: str) -> int:
@@ -860,7 +863,7 @@ class WorldState:
         ]
 
     def alive_combat_stages(self) -> List[StageNode]:
-        """返回当前已确认存活的可处理关卡；启用补漏时包含 EX，否则维持 EX 规避。"""
+        """返回当前已确认存活的可处理关卡；自动 EX 开启时包含 EX，否则维持 EX 规避。"""
         out: List[StageNode] = []
         for st in self.world.stages:
             rec = self.stages[st.stage_id]
@@ -934,7 +937,7 @@ class WorldState:
         return not any(st.category_name in ('normal', 'scenario') for st in self.alive_combat_stages())
 
     def unobserved_combat_stages(self) -> List[StageNode]:
-        """返回预期已刷出但尚未观测的目标；补漏模式包含 EX 与全部支线小怪。"""
+        """返回预期已刷出但尚未观测的目标；补漏包含全部支线小怪，自动 EX 开启时另包含 EX。"""
         out = []
         for st in self.world.stages:
             if self.purpose == 'cleanup' and st.is_boss:

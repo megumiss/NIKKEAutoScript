@@ -1415,15 +1415,19 @@
       "name": "推图设置",
       "help": ""
     },
-    "DebugMode": {
-      "name": "调试模式",
-      "help": "默认关闭。开启后保存每次推图的截图、事件记录和离线回放，用于排查问题。\n保存路径：log/campaign/runs/<时间戳>_<随机后缀>/（场景接管在 log/campaign/scenes/runs/）\n任务结束后，打开该目录中的 index.html 查看回放。"
-    },
     "Mode": {
       "name": "运行模式",
       "help": "推图：从当前章节推进主线；补漏：打开章节弹窗统计当前难度全部章节，从低章节依次清理未完成的 EX 关和小怪。",
       "story": "推图",
       "cleanup": "补漏"
+    },
+    "AutoEx": {
+      "name": "自动 EX",
+      "help": "默认开启。开启后，推图和补漏会清理 EX 关；关闭后跳过 EX 关并继续规避。"
+    },
+    "DebugMode": {
+      "name": "调试模式",
+      "help": "默认关闭。开启后保存每次推图的截图、事件记录和离线回放，用于排查问题。\n保存路径：log/campaign/runs/<时间戳>_<随机后缀>/（场景接管在 log/campaign/scenes/runs/）\n任务结束后，打开该目录中的 index.html 查看回放。"
     }
   },
   "CampaignCollectibleSettings": {

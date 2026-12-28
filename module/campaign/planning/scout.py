@@ -66,7 +66,7 @@ def choose_scout_target(
     view_xyz: Optional[Sequence[float]] = None,
     exclude_ids: AbstractSet[int] = frozenset(),
 ) -> Optional[ScoutTarget]:
-    """选择下一个待核实关卡；补漏以未核实 EX 优先，其余按静态路线前向主线、回扫旧点排序。
+    """选择下一个待核实关卡；自动 EX 开启时补漏以未核实 EX 优先，其余按静态路线前向主线、回扫旧点排序。
 
     squad_xyz 用于计算进度前沿，view_xyz（连扫时为当前展开视口中心）用于同级目标的距离排序。
     补漏卡片给出剩余数量时，已发现目标达到对应数量后停止该类别的后续选点。
