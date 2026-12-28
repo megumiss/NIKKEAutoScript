@@ -791,8 +791,10 @@ def scan_and_enter_next_cleanup_chapter(
     完成或无法打开弹窗时关闭列表并返回 None。选中章节时将卡片进度写入 progress_out，
     供章节内按剩余 EX 和主线目标数量停止对应侦察。首次全量扫描结果写入 cards_cache；
     后续传入 start_chapter 时直接复用缓存选择后续待补漏章节，不重复识别全部章节。
+    自动 EX 关闭时，章节是否完成仅按主线进度判断，EX 缺口不会使章节进入候选。
     """
     templates = load_templates()
+    include_ex = bool(getattr(campaign, 'clear_side_stages', True))
     if not _ensure_chapter_list_open(campaign, page_session, templates, difficulty):
         logger.warning(f'补漏扫描：打开 {difficulty.upper()} 章节列表超时。')
         return None
@@ -868,7 +870,8 @@ def scan_and_enter_next_cleanup_chapter(
         ex_done, ex_prog_total = info.get('ex_done'), info.get('ex_total')
         main_complete = done is not None and total is not None and total >= 0 and done >= total
         ex_complete = (
-            ex_total <= 0
+            not include_ex
+            or ex_total <= 0
             or (ex_done is not None and ex_prog_total is not None and ex_prog_total > 0 and ex_done >= ex_prog_total)
         )
         return bool(info.get('is_complete')) or (main_complete and ex_complete)
@@ -903,7 +906,7 @@ def scan_and_enter_next_cleanup_chapter(
             status = '本轮已处理'
         else:
             status = '待补漏'
-            if ex_total or normal_total:
+            if normal_total or (include_ex and ex_total):
                 candidates.append(chapter)
         logger.info(
             f'补漏扫描：{difficulty.upper()} 第 {chapter:02d} 章 {status}，'

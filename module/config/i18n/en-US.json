@@ -1415,15 +1415,19 @@
       "name": "Campaign settings",
       "help": ""
     },
-    "DebugMode": {
-      "name": "Debug mode",
-      "help": "Off by default. Save screenshots, events and offline replays for each campaign run to help diagnose issues.\nSave location: log/campaign/runs/<timestamp>_<random-suffix>/ (scene handoff in log/campaign/scenes/runs/)\nAfter the task ends, open index.html in that folder to view the replay."
-    },
     "Mode": {
       "name": "Run mode",
       "help": "Campaign advances the main story from the current chapter. Cleanup scans all chapters of the current difficulty in the chapter dialog, then clears unfinished EX stages and mobs from the lowest chapter upward.",
       "story": "Campaign",
       "cleanup": "Cleanup"
+    },
+    "AutoEx": {
+      "name": "Auto EX",
+      "help": "Enabled by default. Campaign and Cleanup clear EX stages when enabled; when disabled, EX stages are skipped and avoided."
+    },
+    "DebugMode": {
+      "name": "Debug mode",
+      "help": "Off by default. Save screenshots, events and offline replays for each campaign run to help diagnose issues.\nSave location: log/campaign/runs/<timestamp>_<random-suffix>/ (scene handoff in log/campaign/scenes/runs/)\nAfter the task ends, open index.html in that folder to view the replay."
     }
   },
   "CampaignCollectibleSettings": {

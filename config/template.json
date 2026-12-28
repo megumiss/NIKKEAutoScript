@@ -935,8 +935,9 @@
   },
   "AutoMainStory": {
     "CampaignSettings": {
-      "DebugMode": false,
-      "Mode": "story"
+      "Mode": "story",
+      "AutoEx": true,
+      "DebugMode": false
     },
     "Storage": {
       "Storage": {}

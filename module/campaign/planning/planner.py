@@ -11,8 +11,8 @@
 收集品模式（collectible）：
 优先规划可达且未收集的 ItemSpawner；遇门或未通电电梯阻断同样自动先踩绑定机关。
 
-推图模式（story）把 EX 并入既有观测、侦察与战斗规划，Boss 放行条件保持原逻辑。
-补漏模式（cleanup）只处理 EX 与普通小怪，Boss 视为已完成。
+推图模式（story）在自动 EX 开启时把 EX 并入既有观测、侦察与战斗规划，Boss 放行条件保持原逻辑。
+补漏模式（cleanup）处理普通小怪及可选 EX，Boss 视为已完成。
 """
 
 from dataclasses import dataclass

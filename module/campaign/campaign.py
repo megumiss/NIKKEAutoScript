@@ -265,7 +265,8 @@ class Campaign(ModuleBase):
             purpose = 'collectible' if cmd in ('AutoMainCollectible', 'auto_main_collectible') else 'story'
         if purpose == 'story' and getattr(self.config, 'CampaignSettings_Mode', 'story') == 'cleanup':
             purpose = 'cleanup'
-        self.clear_side_stages = purpose in ('story', 'cleanup')
+        auto_ex = bool(getattr(self.config, 'CampaignSettings_AutoEx', True))
+        self.clear_side_stages = purpose in ('story', 'cleanup') and auto_ex
         mode_labels = {'story': '自动主线剧情', 'collectible': '自动主线收集品', 'cleanup': '自动主线补漏'}
         logger.hr(cmd or purpose, level=1)
         logger.info(f'推图模式：{mode_labels[purpose]}（command={cmd}）')

@@ -249,8 +249,9 @@ class GeneratedConfig:
     Overclock_ModifierList = 'ENEMY_WEAPON_UP_3\nENEMY_ARMOR_UP_3\nENEMY_VITALS_UP_3\nNO_RECYCLING\nAGGRESSIVE_TACTICS\nRUSH_HOUR_3\nRELEVANT_PERSONNEL_ONLY'
 
     # Group `CampaignSettings`
-    CampaignSettings_DebugMode = False
     CampaignSettings_Mode = 'story'  # story, cleanup
+    CampaignSettings_AutoEx = True
+    CampaignSettings_DebugMode = False
 
     # Group `CampaignCollectibleSettings`
     CampaignCollectibleSettings_DebugMode = False
