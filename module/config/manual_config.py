@@ -35,9 +35,14 @@ class ManualConfig:
 
     GENERAL_SHOP_PRODUCT = {
         "GRATIS": 1,
+        "CREDIT": 1,
+        "CORE_DUST": 1,
         "CORE_DUST_CASE": 1,
         "CREDIT_CASE": 1,
+        "BATTLE_DATA_SET": 1,
         "BATTLE_DATA_SET_CASE": 1,
+        "MID_QUALITY_MOLD": 1,
+        "HIGH_QUALITY_TICKET": 1,
         "ORNAMENT": 1,
     }
 

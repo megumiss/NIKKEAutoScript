@@ -1213,7 +1213,9 @@
         "option": [
           "GRATIS",
           "CORE_DUST_CASE",
+          "CORE_DUST",
           "BATTLE_DATA_SET_CASE",
+          "BATTLE_DATA_SET",
           "ORNAMENT"
         ]
       },
@@ -1221,9 +1223,13 @@
         "type": "priority",
         "value": "",
         "option": [
+          "CREDIT",
+          "CORE_DUST",
           "CORE_DUST_CASE",
           "CREDIT_CASE",
-          "BATTLE_DATA_SET_CASE"
+          "BATTLE_DATA_SET_CASE",
+          "MID_QUALITY_MOLD",
+          "HIGH_QUALITY_TICKET"
         ]
       }
     },

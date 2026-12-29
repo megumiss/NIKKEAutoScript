@@ -770,16 +770,22 @@
       "name": "Purchase Priority",
       "help": "If empty, only free items will be bought. Selected items are bought for free or with credits in priority order.",
       "GRATIS": "GRATIS",
+      "CORE_DUST": "Core Dust",
       "CORE_DUST_CASE": "CORE_DUST_CASE",
+      "BATTLE_DATA_SET": "Battle Data Set",
       "BATTLE_DATA_SET_CASE": "BATTLE_DATA_SET_CASE",
       "ORNAMENT": "ORNAMENT"
     },
     "gemPriority": {
       "name": "Gem Purchase Priority",
       "help": "If empty, no gems will be spent. Selected items are bought in priority order.",
+      "CREDIT": "Credit",
+      "CORE_DUST": "Core Dust",
       "CORE_DUST_CASE": "CORE_DUST_CASE",
       "CREDIT_CASE": "CREDIT_CASE",
-      "BATTLE_DATA_SET_CASE": "BATTLE_DATA_SET_CASE"
+      "BATTLE_DATA_SET_CASE": "BATTLE_DATA_SET_CASE",
+      "MID_QUALITY_MOLD": "Mid-Quality Mold",
+      "HIGH_QUALITY_TICKET": "High-Quality Ticket"
     }
   },
   "ArenaShop": {

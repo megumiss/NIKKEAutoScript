@@ -7,15 +7,18 @@ from module.base.utils import _area_offset
 from module.handler.assets import CONFIRM_B
 from module.logger import logger
 from module.map.map_grids import SelectedGrids
-from module.rubbish_shop import assets as rubbish_shop_assets
 from module.shop.assets import (
     CANCEL,
-    CREDIT,
-    GEM,
+    CREDIT_CURRENCY,
+    CREDIT_CURRENCY_2,
+    GEM_CURRENCY,
+    GEM_CURRENCY_2,
     GENERAL_SHOP_CHECK,
     GOTO_GENERAL_SHOP,
-    GRATIS_B,
+    GRATIS,
     GRATIS_REFRESH,
+    HIGH_QUALITY_TICKET,
+    MID_QUALITY_MOLD,
     ORNAMENT,
     REFRESH,
 )
@@ -32,46 +35,41 @@ class GeneralShop(ShopBase):
             priority = self.config.GeneralShop_priority
 
         priority = [i for i in re.sub(r'\s+', '', priority).split('>') if i]
-        gem_priority = [
-            i for i in re.sub(r'\s+', '', self.config.GeneralShop_gemPriority or '').split('>') if i
-        ]
+        gem_priority = [i for i in re.sub(r'\s+', '', self.config.GeneralShop_gemPriority or '').split('>') if i]
         self._credit_product_names = set(priority)
         self._gem_product_names = set(gem_priority)
         priority = list(dict.fromkeys(priority + gem_priority))
         return SelectedGrids(
-            [
-                Product(
-                    i,
-                    self.config.GENERAL_SHOP_PRODUCT.get(i),
-                    self.assets.get(i) or getattr(rubbish_shop_assets, i),
-                )
-                for i in priority
-            ]
+            [Product(i, self.config.GENERAL_SHOP_PRODUCT.get(i), self.assets.get(i)) for i in priority]
         )
 
-    @property
-    def credit_or_gratis(self) -> bool:
-        if GRATIS_B.match(self._image, offset=(5, 5), threshold=0.96, static=False) and GRATIS_B.match_appear_on(
-            self._image, threshold=5
-        ):
+    @staticmethod
+    def _area_to_offset(btn: Button, area: tuple) -> tuple:
+        """把目标搜索区域换算成 self.appear 所需的相对 btn.area 的 4 元组偏移。"""
+        a = btn.area
+        return (area[0] - a[0], area[1] - a[1], area[2] - a[2], area[3] - a[3])
+
+    def credit_or_gratis(self, area: tuple) -> bool:
+        if self.appear(GRATIS, offset=self._area_to_offset(GRATIS, area), threshold=0.9, static=True):
             return True
-        elif CREDIT.match(self._image, offset=(5, 5), threshold=0.96, static=False) and CREDIT.match_appear_on(
-            self._image, threshold=5
-        ):
-            return True
+        for btn in (CREDIT_CURRENCY, CREDIT_CURRENCY_2):
+            if self.appear(btn, offset=self._area_to_offset(btn, area), static=True):
+                return True
+        return False
 
     def check_product_price(self, product: Button) -> bool:
-        if product.name == ORNAMENT.name:
+        # ORNAMENT 与两种铸模分别为固定信用点/珠宝槽位，直接放行也可避开第二排价格栏底部渐隐遮挡
+        if product.name in (ORNAMENT.name, GRATIS.name, MID_QUALITY_MOLD.name, HIGH_QUALITY_TICKET.name):
             return True
         area = _area_offset(product.button, (-50, 0, 50, 250))
-        super().__setattr__('_image', self.device.image[area[1] : area[3], area[0] : area[2]])
-        if product.name in self._credit_product_names and self.credit_or_gratis:
+        if product.name in self._credit_product_names and self.credit_or_gratis(area):
             return True
         if product.name not in self._gem_product_names:
             return False
-        return GEM.match(self._image, offset=(5, 5), threshold=0.96, static=False) and GEM.match_appear_on(
-            self._image, threshold=5
-        )
+        for btn in (GEM_CURRENCY, GEM_CURRENCY_2):
+            if self.appear(btn, offset=self._area_to_offset(btn, area), static=True):
+                return True
+        return False
 
     def refresh_shop(self, products: SelectedGrids, click_timer: Timer, skip_first_screenshot=True) -> SelectedGrids:
         while 1:
