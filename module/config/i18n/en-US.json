@@ -491,6 +491,10 @@
     "DisableVoice": {
       "name": "Disable Voice",
       "help": "Automatically mute the game process while the script is running and restore it after completion. If it does not restore automatically, you will need to re-enable it manually in the system volume mixer on the taskbar."
+    },
+    "AutoRestoreResolution": {
+      "name": "Auto restore window size on stop",
+      "help": "When enabled, saves the original windowed game size and position before resizing and automatically restores them when the task queue finishes or the instance is stopped. Skipped for fullscreen mode and when closing the game on idle."
     }
   },
   "Vdd": {

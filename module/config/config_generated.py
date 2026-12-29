@@ -57,6 +57,7 @@ class GeneratedConfig:
     PCClient_ScreenRotate = False
     PCClient_CloseAutoHdr = True
     PCClient_DisableVoice = False
+    PCClient_AutoRestoreResolution = False
 
     # Group `Vdd`
     Vdd_VddScreen = False
