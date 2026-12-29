@@ -768,10 +768,18 @@
     },
     "priority": {
       "name": "优先购买",
-      "help": "不填写默认只购买免费物品，按从前到后的优先级购买",
+      "help": "不填写默认只购买免费物品，列表内商品按优先级使用免费或信用点购买",
       "GRATIS": "免费物品",
       "CORE_DUST_CASE": "芯尘盒",
+      "BATTLE_DATA_SET_CASE": "战斗数据辑盒",
       "ORNAMENT": "简介装饰品"
+    },
+    "gemPriority": {
+      "name": "钻石购买优先级",
+      "help": "不填写则不使用钻石，列表内商品按优先级购买",
+      "CORE_DUST_CASE": "芯尘盒",
+      "CREDIT_CASE": "信用点盒",
+      "BATTLE_DATA_SET_CASE": "战斗数据辑盒"
     }
   },
   "ArenaShop": {

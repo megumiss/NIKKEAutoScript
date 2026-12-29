@@ -7,9 +7,11 @@ from module.base.utils import _area_offset
 from module.handler.assets import CONFIRM_B
 from module.logger import logger
 from module.map.map_grids import SelectedGrids
+from module.rubbish_shop import assets as rubbish_shop_assets
 from module.shop.assets import (
     CANCEL,
     CREDIT,
+    GEM,
     GENERAL_SHOP_CHECK,
     GOTO_GENERAL_SHOP,
     GRATIS_B,
@@ -29,9 +31,22 @@ class GeneralShop(ShopBase):
         else:
             priority = self.config.GeneralShop_priority
 
-        priority = re.sub(r'\s+', '', priority).split('>')
+        priority = [i for i in re.sub(r'\s+', '', priority).split('>') if i]
+        gem_priority = [
+            i for i in re.sub(r'\s+', '', self.config.GeneralShop_gemPriority or '').split('>') if i
+        ]
+        self._credit_product_names = set(priority)
+        self._gem_product_names = set(gem_priority)
+        priority = list(dict.fromkeys(priority + gem_priority))
         return SelectedGrids(
-            [Product(i, self.config.GENERAL_SHOP_PRODUCT.get(i), self.assets.get(i)) for i in priority]
+            [
+                Product(
+                    i,
+                    self.config.GENERAL_SHOP_PRODUCT.get(i),
+                    self.assets.get(i) or getattr(rubbish_shop_assets, i),
+                )
+                for i in priority
+            ]
         )
 
     @property
@@ -50,7 +65,13 @@ class GeneralShop(ShopBase):
             return True
         area = _area_offset(product.button, (-50, 0, 50, 250))
         super().__setattr__('_image', self.device.image[area[1] : area[3], area[0] : area[2]])
-        return bool(self.credit_or_gratis)
+        if product.name in self._credit_product_names and self.credit_or_gratis:
+            return True
+        if product.name not in self._gem_product_names:
+            return False
+        return GEM.match(self._image, offset=(5, 5), threshold=0.96, static=False) and GEM.match_appear_on(
+            self._image, threshold=5
+        )
 
     def refresh_shop(self, products: SelectedGrids, click_timer: Timer, skip_first_screenshot=True) -> SelectedGrids:
         while 1:

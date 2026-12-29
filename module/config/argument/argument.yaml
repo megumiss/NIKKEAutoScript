@@ -235,7 +235,11 @@ GeneralShop:
   priority:
     value: 'GRATIS > CORE_DUST_CASE > ORNAMENT'
     type: priority
-    option: [ GRATIS, CORE_DUST_CASE, ORNAMENT ]
+    option: [ GRATIS, CORE_DUST_CASE, BATTLE_DATA_SET_CASE, ORNAMENT ]
+  gemPriority:
+    value: ''
+    type: priority
+    option: [ CORE_DUST_CASE, CREDIT_CASE, BATTLE_DATA_SET_CASE ]
 ArenaShop:
   enable: false
   AutoFillCodeManual: false

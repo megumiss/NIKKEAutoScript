@@ -175,6 +175,8 @@ class ShopBase(UI):
                         if check_price and not self.check_product_price(product):
                             skip_first_screenshot = True
                             self.device.image = mask_area(self.device.image, product.button)
+                            # 立即匹配遮蔽后的截图，避免新截图导致反复选中同一个价格不符的商品
+                            self.interval_timer[product.name].clear()
                             continue
                         if click_timer.reached():
                             self.device.click(product)

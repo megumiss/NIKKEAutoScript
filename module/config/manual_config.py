@@ -33,7 +33,13 @@ class ManualConfig:
 
     ARENA_SHOP_PRIORITY = """"""
 
-    GENERAL_SHOP_PRODUCT = {"GRATIS": 1, "CORE_DUST_CASE": 1, "ORNAMENT": 1}
+    GENERAL_SHOP_PRODUCT = {
+        "GRATIS": 1,
+        "CORE_DUST_CASE": 1,
+        "CREDIT_CASE": 1,
+        "BATTLE_DATA_SET_CASE": 1,
+        "ORNAMENT": 1,
+    }
 
     RUBBISH_SHOP_CORE_PRIORITY = """GEM > CORE_DUST_CASE"""
 

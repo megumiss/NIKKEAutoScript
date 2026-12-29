@@ -1213,7 +1213,17 @@
         "option": [
           "GRATIS",
           "CORE_DUST_CASE",
+          "BATTLE_DATA_SET_CASE",
           "ORNAMENT"
+        ]
+      },
+      "gemPriority": {
+        "type": "priority",
+        "value": "",
+        "option": [
+          "CORE_DUST_CASE",
+          "CREDIT_CASE",
+          "BATTLE_DATA_SET_CASE"
         ]
       }
     },
