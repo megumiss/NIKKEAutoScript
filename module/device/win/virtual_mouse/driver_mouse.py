@@ -52,6 +52,10 @@ MOVE_GAIN_MIN_REQUEST = 1
 # MOVE_MAX_ITERATIONS（400 轮 ≈ 6s），期间光标一直不动而任务在等它。
 MOVE_STALL_LIMIT = 20
 MOVE_POLL_INTERVAL = 0.004
+# 跨显示器跳板次数上限：正常跨屏或越界回落只需 1 次，超出说明光标被 ClipCursor 等机制
+# 锁定在源显示器，停止继续调用 SetCursorPos，交由后续空转检测退出。
+MOVE_MONITOR_JUMP_LIMIT = 3
+MONITOR_DEFAULTTONULL = 0
 # 末段反算复用 DRAG_GAIN_* 那组估计参数 —— 估计的是同一个物理量（实际位移 / 请求量）。
 
 # 拖动流参数（driver 后端专用）。拖动不需要每个路点的落点精度，所以不做「到达即停」的
@@ -84,6 +88,8 @@ _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 _user32.GetCursorPos.restype = wintypes.BOOL
 _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 _user32.SetCursorPos.restype = wintypes.BOOL
+_user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+_user32.MonitorFromPoint.restype = wintypes.HMONITOR
 
 _kernel32.CreateFileW.restype = wintypes.HANDLE
 _kernel32.CreateFileW.argtypes = [
@@ -314,6 +320,17 @@ class VirtualMouse:
         """
         return bool(_user32.SetCursorPos(int(x), int(y)))
 
+    @staticmethod
+    def monitor_at(x, y):
+        """返回屏幕坐标所属显示器的句柄；坐标落在所有显示器之外时返回 None。
+
+        使用 MONITOR_DEFAULTTONULL，避免把越界坐标静默归入最近显示器而误判为同屏。
+        """
+        return _user32.MonitorFromPoint(
+            wintypes.POINT(int(x), int(y)),
+            MONITOR_DEFAULTTONULL,
+        ) or None
+
     def move_rel(self, dx, dy, buttons=0):
         """Shape B 的最小单元：一次相对位移报告。"""
         return self.driver.send(buttons=buttons, dx=dx, dy=dy)
@@ -332,21 +349,42 @@ class VirtualMouse:
         - 空转放大：请求发出后位置没动，说明请求量落在死区，抬升请求下限并放大步长，
           而不是原地重试。
         - 无进展退出：连续 MOVE_STALL_LIMIT 轮零位移直接返回 False，不再空转。
+        - 跨显示器跳板：光标与目标不在同一显示器（如主屏到 Parsec 虚拟屏，或大步越界
+          被系统放回主屏）时，相对位移报告无法跨越边界，改用 set_cursor 跳入目标显示器
+          后再由闭环收敛；同屏移动不触发。
         """
+        target_x, target_y = int(x), int(y)
         tolerance = MOVE_TOLERANCE if tolerance is None else tolerance
+        target_monitor = self.monitor_at(target_x, target_y)
         step_x = step_y = MOVE_STEP_LIMIT
         gain_x = gain_y = DRAG_GAIN_INIT
         floor_x = floor_y = MOVE_REQUEST_FLOOR_MIN
         stall = 0
+        monitor_jumps = 0
         previous = None
         previous_position = None
         previous_request = None
         previous_tail = (False, False)
         for _ in range(MOVE_MAX_ITERATIONS):
             current_x, current_y = self.cursor()
-            error_x, error_y = int(x) - current_x, int(y) - current_y
+            error_x, error_y = target_x - current_x, target_y - current_y
             if abs(error_x) <= tolerance and abs(error_y) <= tolerance:
                 return True
+            if target_monitor and monitor_jumps < MOVE_MONITOR_JUMP_LIMIT:
+                if self.monitor_at(current_x, current_y) != target_monitor:
+                    monitor_jumps += 1
+                    if not self.set_cursor(target_x, target_y):
+                        return False
+                    # 跳板不经过驱动相对报告，重置闭环历史避免把跨屏跳变混入过冲或增益估计。
+                    step_x = step_y = MOVE_STEP_LIMIT
+                    floor_x = floor_y = MOVE_REQUEST_FLOOR_MIN
+                    stall = 0
+                    previous = None
+                    previous_position = None
+                    previous_request = None
+                    previous_tail = (False, False)
+                    time.sleep(MOVE_POLL_INTERVAL)
+                    continue
             if previous is not None:
                 if previous[0] * error_x < 0:
                     step_x = max(MOVE_REQUEST_FLOOR_MIN, step_x * MOVE_STEP_DECAY)
