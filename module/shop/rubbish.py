@@ -3,7 +3,6 @@ from functools import cached_property
 
 from module.base.decorator import del_cached_property
 from module.base.timer import Timer
-from module.base.utils import exec_file
 from module.exception import GameStuckError
 from module.handler.assets import CONFIRM_A
 from module.logger import logger
@@ -16,10 +15,6 @@ from module.ui.page import page_shop
 
 
 class RubbishShop(ShopBase):
-    @cached_property
-    def assets(self) -> dict:
-        return exec_file('./module/rubbish_shop/assets.py')
-
     @cached_property
     def rubbish_shop_core_priority(self) -> SelectedGrids:
         """获取垃圾商店商品的优先级列表"""

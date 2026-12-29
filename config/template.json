@@ -276,7 +276,8 @@
     },
     "GeneralShop": {
       "enable": true,
-      "priority": "GRATIS > CORE_DUST_CASE > ORNAMENT"
+      "priority": "GRATIS > CORE_DUST_CASE > ORNAMENT",
+      "gemPriority": null
     },
     "BodyLabelShop": {
       "enable": false,

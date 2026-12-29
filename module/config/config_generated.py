@@ -120,7 +120,8 @@ class GeneratedConfig:
 
     # Group `GeneralShop`
     GeneralShop_enable = True
-    GeneralShop_priority = 'GRATIS > CORE_DUST_CASE > ORNAMENT'  # GRATIS, CORE_DUST_CASE, ORNAMENT
+    GeneralShop_priority = 'GRATIS > CORE_DUST_CASE > ORNAMENT'  # GRATIS, CORE_DUST_CASE, BATTLE_DATA_SET_CASE, ORNAMENT
+    GeneralShop_gemPriority = None  # CORE_DUST_CASE, CREDIT_CASE, BATTLE_DATA_SET_CASE
 
     # Group `ArenaShop`
     ArenaShop_enable = False
