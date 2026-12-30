@@ -8,6 +8,8 @@
 """
 
 import re
+from functools import lru_cache
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
@@ -49,6 +51,16 @@ YELLOW_ICON_LOW = (14, 110, 120)
 YELLOW_ICON_HIGH = (32, 255, 255)
 MIN_YELLOW_PIXELS = 10
 COMPLETE_BAR_MIN_BLUE_RATIO = 0.25
+
+# 深底困难蓝菱形主线数字为窄体断笔字体，通用 OCR 常把 27/27 读成 2/27；
+# 使用固定槽位字形精灵图做模板匹配：第 0 行为 11 个通用字模，第 1~12 行为 (串长 3/4/5, 槽位 k) 的位置专属模板
+MAIN_STAGE_GLYPH_SPRITE = Path(__file__).resolve().parent.parent / 'assets' / 'chapter_progress_digits.png'
+GLYPH_CHARS = '0123456789/'
+GLYPH_TILE_H = 15
+GLYPH_TILE_W = 6
+GLYPH_POS_COMBOS = tuple((length, k) for length in (3, 4, 5) for k in range(length))
+GLYPH_BEAM_WIDTH = 80
+GLYPH_SLOT_PENALTY = 0.6
 
 
 def _get_recognizer(reader):
@@ -238,13 +250,123 @@ def _card_has_complete_banner(client_bgr: np.ndarray, card_center: Sequence[floa
     return float(np.mean(mask > 0)) >= COMPLETE_BAR_MIN_BLUE_RATIO
 
 
+@lru_cache(maxsize=1)
+def _load_main_stage_glyph_templates() -> Tuple[Dict[str, np.ndarray], Dict[Tuple[int, int, str], np.ndarray]]:
+    """加载主线进度字形精灵图，返回全局字模与按 `(串长, 槽位, 字符)` 索引的位置专属模板。
+
+    精灵图为灰度图：第 0 行存放 11 个通用字符模板，第 1~len(GLYPH_POS_COMBOS) 行依次存放各槽位模板
+    （样本不足的槽位在打包时已写入通用模板作为回退）。文件缺失抛 FileNotFoundError，尺寸不符抛 ValueError。
+    """
+    image = cv2.imread(str(MAIN_STAGE_GLYPH_SPRITE), cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        raise FileNotFoundError(f'主线进度字形模板不存在: {MAIN_STAGE_GLYPH_SPRITE}')
+    expected_rows = (1 + len(GLYPH_POS_COMBOS)) * GLYPH_TILE_H
+    expected_cols = len(GLYPH_CHARS) * GLYPH_TILE_W
+    if image.shape != (expected_rows, expected_cols):
+        raise ValueError(f'主线进度字形模板尺寸异常: {image.shape}，期望 {(expected_rows, expected_cols)}')
+    sprite = image.astype(np.float32)
+    global_tpl = {}
+    for i, c in enumerate(GLYPH_CHARS):
+        x1 = i * GLYPH_TILE_W
+        global_tpl[c] = sprite[0:GLYPH_TILE_H, x1:x1 + GLYPH_TILE_W].copy()
+    pos_tpl = {}
+    for row_idx, (length, k) in enumerate(GLYPH_POS_COMBOS, start=1):
+        y1 = row_idx * GLYPH_TILE_H
+        for i, c in enumerate(GLYPH_CHARS):
+            x1 = i * GLYPH_TILE_W
+            pos_tpl[(length, k, c)] = sprite[y1:y1 + GLYPH_TILE_H, x1:x1 + GLYPH_TILE_W].copy()
+    return global_tpl, pos_tpl
+
+
+def _decode_main_stage_glyphs(gray: np.ndarray, expected_total: int) -> Optional[Tuple[int, int]]:
+    """用固定字体字形模板匹配解码深底主线进度 `(done, total)`。
+
+    输入 `gray` 为已定位的数字带灰度图，需为深底浅字（明度信号取 `gray - p20` 并截断负值）。
+    分别按分子 1 位或 2 位数字构建候选串结构，分母强制等于 `expected_total`、斜杠位置固定，
+    用单调光束搜索（相邻字符起点横移 3~9px、纵移 ±1px）最大化各槽位归一化相关系数之和，
+    并按 `GLYPH_SLOT_PENALTY` 惩罚少解字符的短串。仅返回满足 `1 <= done <= expected_total` 的候选；
+    输入尺寸不足或无合法候选时返回 None。
+    """
+    expected_total = int(expected_total)
+    if gray is None or gray.ndim != 2 or gray.shape[0] < GLYPH_TILE_H or expected_total <= 0:
+        return None
+    fg = np.maximum(0.0, gray - float(np.percentile(gray, 20)))
+    global_tpl, pos_tpl = _load_main_stage_glyph_templates()
+    slot_maps_cache = {}
+
+    def _slot_maps(length: int, slot: int) -> Dict[str, np.ndarray]:
+        key = (length, slot)
+        if key not in slot_maps_cache:
+            slot_maps_cache[key] = {
+                c: cv2.matchTemplate(fg, pos_tpl.get((length, slot, c), global_tpl[c]), cv2.TM_CCOEFF_NORMED)
+                for c in GLYPH_CHARS
+            }
+        return slot_maps_cache[key]
+
+    scored_candidates: List[Tuple[float, str]] = []
+    exp_text = str(expected_total)
+    digit_chars = '0123456789'
+    for n_done_digits in (1, 2):
+        length = n_done_digits + 1 + len(exp_text)
+        beam = [(0.0, -1, -1, '')]
+        for slot in range(length):
+            best_by_seq = {}
+            maps = _slot_maps(length, slot)
+            for score_sum, prev_x, prev_y, seq in beam:
+                xs = range(0, 6) if prev_x < 0 else range(prev_x + 3, min(prev_x + 9, 42) + 1)
+                for nx in xs:
+                    if slot == n_done_digits:
+                        cands = ('/',) if '/' in maps else ()
+                    elif slot > n_done_digits:
+                        want = exp_text[slot - n_done_digits - 1]
+                        cands = (want,) if want in maps else ()
+                    else:
+                        cands = [c for c in digit_chars if c in maps]
+                    for c in cands:
+                        m = maps[c]
+                        if nx < 0 or nx >= m.shape[1]:
+                            continue
+                        y_range = (
+                            range(min(4, m.shape[0]))
+                            if prev_y < 0
+                            else range(max(0, prev_y - 1), min(m.shape[0] - 1, prev_y + 1) + 1)
+                        )
+                        for ny in y_range:
+                            total_score = score_sum + float(m[ny, nx])
+                            next_seq = seq + c
+                            prev_best = best_by_seq.get(next_seq)
+                            if prev_best is None or total_score > prev_best[0]:
+                                best_by_seq[next_seq] = (total_score, nx, ny, next_seq)
+            beam = sorted(best_by_seq.values(), key=lambda item: -item[0])[:GLYPH_BEAM_WIDTH]
+            if not beam:
+                break
+        for score_sum, _, _, seq in beam:
+            parts = seq.split('/')
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            done_val = int(parts[0])
+            if 1 <= done_val <= expected_total:
+                scored_candidates.append((score_sum - GLYPH_SLOT_PENALTY * len(seq), seq))
+    if not scored_candidates:
+        return None
+    scored_candidates.sort(reverse=True)
+    done_str, total_str = scored_candidates[0][1].split('/')
+    return int(done_str), int(total_str)
+
+
 def read_card_main_stage_progress(
     client_bgr: np.ndarray,
     card_center: Sequence[float],
     reader,
     expected_total: Optional[int] = None,
+    *,
+    use_glyph_templates: bool = False,
 ) -> Optional[Tuple[int, int]]:
-    """在章节列表弹窗中读取指定章节卡片下方蓝菱形主线关卡进度 `(done, total)`。"""
+    """在章节列表弹窗中读取指定章节卡片下方蓝菱形主线关卡进度 `(done, total)`。
+
+    困难卡片数字为窄体断笔字体，通用 OCR 易漏分子位；由 `scan_chapter_list_page` 仅在困难难度传入
+    `use_glyph_templates=True` 且 `expected_total` 已知时改用字形模板匹配，普通难度与未指定调用方沿用原多尺度 OCR。
+    """
     return _read_card_row_icon_progress(
         client_bgr,
         card_center,
@@ -254,6 +376,7 @@ def read_card_main_stage_progress(
         mask_fn=lambda hsv: cv2.inRange(hsv, BLUE_ICON_LOW, BLUE_ICON_HIGH),
         min_pixels=MIN_BLUE_PIXELS,
         expected_total=expected_total,
+        use_glyph_templates=use_glyph_templates,
     )
 
 
@@ -267,11 +390,14 @@ def _read_card_row_icon_progress(
     mask_fn,
     min_pixels: int,
     expected_total: Optional[int] = None,
+    use_glyph_templates: bool = False,
 ) -> Optional[Tuple[int, int]]:
     """按颜色掩码在章节卡片第二行定位图标并识别其右侧 `done/total` 进度。
 
     在图标右缘额外跳过 2px 避免边缘抗锯齿像素粘连到首位数字（如 `7/7` 被误读成 `117`），
     优先对带背景留白的小图识别，失败时回退原图与对比度拉伸图（兼容困难模式暗底浅字）。
+    `use_glyph_templates=True`（仅困难难度传入）且 `expected_total` 已知时，
+    直接改用字形模板识别，返回其模板匹配结果（含 None，不回退到会误判的通用 OCR）。
     """
     if client_bgr is None or client_bgr.shape != CLIENT_SHAPE or reader is None:
         return None
@@ -297,6 +423,8 @@ def _read_card_row_icon_progress(
         return None
     sub = roi[ry1:ry2, rx1:rx2]
     gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
+    if use_glyph_templates and expected_total is not None:
+        return _decode_main_stage_glyphs(gray.astype(np.float32), int(expected_total))
     lo, hi = float(np.percentile(gray, 5)), float(np.percentile(gray, 95))
     if hi - lo >= 20.0:
         norm = np.clip((gray.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
@@ -516,6 +644,7 @@ def scan_chapter_list_page(
                 (cx, cy),
                 reader,
                 expected_total=expected_main_total,
+                use_glyph_templates=(difficulty == 'hard'),
             )
             ex_pair = (
                 read_card_ex_stage_progress(client_bgr, (cx, cy), reader, expected_total=expected_ex_total)
