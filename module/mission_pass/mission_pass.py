@@ -4,7 +4,6 @@ import cv2
 
 from module.base.button import shift_button
 from module.base.langs import Langs
-from module.base.timer import Timer
 from module.base.utils import crop
 from module.handler.assets import REWARD
 from module.logger import logger
@@ -12,6 +11,18 @@ from module.mission_pass.assets import *
 from module.ui.assets import MAIN_CHECK, MAIN_GOTO_FRIEND
 from module.ui.page import page_main
 from module.ui.ui import UI
+
+# “购买PASS / 购买完毕”文字 OCR 区域 (x1, y1, x2, y2)，上下外扩兼容按钮位置差异，左边界避开购物车主体图标
+PASS_BUY_BUTTON_OCR_AREA = (495, 270, 680, 395)
+
+# “普通奖励”标题 OCR 区域 (x1, y1, x2, y2)，右边界须小于 x=465 避开“高级奖励”以免 threshold=1 匹配失败
+PASS_REWARD_TAB_OCR_AREA = (100, 410, 285, 515)
+
+# 任务页签红点搜索偏移 (左, 上, 右, 下)，相对模板 area 四边外扩 20~70px 作为余量
+MISSION_RED_POINT_OFFSET = (-35, -60, 20, 70)
+
+# 奖励页签红点搜索偏移 (左, 上, 右, 下)，相对模板 area 外扩并限定左半屏避免与任务红点混淆
+REWARD_RED_POINT_OFFSET = (-35, -60, 25, 70)
 
 
 class MissionPass(UI):
@@ -26,29 +37,31 @@ class MissionPass(UI):
 
             # 任务标签页有红点，先打开打开任务页面
             if (
-                self.appear(MISSION_RED_POINT, offset=(-25, -50, 10, 50))
+                self.appear(MISSION_RED_POINT, offset=MISSION_RED_POINT_OFFSET)
                 # 当前在奖励标签页
-                and self.appear_text(Langs.PASS_REWARD_TAB, threshold=1)
+                and self.appear_text(Langs.PASS_REWARD_TAB, threshold=1, area=PASS_REWARD_TAB_OCR_AREA)
             ):
                 # 点击相对于红点的偏移位置
                 self.appear_then_click(
-                    MISSION_RED_POINT, offset=(-25, -50, 10, 50), click_offset=(-150, 20), interval=1
+                    MISSION_RED_POINT, offset=MISSION_RED_POINT_OFFSET, click_offset=(-150, 20), interval=1
                 )
                 continue
 
             # 任务标签页没有红点，奖励标签页有红点，返回奖励页面
             if (
-                not self.appear(MISSION_RED_POINT, offset=(-25, -50, 10, 50))
-                and self.appear(REWARD_RED_POINT, offset=(-25, -50, 10, 50))
+                not self.appear(MISSION_RED_POINT, offset=MISSION_RED_POINT_OFFSET)
+                and self.appear(REWARD_RED_POINT, offset=REWARD_RED_POINT_OFFSET)
                 # 当前在任务标签页
-                and not self.appear_text(Langs.PASS_REWARD_TAB, threshold=1)
+                and not self.appear_text(Langs.PASS_REWARD_TAB, threshold=1, area=PASS_REWARD_TAB_OCR_AREA)
             ):
                 # 点击相对于红点的偏移位置
-                self.appear_then_click(REWARD_RED_POINT, offset=(-25, -50, 10, 50), click_offset=(-150, 20), interval=1)
+                self.appear_then_click(
+                    REWARD_RED_POINT, offset=REWARD_RED_POINT_OFFSET, click_offset=(-150, 20), interval=1
+                )
                 continue
 
             # 任务全部领取
-            if self.appear(MISSION_RED_POINT, offset=(-25, -50, 10, 50)) and self.appear_text(
+            if self.appear(MISSION_RED_POINT, offset=MISSION_RED_POINT_OFFSET) and self.appear_text(
                 Langs.PASS_MISSION_TAB, threshold=1
             ):
                 if self.appear_text_then_click(Langs.CLAIM_ALL, threshold=0.7, interval=1):
@@ -62,9 +75,9 @@ class MissionPass(UI):
 
             # 奖励全部领取
             if (
-                not self.appear(MISSION_RED_POINT, offset=(-25, -50, 10, 50))
-                and self.appear(REWARD_RED_POINT, offset=(-25, -50, 10, 50))
-                and self.appear_text(Langs.PASS_REWARD_TAB, threshold=1)
+                not self.appear(MISSION_RED_POINT, offset=MISSION_RED_POINT_OFFSET)
+                and self.appear(REWARD_RED_POINT, offset=REWARD_RED_POINT_OFFSET)
+                and self.appear_text(Langs.PASS_REWARD_TAB, threshold=1, area=PASS_REWARD_TAB_OCR_AREA)
             ):
                 if self.appear_text_then_click(Langs.CLAIM_ALL, threshold=0.7, interval=1):
                     self.device.sleep(1)
@@ -77,9 +90,12 @@ class MissionPass(UI):
 
             # 关闭
             if (
-                (self.appear_text(Langs.PASS_CHECK, threshold=0.9) or self.appear_text(Langs.PASS_CHECK_2, threshold=0.9))
-                and not self.appear(MISSION_RED_POINT, offset=(-25, -50, 10, 50))
-                and not self.appear(REWARD_RED_POINT, offset=(-25, -50, 10, 50))
+                (
+                    self.appear_text(Langs.PASS_CHECK, threshold=0.9, area=PASS_BUY_BUTTON_OCR_AREA)
+                    or self.appear_text(Langs.PASS_CHECK_2, threshold=0.9, area=PASS_BUY_BUTTON_OCR_AREA)
+                )
+                and not self.appear(MISSION_RED_POINT, offset=MISSION_RED_POINT_OFFSET)
+                and not self.appear(REWARD_RED_POINT, offset=REWARD_RED_POINT_OFFSET)
             ):
                 self.device.click_xy(5, 5)
                 self.device.sleep(0.5)
@@ -98,7 +114,6 @@ class MissionPass(UI):
         self.ui_wait_loading()
 
         skip_first_screenshot = True
-        click_timer = Timer(0.3)
         pass_scrol_y = 200
         dot_offset = (20, 20)
         PASS_BANNER_DYNAMIC = copy.deepcopy(PASS_BANNER)
@@ -178,21 +193,18 @@ class MissionPass(UI):
                     while 1:
                         self.device.screenshot()
 
-                        # pass弹窗
-                        if self.appear_text(Langs.PASS_CHECK, threshold=0.9) or self.appear_text(
-                            Langs.PASS_CHECK_2, threshold=0.9
+                        # 仍在主界面时只做模板匹配并立即点击 banner
+                        if self.appear(MAIN_CHECK, offset=30) and self.appear_then_click(
+                            DOT, offset=dot_offset, click_offset=(-70, 35), interval=3
                         ):
+                            continue
+
+                        # 离开主界面后才用 OCR 确认是否打开 pass 弹窗
+                        if self.appear_text(
+                            Langs.PASS_CHECK, threshold=0.9, area=PASS_BUY_BUTTON_OCR_AREA
+                        ) or self.appear_text(Langs.PASS_CHECK_2, threshold=0.9, area=PASS_BUY_BUTTON_OCR_AREA):
                             logger.info('Open misson pass')
                             break
-
-                        # 进入某个pass
-                        if (
-                            click_timer.reached()
-                            and self.appear(MAIN_CHECK, offset=30)
-                            and self.appear_then_click(DOT, offset=dot_offset, click_offset=(-20, 10), interval=3)
-                        ):
-                            click_timer.reset()
-                            continue
 
                     # 领取pass
                     self.receive()
