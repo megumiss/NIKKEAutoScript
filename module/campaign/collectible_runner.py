@@ -40,6 +40,32 @@ from module.logger import logger
 
 # 野外右下角直点邻章的最大尝试次数（全部未切换后须打开章节弹窗核验是否后续章未解锁）
 DIRECT_ADJACENT_MAX_RETRIES = 3
+# 相邻章节按钮上方小三角箭头的 10×8 二值模板（右箭头，左箭头取其水平镜像），与数字亮度解耦
+_ADJACENT_NEXT_ARROW_TEMPLATE = np.array(
+    [
+        [1.0 if ch == '#' else 0.0 for ch in row]
+        for row in (
+            '........',
+            '.##.....',
+            '.####...',
+            '.#####..',
+            '.######.',
+            '.######.',
+            '.#####..',
+            '.####...',
+            '.##.....',
+            '........',
+        )
+    ],
+    dtype=np.float32,
+)
+_ADJACENT_PREV_ARROW_TEMPLATE = _ADJACENT_NEXT_ARROW_TEMPLATE[:, ::-1].copy()
+# 1776×999 留档标定：无按钮最大相关度 0.703，有按钮最小相关度 0.821，阈值取中位偏上
+ADJACENT_ARROW_MATCH_THRESHOLD = 0.75
+# 按钮数字位于 ROI 顶部向下 12~36px，裁掉箭头后放大 2 倍识别
+ADJACENT_BUTTON_DIGIT_Y = (12, 36)
+ADJACENT_BUTTON_OCR_SCALE = 2
+ADJACENT_BUTTON_OCR_THRESHOLD = 0.90
 
 # 章节列表窗口几何标定（1776×999 客户区，沿用已验证的 7904dce9 实机标定值）：
 # 贴顶时 00 章卡片中心 y=200，相邻章行距 94px；滚轮位置固定在中央空白走廊 x=888, y=500。
@@ -357,24 +383,61 @@ def _select_chapter_on_current_page(
     return None
 
 
+def _adjacent_button_visible(
+    field_bgr: np.ndarray,
+    roi: Tuple[int, int, int, int],
+    is_next: bool,
+) -> bool:
+    """按上方小三角图标判断右下角相邻章节按钮是否存在，不受章号 OCR 成败或明暗影响。
+
+    在 ROI 顶部 12px 条带内全宽匹配 10×8 二值箭头模板，相关系数阈值 0.75。
+    输入非三通道图、ROI 宽度小于模板或高度不足 10px 时返回 False。
+    """
+    if field_bgr is None or field_bgr.ndim != 3:
+        return False
+    h, w = field_bgr.shape[:2]
+    x1, y1, x2, y2 = roi
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    strip_h = min(12, y2 - y1)
+    template = _ADJACENT_NEXT_ARROW_TEMPLATE if is_next else _ADJACENT_PREV_ARROW_TEMPLATE
+    if x2 - x1 < template.shape[1] or strip_h < template.shape[0]:
+        return False
+    strip_gray = cv2.cvtColor(field_bgr[y1:y1 + strip_h, x1:x2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    score = float(cv2.matchTemplate(strip_gray, template, cv2.TM_CCOEFF_NORMED).max())
+    return score >= ADJACENT_ARROW_MATCH_THRESHOLD
+
+
 def _read_adjacent_button_chapter(
     field_bgr: np.ndarray,
     ocr_reader,
     roi: Tuple[int, int, int, int],
 ) -> Optional[int]:
-    """读取野外右下角「上一章 / 下一章」按钮上的章号数字；按钮不可见或识别失败返回 None。"""
-    if field_bgr is None or field_bgr.ndim != 3 or ocr_reader is None:
+    """读取野外右下角「上一章 / 下一章」按钮上的章号数字；按钮不存在或数字识别不可靠返回 None。
+
+    先用箭头模板排除无按钮背景，再只裁数字带放大 2 倍识别，避免上方箭头干扰导致 `09` 被读成 `0g`。
+    仅接受完整 1~2 位数字且置信度不低于 0.90，不将普通字母或多位串中的局部数字当作章号。
+    """
+    is_next = tuple(roi) == tuple(CHAPTER_NEXT_ROI)
+    if ocr_reader is None or not _adjacent_button_visible(field_bgr, roi, is_next):
         return None
     h, w = field_bgr.shape[:2]
-    x1, y1, x2, y2 = roi
-    x1, y1 = max(0, x1), max(0, y1)
-    x2, y2 = min(w, x2), min(h, y2)
-    if x2 <= x1 or y2 <= y1:
+    x1, x2 = max(0, roi[0]), min(w, roi[2])
+    y1, y2 = max(0, roi[1]), min(h, roi[3])
+    crop = field_bgr[y1 + ADJACENT_BUTTON_DIGIT_Y[0]:min(y2, y1 + ADJACENT_BUTTON_DIGIT_Y[1]), x1:x2]
+    if crop.size == 0:
         return None
-    crop_rgb = cv2.cvtColor(field_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2RGB)
-    raw = ocr_reader.ocr(crop_rgb, direct_ocr=True)
+    crop = cv2.resize(
+        crop,
+        None,
+        fx=ADJACENT_BUTTON_OCR_SCALE,
+        fy=ADJACENT_BUTTON_OCR_SCALE,
+        interpolation=cv2.INTER_CUBIC,
+    )
+    crop_rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+    raw = ocr_reader.ocr(crop_rgb, direct_ocr=True, threshold=ADJACENT_BUTTON_OCR_THRESHOLD)
     text = raw.get('text', '') if isinstance(raw, dict) else str(raw or '')
-    match = re.search(r'\d{1,2}', text)
+    match = re.fullmatch(r'[0-9]{1,2}', text.strip())
     if not match:
         return None
     ch = int(match.group(0))
@@ -490,7 +553,7 @@ def verify_chapter_cleared_for_collectibles(
     """在开始收集当前章节前核验主线是否已推完；未推完返回 `(False, 原因)` 以停止收集。
 
     顺序：
-    1. 读右下角下一章按钮判断是否处于最后一章（无下一章按钮）；
+    1. 按右下角下一章按钮箭头是否存在判断是否处于最后一章（不受数字 OCR 误读影响）；
     2. 普通模式先读右上角任务条 `通关 [Q-xx]` 快判：`Q == chapter` 直接判未推完停止，`Q > chapter` 直接放行；
     3. 非最后一章若持久化已缓存 `story_cleared=True`，直接放行；
     4. 否则打开一次章节弹窗读取当前章与下一章（必要时轻滚纳入视野），按 `_infer_card_story_cleared` 判定后关闭弹窗。
@@ -500,8 +563,7 @@ def verify_chapter_cleared_for_collectibles(
     if minimap_state(field) != 'compact':
         return True, '非紧凑野外跳过门禁'
 
-    right_btn_ch = _read_adjacent_button_chapter(field, campaign.chapter_ocr, CHAPTER_NEXT_ROI)
-    is_last_chapter = right_btn_ch != ch + 1
+    is_last_chapter = not _adjacent_button_visible(field, CHAPTER_NEXT_ROI, is_next=True)
 
     if str(difficulty).lower() == 'normal':
         quest_ch = read_top_right_quest_chapter(field, campaign.chapter_ocr)
@@ -583,12 +645,11 @@ def scan_and_enter_next_chapter(
        若 `current_chapter + 1` 被裁到视野上方，闭环向上滚动纳入视野再选；
     4. 仅挑选已确认未上锁且未满额的目标章节进入；全列表无目标时关闭弹窗并返回 None。
     """
-    # 若当前已在最后一章（右侧无下一章按钮），收集完成后直接结束，不再盲目向大章滚动
+    # 仅右侧下一章按钮确实不存在时才直接结束；按钮存在但数字未读出时交给下方直点或章节列表核验
     if current_chapter is not None:
         field_now = page_session.win.client()
         if minimap_state(field_now) == 'compact':
-            right_ch = _read_adjacent_button_chapter(field_now, campaign.chapter_ocr, CHAPTER_NEXT_ROI)
-            if right_ch != int(current_chapter) + 1:
+            if not _adjacent_button_visible(field_now, CHAPTER_NEXT_ROI, is_next=True):
                 logger.info(
                     f'收集品跨章：第 {current_chapter} 章（{difficulty.upper()}）右侧无后续章节按钮，'
                     f'已抵达最后一章，结束收集。'
