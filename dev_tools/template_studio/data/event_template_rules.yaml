@@ -60,6 +60,7 @@ types:
               - { name: STORY_1_NORMAL_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_1_NORMAL_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_1_NORMAL_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_1_NORMAL_STAGE_PENDING, mode: button, requires: 需要 Story1 普通列表中存在未通关（未显示 CLEAR）的关卡, desc: 未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡，必须保持原名不加前缀 }
           login_stamp:
             label: 签到页面
             state_hint: 活动签到页面，还没签到
@@ -118,6 +119,7 @@ types:
               - { name: STORY_2_NORMAL_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_2_NORMAL_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_2_NORMAL_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_2_NORMAL_STAGE_PENDING, mode: button, requires: 需要 Story2 普通列表中存在未通关（未显示 CLEAR）的关卡, desc: Story2 普通未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡，必须保持原名不加前缀 }
       story2_hard:
         label: Story2 困难更新后
         scenes:
@@ -130,6 +132,7 @@ types:
               - { name: STORY_2_HARD_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_2_HARD_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_2_HARD_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_2_HARD_STAGE_PENDING, mode: button, requires: 需要 Story2 困难列表中存在未通关（未显示 CLEAR）的关卡, desc: Story2 困难未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡，必须保持原名不加前缀 }
           story2_hard_normal:
             label: Story2困难开启后普通难度
             state_hint: 困难难度开启后，普通难度选中的关卡列表页面
@@ -164,6 +167,7 @@ types:
               - { name: STORY_1_NORMAL_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_1_NORMAL_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_1_NORMAL_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_1_NORMAL_STAGE_PENDING, mode: button, requires: 需要普通难度列表中存在未通关（未显示 CLEAR）的关卡, desc: 普通难度未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡 }
           reward:
             label: 奖励页面
             state_hint: 奖励页面, 没有完成的任务 无法领取奖励
@@ -194,6 +198,7 @@ types:
               - { name: STORY_1_HARD_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_1_HARD_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_1_HARD_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_1_HARD_STAGE_PENDING, mode: button, requires: 需要困难难度列表中存在未通关（未显示 CLEAR）的关卡, desc: 困难难度未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡 }
           story1_hard_normal:
             label: 困难开启后普通难度
             state_hint: 困难难度开启后，普通难度选中的关卡列表页面
