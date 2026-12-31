@@ -702,12 +702,14 @@ class Connection(ConnectionAttr):
     @staticmethod
     def adb_shell_text_escape(text) -> str:
         """
-        Escape text for `adb shell input text`.
+        转义用于 `adb shell input text` 的文本参数。
 
-        Android's `input text` uses `%s` for spaces, while the remote shell still
-        needs quoting for characters like `&` and `'`.
+        Android `input text` 只把 `%s` 解释为空格，不识别反斜杠转义；若把 `%` 写成 `\\%`，
+        单引号会阻止 shell 剥掉反斜杠，最终原样输入 `\\%`。因此 `%` 保持原样、仅将空格转为 `%s`，
+        shell 特殊字符（`&`、`;`、`'` 等）统一由 `shlex.quote` 处理。
+        已知边界：文本中若包含字面连续 `%s`，仍会被 `input text` 替换为空格。
         """
-        escaped = str(text).replace('%', r'\%').replace(' ', '%s')
+        escaped = str(text).replace(' ', '%s')
         return shlex.quote(escaped)
 
     def adb_shell_input_text(self, text, timeout=10):
