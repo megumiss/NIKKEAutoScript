@@ -50,10 +50,44 @@ class EventInfo:
         self.task_order = list(task_order) if task_order is not None else list(DEFAULT_EVENT_TASK_ORDER)
 
 
+STORY_PART_ASSET_PREFIX = {'Story_1': 'STORY1', 'Story_2': 'STORY2'}
+
+
+class EventAssetsProxy:
+    """
+    按当前剧情章节把业务代码请求的原模板名解析到 STORY1/STORY2 前缀变体常量。
+
+    类型 3 在 story 切换前后同名模板（如 EVENT_CHECK）对应两套界面布局，导出时以
+    `<前缀>__<原名>` 形式并存（如 STORY1__EVENT_CHECK、STORY2__EVENT_CHECK）。
+    优先返回当前 story_part 对应前缀的常量，缺失时回退到不带前缀的原名常量（兼容共享模板、
+    底包复制模板和未使用前缀导出的历史活动）；两者都不存在时抛 AttributeError。
+    """
+
+    def __init__(self, module, story_part):
+        """绑定底层 assets 模块与当前章节（Story_1 / Story_2）；章节决定前缀映射。"""
+        self._module = module
+        self._story_part = story_part
+
+    def __getattr__(self, name):
+        """先查 `<当前前缀>__<name>` 再回退 `<name>`；下划线内部属性直接透传底层模块。"""
+        if name.startswith('_'):
+            return getattr(self._module, name)
+        prefix = STORY_PART_ASSET_PREFIX.get(self._story_part)
+        if prefix:
+            variant = getattr(self._module, f'{prefix}__{name}', None)
+            if variant is not None:
+                return variant
+        return getattr(self._module, name)
+
+    def __dir__(self):
+        """返回底层模块常量列表，保证按前缀扫描 *_STAGE_PENDING 的代码正常工作。"""
+        return dir(self._module)
+
+
 class EventBase(UI):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.event_assets = self.load_event_assets('assets')
+        self.event_assets = EventAssetsProxy(self.load_event_assets('assets'), self.event.story_part)
         if self.event.mini_game:
             self.minigame_assets = self.load_event_assets('assets_game')
 
