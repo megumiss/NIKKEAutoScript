@@ -341,8 +341,9 @@
     },
     "ScreenshotMethod": {
       "name": "截图方案",
-      "help": "",
+      "help": "DroidCast：基于 DroidCast 的快速截图。原生截屏 (ScreenCapture)：调用系统原生截屏接口，仅支持安卓 17（SDK 37）及以上，画面无损，适用于 DroidCast 不可用的安卓 17 设备。ADB：使用系统 screencap 命令，兼容性高但速度较慢。",
       "DroidCast": "DroidCast",
+      "ScreenCapture": "原生截屏 (ScreenCapture)",
       "ADB": "ADB (screencap)"
     },
     "ControlMethod": {
@@ -621,6 +622,10 @@
     "ScriptPath": {
       "name": "清空后执行脚本",
       "help": "脚本文件相对路径。Windows 支持 .bat/.ps1/.exe；Linux 支持 .sh，相对路径以脚本根目录为基准。预置脚本位于 `scripts\\windows`。\n例如如果需要执行完成后锁屏则可填写：scripts\\windows\\lock.bat。"
+    },
+    "SaveDebugScreenshot": {
+      "name": "保存调试截图",
+      "help": "开启后异步保存所有游戏截图到 log/debug_screenshot/<实例名>/ 目录（PNG 格式），用于排查识别与流程问题。截图数量多、较占磁盘空间，仅建议在排查问题时开启；修改后在下个任务生效。"
     }
   },
   "Log": {

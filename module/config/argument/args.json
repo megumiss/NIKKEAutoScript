@@ -59,6 +59,10 @@
             ".sh"
           ]
         }
+      },
+      "SaveDebugScreenshot": {
+        "type": "checkbox",
+        "value": false
       }
     },
     "Log": {
@@ -129,6 +133,7 @@
         "value": "DroidCast",
         "option": [
           "DroidCast",
+          "ScreenCapture",
           "ADB"
         ]
       },

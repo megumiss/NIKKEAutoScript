@@ -3,7 +3,7 @@ from datetime import time
 
 from module.base.button import Button
 from module.base.timer import Timer
-from module.base.utils import publish_preview_frame
+from module.base.utils import publish_preview_frame, save_debug_screenshot
 from module.device.win.app_control import AppControl
 from module.device.win.automation import Automation
 from module.exception import (
@@ -64,6 +64,8 @@ class Device(AppControl, Automation):
         while 1:
             super().screenshot()
             self.image = self.current_window.image
+            if getattr(self.config, 'Optimization_SaveDebugScreenshot', False):
+                save_debug_screenshot(self.image, self.config.config_name)
             publish_preview_frame(self.image)
             if not self.stuck_record_check():
                 return self.image

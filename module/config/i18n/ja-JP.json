@@ -341,8 +341,9 @@
     },
     "ScreenshotMethod": {
       "name": "スクリーンショット方法",
-      "help": "",
+      "help": "DroidCast：DroidCast による高速キャプチャ。ネイティブ (ScreenCapture)：システム標準の ScreenCapture インターフェースを使用し、画質劣化なし。Android 17（SDK 37）以降の DroidCast が使えない端末向け。ADB：システムの screencap コマンドを使用。互換性は高いが低速。",
       "DroidCast": "DroidCast",
+      "ScreenCapture": "ネイティブ (ScreenCapture)",
       "ADB": "ADB (screencap)"
     },
     "ControlMethod": {
@@ -621,6 +622,10 @@
     "ScriptPath": {
       "name": "キュー空時に実行するスクリプト",
       "help": "スクリプトファイルの相対パス。Windowsは .bat / .ps1 / .exe、Linuxは .sh をサポートしています。相対パスはスクリプトのルートディレクトリを基準とします。プリセットスクリプトは scripts\\windows に配置されています。例えば、実行完了後に画面をロックしたい場合は、次のように入力します： scripts\\windows\\lock.bat"
+    },
+    "SaveDebugScreenshot": {
+      "name": "デバッグスクリーンショット保存",
+      "help": "有効にすると、すべてのゲームスクリーンショットを非同期で log/debug_screenshot/<インスタンス名>/ に PNG 形式で保存します。枚数が多くディスク容量を大量に消費するため、問題調査時のみ使用してください。次のタスクから有効になります。"
     }
   },
   "Log": {
@@ -777,7 +782,7 @@
       "CORE_DUST": "コアダスト",
       "CORE_DUST_CASE": "CORE_DUST_CASE",
       "BATTLE_DATA_SET": "バトルデータセット",
-      "BATTLE_DATA_SET_CASE": "BATTLE_DATA_SET_CASE",
+      "BATTLE_DATA_SET_CASE": "バトルデータセット",
       "ORNAMENT": "ORNAMENT"
     },
     "gemPriority": {

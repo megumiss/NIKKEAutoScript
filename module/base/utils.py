@@ -1,8 +1,11 @@
 import io
+import os
 import queue
 import random
 import re
+import threading
 import time
+from datetime import datetime
 from statistics import mean
 
 import cv2
@@ -307,6 +310,69 @@ def save_image(image, file):
     # image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
     # cv2.imwrite(file, image)
     Image.fromarray(image).save(file)
+
+
+_debug_screenshot_executor = None
+_debug_screenshot_init_lock = threading.Lock()
+_debug_screenshot_slots = threading.BoundedSemaphore(32)
+_debug_screenshot_last_warning = 0.0
+
+
+def _log_debug_screenshot_warning(message):
+    """限频输出调试截图保存异常日志，60 秒内最多一条，避免磁盘满时刷屏。"""
+    global _debug_screenshot_last_warning
+    now = time.time()
+    if now - _debug_screenshot_last_warning < 60:
+        return
+    _debug_screenshot_last_warning = now
+    from module.logger import logger
+    logger.warning(message)
+
+
+def _write_debug_screenshot(image, filepath):
+    """在工作线程内创建目录并写出 PNG，捕获 IO/格式异常后仅告警，不向执行器抛出。"""
+    try:
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        save_image(image, filepath)
+    except (OSError, ValueError) as e:
+        _log_debug_screenshot_warning(f'Save debug screenshot failed: {filepath}, error: {e}')
+
+
+def _debug_screenshot_done(future):
+    """任务完成回调：释放队列配额，并兜底输出未捕获异常的告警。"""
+    _debug_screenshot_slots.release()
+    if not future.cancelled() and future.exception() is not None:
+        _log_debug_screenshot_warning(f'Save debug screenshot failed: {future.exception()}')
+
+
+def save_debug_screenshot(image, config_name='nkas'):
+    """
+    异步保存游戏调试截图到 ./log/debug_screenshot/<config_name>/，不阻塞截图主流程。
+
+    后台单线程写 PNG，最多积压 32 张；磁盘写入跟不上时直接丢弃新帧，内存占用有界。
+    文件名取截图时刻（微秒精度），保存异常限频告警；进程正常退出时会先执行完已提交任务。
+
+    Args:
+        image (np.ndarray): RGB 截图，入队前复制，避免调用方后续修改影响落盘内容
+        config_name (str): 实例配置名，仅取末级目录名防止路径穿越
+    """
+    global _debug_screenshot_executor
+    if not _debug_screenshot_slots.acquire(blocking=False):
+        return
+    try:
+        with _debug_screenshot_init_lock:
+            if _debug_screenshot_executor is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _debug_screenshot_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix='debug-screenshot'
+                )
+            folder = os.path.join('./log/debug_screenshot', os.path.basename(str(config_name or 'nkas')))
+            filepath = os.path.join(folder, datetime.now().strftime('%Y-%m-%d_%H-%M-%S-%f') + '.png')
+            future = _debug_screenshot_executor.submit(_write_debug_screenshot, image.copy(), filepath)
+        future.add_done_callback(_debug_screenshot_done)
+    except (RuntimeError, ValueError) as e:
+        _debug_screenshot_slots.release()
+        _log_debug_screenshot_warning(f'Submit debug screenshot failed: {e}')
 
 
 _preview_queue = None
