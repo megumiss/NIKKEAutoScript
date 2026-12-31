@@ -341,8 +341,9 @@
     },
     "ScreenshotMethod": {
       "name": "Screenshot Method",
-      "help": "",
+      "help": "DroidCast: Fast DroidCast-based capture. Native (ScreenCapture): uses the Android 17 (API 37+) system ScreenCapture API with lossless output, for Android 17 devices where DroidCast fails. ADB: uses the system screencap command, high compatibility but slower.",
       "DroidCast": "DroidCast",
+      "ScreenCapture": "Native (ScreenCapture)",
       "ADB": "ADB (screencap)"
     },
     "ControlMethod": {

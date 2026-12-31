@@ -341,8 +341,9 @@
     },
     "ScreenshotMethod": {
       "name": "截图方案",
-      "help": "",
+      "help": "DroidCast：基于 DroidCast 的快速截图。原生截屏 (ScreenCapture)：调用系统原生截屏接口，仅支持安卓 17（SDK 37）及以上，画面无损，适用于 DroidCast 不可用的安卓 17 设备。ADB：使用系统 screencap 命令，兼容性高但速度较慢。",
       "DroidCast": "DroidCast",
+      "ScreenCapture": "原生截屏 (ScreenCapture)",
       "ADB": "ADB (screencap)"
     },
     "ControlMethod": {

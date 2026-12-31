@@ -48,7 +48,7 @@ Emulator:
     option: [ com.proximabeta.nikke, com.gamamobi.nikke, ]
   ScreenshotMethod:
     value: DroidCast
-    option: [ DroidCast, ADB ]
+    option: [ DroidCast, ScreenCapture, ADB ]
   ControlMethod:
     value: minitouch
     option: [ minitouch, uiautomator2, ADB, MaaTouch ]

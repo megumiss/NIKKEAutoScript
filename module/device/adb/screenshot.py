@@ -8,10 +8,11 @@ from module.device.adb import virtual_display_client as vd_client
 from module.device.adb.method.adb import Adb
 from module.device.adb.method.droidcast import DroidCast
 from module.device.adb.method.nemu_ipc import NemuIpc
+from module.device.adb.method.screen_capture import ScreenCaptureMethod
 from module.device.adb.virtual_display_client import ScreenshotSizeError
 
 
-class Screenshot(DroidCast, NemuIpc, Adb):
+class Screenshot(ScreenCaptureMethod, DroidCast, NemuIpc, Adb):
     def __init__(self, config):
         super().__init__(config)
         self._screenshot_interval = Timer(
@@ -22,6 +23,7 @@ class Screenshot(DroidCast, NemuIpc, Adb):
     def screenshot_methods(self):
         return {
             "DroidCast": self.screenshot_droidcast_raw,
+            "ScreenCapture": self.screenshot_screen_capture,
             "ADB": self.screenshot_adb,
         }
 
