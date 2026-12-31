@@ -78,6 +78,16 @@ dev_tools/
 
 ## 活动专用流程
 
+支持的剧情活动类型由 `data/event_template_rules.yaml` 的 `types` 决定：`1` 大型、`2` 小型、`3` 中型。类型 3 以 `event_20260723` 为参考基准，用 `inherit: 1` 继承大型推图模板、排除签到与每日/成就奖励场景，追加简化奖励页模板；继承类型支持 `exclude_scenes`、`exclude_templates` 和按阶段追加的 `extras`。参考图只取自所选基础活动目录（条目可用 `reference_name` 指定该目录内的参考文件名，例如 `EVENT_CHECK_OLD.png`）；复制基础目录缺 `GOTO_BACK.png` 时补入通用 UI 返回图。
+
+类型 3 开启 `all_phases: true`：创建或打开会话时默认包含全部阶段（`day1`、`story2`、`story2_hard`），一次性准备全部模板，无需按周追加阶段。运行时代码仍只使用原模板名 `self.event_assets.X`，由 `module/event/base.py` 的 `EventAssetsProxy` 按当前 `story_part`（与 `resolve_event_stage` 阶段一致）把原名映射到 `STORY1__X` 或 `STORY2__X` 常量。导出规则：
+
+- 清单项 `name` 即导出 PNG 文件名和 `assets.py` 常量名。跨两套主页布局的同名按钮直接在 `name` 中用 `STORY1__`（`day1`）和 `STORY2__`（`story2`）前缀区分（如 `STORY1__EVENT_CHECK`、`STORY2__EVENT_CHECK`），其余模板保持原名（如 `STORY_2_NORMAL`），与非清单共享模板（`GOTO_BACK` 等）一起生成到同一个 `assets.py`。
+- 带前缀条目的 `reference_name` 指向基础目录内的参考图文件名（如第一套布局参考 `EVENT_CHECK_OLD.png`，第二套参考 `EVENT_CHECK.png`）；会话中旧格式的清单名在 `sync_session_rules` 时自动迁移为新名称，保留原有裁剪和确认状态。
+- 代理找不到当前阶段前缀变体时回退原名常量。
+
+各类型（大型、小型、中型）的关卡场景均已列入对应阶段的 `STAGE_PENDING` 模板：类型 1/3 为 `STORY_1_NORMAL_STAGE_PENDING`、`STORY_2_NORMAL_STAGE_PENDING`、`STORY_2_HARD_STAGE_PENDING`（类型 3 直接继承类型 1），类型 2 为 `STORY_1_NORMAL_STAGE_PENDING` 和 `STORY_1_HARD_STAGE_PENDING`（位于 `hard` 阶段）。这些条目**必须保持原名不加任何前缀**（运行时 `get_story_stage_pending_buttons` 用 `dir()` 按原名前缀扫描），截本活动未通关（未显示 CLEAR）关卡的卡面横幅图案，不能沿用底包其它活动的横幅图。
+
 1. 新建活动会话，填写活动日期（不校验日期或位数，自动添加 `event_` 前缀）和名称，选择要复制的历史活动、本次阶段及 EVENTS 第 1 或第 2 位。类型随历史活动继承。创建时复制整套中文剧情资源、生成资产定义，并插入活动记录，原有记录依次后移。后续更新使用“追加阶段”，保留旧截图和已确认模板。
 2. 图片列表仅显示 720×1280 的原始 PNG/JPG 截图，每页 30 张。导入后逐张选择所属阶段与场景；无需在图片上标注，也不必填写画面状态。相同阶段与场景可放多张截图，导入时默认使用会话当前阶段，也可以在场景下拉框中更正。
 3. 导入后在右侧选择目标模板，在中间“截图与裁剪”的原图上直接框选。也可点击“生成 agent 任务”，复制说明发给 agent。任务清单只来自 YAML，所有待处理项都需从新截图重新裁剪。agent 信任用户关联的场景，直接使用对应截图；没有场景截图或无法定位裁剪目标时列出具体缺项。YAML 外的模板可以回到通用模板首页处理；也可使用独立截图工具 `dev_tools/template_capture.py`。
@@ -172,7 +182,7 @@ YAML 是唯一裁剪清单。页面和 CLI 读取会话时同步当前已开启�
 相邻阶段固定间隔 7 天：上述列表在首阶段开放后的第 0、7、14 天切换。
 最后一个阶段保持到活动结束，不在第 21 天切换或重置；活动是否仍可进入继续以游戏为准。
 首阶段尚未开放时沿用原有章节/难度。小型活动的列表为 `['story_1_normal', 'story_1_hard']`。
-小型活动支持 `story_1_normal`、`story_1_hard`；大型/特殊活动支持 `story_1_normal`、`story_2_normal`、`story_2_hard`。
+小型活动支持 `story_1_normal`、`story_1_hard`；大型/中型活动支持 `story_1_normal`、`story_2_normal`、`story_2_hard`。
 列表不能为空或重复，时间必须含时区；配置无效时日志提示并回退原有章节/难度。
 
 用户在活动任务页通过 **“手动设置阶段”** 开关控制现有的 **“活动章节”** 和 **“章节难度”** 选择框：
@@ -181,7 +191,7 @@ YAML 是唯一裁剪清单。页面和 CLI 读取会话时同步当前已开启�
 - 开启：两个选择框可编辑，以用户选择为准，不随时间表切换；刚开启时保留当前阶段。
 - 关闭：立即恢复时间表或活动默认阶段。
 - 每个实例的 `Event` / `Event2` 单独保存开关与选择；当前活动 ID 变化时自动关闭手动模式，避免沿用旧活动选择。
-- 小型活动只能选择 Story1；大型/特殊活动的 Story1 仅普通，Story2 支持普通/困难。切回 Story1 时自动设为普通。
+- 小型活动只能选择 Story1；大型/中型活动的 Story1 仅普通，Story2 支持普通/困难。切回 Story1 时自动设为普通。
 
 门禁不只是前端置灰：后端也拒绝在开关关闭时修改章节或难度，并校验活动类型支持的组合。
 开启手动模式不会强制解锁游戏阶段。可以选择已经开放的较早章节/普通难度；选择未开放的阶段仍由游戏画面校验拒绝。
@@ -192,7 +202,7 @@ YAML 是唯一裁剪清单。页面和 CLI 读取会话时同步当前已开启�
 仅更新活动信息字段，不覆盖其他正在编辑的任务设置；手动模式下暂停时间表切换。
 自动跨阶段及 UI 手动设置不需要重启；修改 `EVENTS` 文件后仍需重启后端及已运行的自动化进程。
 新建活动使用有效的 `event_YYYYMMDD` ID 时，自动以该日期的 `04:00:00+08:00` 为首阶段开放时间，
-按继承的活动类型生成完整 `story_schedule`：大型活动为 Story1 普通 → Story2 普通 → Story2 困难，
+按继承的活动类型生成完整 `story_schedule`：大型/中型活动为 Story1 普通 → Story2 普通 → Story2 困难，
 小型活动为 Story1 普通 → Story1 困难，每阶段间隔 7 天。时间表不受本次模板更新阶段影响，
 也不会继承历史活动的开放时间；若实际开放时间不同，可在 `EVENTS` 中修改 `start_at`。
 非日期 ID 或无效日期仍允许创建，保留 `story_schedule: None`，需手动补充时间表；用户手动开关默认关闭。

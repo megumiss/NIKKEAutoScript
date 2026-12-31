@@ -47,7 +47,7 @@
       "Enable": false,
       "AutoRestoreResolution": true,
       "VirtualDisplay": false,
-      "VirtualDisplayId": "vwjrl9zmtsi3",
+      "VirtualDisplayId": null,
       "AutoUnlock": false,
       "Password": null
     },
@@ -677,10 +677,10 @@
       "MonthlyTime": "04:00"
     },
     "EventInfo": {
-      "Event": "event_20261203",
+      "Event": "",
       "ManualStage": false,
-      "StoryPart": "Story_2",
-      "StoryDifficulty": "Hard"
+      "StoryPart": "Story_1",
+      "StoryDifficulty": "Normal"
     },
     "StoryStage": {
       "AutoPush": false,
@@ -716,10 +716,10 @@
       "MonthlyTime": "04:00"
     },
     "EventInfo": {
-      "Event": "event_20261119",
+      "Event": "",
       "ManualStage": false,
       "StoryPart": "Story_1",
-      "StoryDifficulty": "Hard"
+      "StoryDifficulty": "Normal"
     },
     "StoryStage": {
       "AutoPush": false,

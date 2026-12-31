@@ -1,7 +1,7 @@
 # 活动模板规则库：dev_tools/template_studio/events/cli.py 的模板清单与场景来源。
 #
 # 结构: types -> <event_type> -> phases -> <phase> -> scenes -> <scene> -> templates
-# event_type 与 module/config/manual_config.py 的 EVENTS 一致: 1=大型 2=小型 3=特殊(类似大型)
+# event_type 与 module/config/manual_config.py 的 EVENTS 一致: 1=大型 2=小型 3=中型
 #
 # scene 字段:
 #   label: 场景中文名
@@ -17,7 +17,11 @@
 #
 # 清单内模板均从新截图重新裁剪；历史模板仅作为参考。
 #
-# type 3 用 inherit 复用 type 1 的全部内容, 再用 extras 追加差异模板。
+# inherit 继承类型可用 exclude_scenes / exclude_templates 去掉差异场景或模板, 再用 extras 按阶段追加场景和模板。
+# type 3 (中型) 与 type 1 共用推图流程, 但跳过签到、奖励页走简化领取逻辑 (代码 @Config.when(EVENT_TYPE=(2, 3)))。
+# type 3 开启 all_phases 一次维护全部阶段, 清单项 name 即导出 PNG 文件名和 assets.py 常量名;
+# 跨两套主页布局的同名按钮直接在 name 中用 STORY1__ / STORY2__ 前缀区分, 其余模板保持原名;
+# phase_prefixes 供旧会话清单名迁移使用, reference_name 指定基础目录中参考图文件名 (默认同 name)。
 #
 # 注意: 小游戏模板(event_minigame/<event_id>)不在本工具范围内, 仍用 template_capture 手工截取。
 types:
@@ -56,6 +60,7 @@ types:
               - { name: STORY_1_NORMAL_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_1_NORMAL_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_1_NORMAL_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_1_NORMAL_STAGE_PENDING, mode: button, requires: 需要 Story1 普通列表中存在未通关（未显示 CLEAR）的关卡, desc: 未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡，必须保持原名不加前缀 }
           login_stamp:
             label: 签到页面
             state_hint: 活动签到页面，还没签到
@@ -114,6 +119,7 @@ types:
               - { name: STORY_2_NORMAL_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_2_NORMAL_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_2_NORMAL_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_2_NORMAL_STAGE_PENDING, mode: button, requires: 需要 Story2 普通列表中存在未通关（未显示 CLEAR）的关卡, desc: Story2 普通未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡，必须保持原名不加前缀 }
       story2_hard:
         label: Story2 困难更新后
         scenes:
@@ -126,6 +132,7 @@ types:
               - { name: STORY_2_HARD_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_2_HARD_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_2_HARD_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_2_HARD_STAGE_PENDING, mode: button, requires: 需要 Story2 困难列表中存在未通关（未显示 CLEAR）的关卡, desc: Story2 困难未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡，必须保持原名不加前缀 }
           story2_hard_normal:
             label: Story2困难开启后普通难度
             state_hint: 困难难度开启后，普通难度选中的关卡列表页面
@@ -160,6 +167,7 @@ types:
               - { name: STORY_1_NORMAL_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_1_NORMAL_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_1_NORMAL_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_1_NORMAL_STAGE_PENDING, mode: button, requires: 需要普通难度列表中存在未通关（未显示 CLEAR）的关卡, desc: 普通难度未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡 }
           reward:
             label: 奖励页面
             state_hint: 奖励页面, 没有完成的任务 无法领取奖励
@@ -190,8 +198,50 @@ types:
               - { name: STORY_1_HARD_STAGE_11_CLEAR, mode: button, desc: 倒数第二关的CLEAR标记，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
               - { name: STORY_1_HARD_STAGE_12, mode: button, desc: 倒数第一关序号，只截取关卡序号后半部分 }
               - { name: STORY_1_HARD_STAGE_12_CLEAR, mode: button, desc: 倒数第一关的CLEAR，一般是clear艺术字，可能无法分辨，可以交由人工处理 }
+              - { name: STORY_1_HARD_STAGE_PENDING, mode: button, requires: 需要困难难度列表中存在未通关（未显示 CLEAR）的关卡, desc: 困难难度未通关关卡卡片上的活动专属横幅或标题图案；截取未显示 CLEAR 关卡上的代表性卡面区域，不要截已盖 CLEAR 的关卡；非 grid 推图扫描用它定位并点击未通关关卡 }
           story1_hard_normal:
             label: 困难开启后普通难度
             state_hint: 困难难度开启后，普通难度选中的关卡列表页面
             templates:
               - { name: STORY_1_HARD_HIDDEN, mode: button, desc: 当前是普通难度页面，困难按钮被遮罩遮挡，截取竖着的长方形，底部包含两个字母再向上延伸一个字母的距离 }
+  3:
+    label: 中型
+    all_phases: true
+    phase_prefixes:
+      day1: STORY1
+      story2: STORY2
+      story2_hard: STORY2
+    inherit: 1
+    exclude_scenes: [login_stamp, login_stamp_done, reward_mission, reward_mission_done, reward_challenge]
+    exclude_templates: [LOGIN_STAMP, CHALLENGE, REWARD, SHOP]
+    extras:
+      - phase: day1
+        scene: event_home
+        state_hint: Story1 阶段的活动主页（第一套主页布局，位置参考 event_20260723 的 *_OLD 参考图）；按钮以 STORY1__ 前缀命名
+        templates:
+          - { name: STORY1__CHALLENGE, mode: button, reference_name: CHALLENGE_OLD, desc: 从活动前往挑战按钮（Story1 主页布局，逻辑模板 CHALLENGE）；截取挑战按钮对应的图标，不要把红点也截进去 }
+          - { name: STORY1__REWARD, mode: button, reference_name: REWARD_OLD, desc: 从活动前往奖励按钮（Story1 主页布局，逻辑模板 REWARD）；截取任务按钮对应的图标，不要把红点也截进去 }
+          - { name: STORY1__SHOP, mode: button, reference_name: SHOP_OLD, desc: 从活动前往商店按钮（Story1 主页布局，逻辑模板 SHOP）；截取商店按钮对应的图标，不要把红点也截进去 }
+          - { name: STORY1__EVENT_CHECK, mode: button, reference_name: EVENT_CHECK_OLD, desc: 活动主页检查（逻辑模板 EVENT_CHECK，Story1 主页布局）；参考 event_20260723 的 EVENT_CHECK_OLD 位置裁主页固定横条图案，不要截红点 }
+      - phase: story2
+        scene: event_home
+        state_hint: Story2 已开放后的活动主页（切换后的主页布局，位置参考 event_20260723 的非 _OLD 参考图）；按钮以 STORY2__ 前缀命名
+        templates:
+          - { name: STORY2__EVENT_CHECK, mode: button, reference_name: EVENT_CHECK, desc: 活动主页检查（逻辑模板 EVENT_CHECK，Story2 更新后的主页布局）；截取新布局主页 Story2 入口卡片上的横条图案，不要截红点 }
+          - { name: STORY2__CHALLENGE, mode: button, reference_name: CHALLENGE, desc: 从活动前往挑战按钮（逻辑模板 CHALLENGE，Story2 更新后的主页布局）；截取新布局的挑战图标，不要把红点也截进去 }
+          - { name: STORY2__REWARD, mode: button, reference_name: REWARD, desc: 从活动前往奖励按钮（逻辑模板 REWARD，Story2 更新后的主页布局）；截取新布局的任务图标，不要把红点也截进去 }
+          - { name: STORY2__SHOP, mode: button, reference_name: SHOP, desc: 从活动前往商店按钮（逻辑模板 SHOP，Story2 更新后的主页布局）；截取新布局的商店图标，不要把红点也截进去 }
+      - phase: day1
+        scene: reward
+        label: 奖励页面
+        state_hint: 奖励页面, 没有完成的任务 无法领取奖励
+        templates:
+          - { name: REWARD_CHECK, mode: button, desc: 奖励页面检查；截取一个顶部banner的醒目艺术字符或者图标即可 }
+          - { name: REWARD_RECEIVE_DONE, mode: button, desc: 奖励领取完成；截取下方的全部领取，要求除了字以外再向外两侧横向延伸一个字的距离 }
+          - { name: REWARD_CLOSED, mode: button, desc: 关闭奖励页面；截取右上角的 X }
+      - phase: day1
+        scene: reward_done
+        label: 奖励待领取页面
+        state_hint: 也是奖励页面, 这个可以领取奖励
+        templates:
+          - { name: REWARD_RECEIVE, mode: button, desc: 奖励领取按钮；截取下方的全部领取，要求除了字以外再向外两侧横向延伸一个字的距离 }

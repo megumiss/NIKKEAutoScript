@@ -121,8 +121,8 @@ class GeneratedConfig:
 
     # Group `GeneralShop`
     GeneralShop_enable = True
-    GeneralShop_priority = 'GRATIS > CORE_DUST_CASE > ORNAMENT'  # GRATIS, CORE_DUST_CASE, BATTLE_DATA_SET_CASE, ORNAMENT
-    GeneralShop_gemPriority = None  # CORE_DUST_CASE, CREDIT_CASE, BATTLE_DATA_SET_CASE
+    GeneralShop_priority = 'GRATIS > CORE_DUST_CASE > ORNAMENT'  # GRATIS, CORE_DUST_CASE, CORE_DUST, BATTLE_DATA_SET_CASE, BATTLE_DATA_SET, ORNAMENT
+    GeneralShop_gemPriority = None  # CREDIT, CORE_DUST, CORE_DUST_CASE, CREDIT_CASE, BATTLE_DATA_SET_CASE, MID_QUALITY_MOLD, HIGH_QUALITY_TICKET
 
     # Group `ArenaShop`
     ArenaShop_enable = False
@@ -195,7 +195,7 @@ class GeneratedConfig:
     BlaExchange_Priority = 'Gem_×320 > Gem_×120 > Gem_×60 > Gem_×30 > Welcome_Gift_Core_Dust_×30'  # Gem_×320, Welcome_Gift_Core_Dust_×30, Gem_×30, Skill_Manual_I_×5, Ultra_Boost_Module_×5, Code_Manual_Selection_Box_×5, Gem_×60, Mid-Quality_Mold_×3, Credit_Case_(1H)_x9, Core_Dust_Case_(1H)_×3, Gem_×120, Mid-Quality_Mold_×8, Battle_Data_Set_Case_(1H)_×6, Core_Dust_Case_(1H)_×6, Skill_Manual_I_×30, Ultra_Boost_Module_×30, Code_Manual_Selection_Box_×30
 
     # Group `EventInfo`
-    EventInfo_Event = ''  # event_20261203, event_20261119
+    EventInfo_Event = ''  # event_20261231, event_20261203
     EventInfo_ManualStage = False  # True, False
     EventInfo_StoryPart = 'Story_1'  # Story_1, Story_2
     EventInfo_StoryDifficulty = 'Normal'  # Normal, Hard

@@ -4,6 +4,7 @@
 会话文件: tmp/event_studio/<event_id>/session.json
 规则库:   dev_tools/template_studio/data/event_template_rules.yaml
 """
+
 import ast
 import hashlib
 import json
@@ -25,14 +26,16 @@ from module.logger import logger
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-RULES_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                          'data', 'event_template_rules.yaml')
+RULES_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'event_template_rules.yaml'
+)
 EVENTS_FILE = os.path.join(REPO_ROOT, 'module', 'config', 'events.py')
 EVENT_MODULE_ROOT = os.path.join(REPO_ROOT, 'module', 'event')
 SESSION_ROOT = os.path.join(REPO_ROOT, 'tmp', 'event_studio')
 EVENT_ASSETS_ROOT = os.path.join(REPO_ROOT, 'assets', 'zh-CN', 'event_dated')
-ARCHIVE_ASSETS_ROOT = os.path.join(os.path.dirname(REPO_ROOT), 'NIKKEAutoScriptArchive',
-                                   'assets', 'zh-CN', 'event_dated')
+ARCHIVE_ASSETS_ROOT = os.path.join(
+    os.path.dirname(REPO_ROOT), 'NIKKEAutoScriptArchive', 'assets', 'zh-CN', 'event_dated'
+)
 
 VALID_STATUS = ('missing', 'draft', 'confirmed', 'rejected')
 VALID_MODE = ('button', 'template')
@@ -42,8 +45,11 @@ def read_events():
     with open(EVENTS_FILE, encoding='utf-8') as f:
         source = f.read()
     tree = ast.parse(source)
-    node = next(n.value for n in tree.body if isinstance(n, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == 'EVENTS' for t in n.targets))
+    node = next(
+        n.value
+        for n in tree.body
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'EVENTS' for t in n.targets)
+    )
     events = ast.literal_eval(node)
     if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
         raise ValueError('EVENTS 必须是活动字典列表')
@@ -94,18 +100,31 @@ def create_event_session(event_id, event_name, base_event_id, position, phase, r
         if base_dir is None:
             raise ValueError('所选历史活动在当前仓库及存档中均没有可复制的资源')
         session = new_session(event_id, base['event_type'], phase, rules)
-        session.update(event_name=event_name.strip(), base_event_id=base_event_id,
-                       base_assets_dir=base_dir, event_position=position)
-        targets = [os.path.join(EVENT_ASSETS_ROOT, event_id), os.path.dirname(session_path(event_id)),
-                   os.path.join(EVENT_MODULE_ROOT, event_id)]
+        session.update(
+            event_name=event_name.strip(),
+            base_event_id=base_event_id,
+            base_assets_dir=base_dir,
+            event_position=position,
+        )
+        targets = [
+            os.path.join(EVENT_ASSETS_ROOT, event_id),
+            os.path.dirname(session_path(event_id)),
+            os.path.join(EVENT_MODULE_ROOT, event_id),
+        ]
         for path in targets:
             if os.path.exists(path):
                 raise ValueError(f'目标目录已存在，不能覆盖: {path}')
-        event = {'event_id': event_id, 'event_name': event_name.strip(), 'event_type': base['event_type'],
-                 'mini_game': False, 'mini_game_play': True, 'extend': False,
-                 'story_part': 'Story_2' if phase.startswith('story2') else 'Story_1',
-                 'story_difficulty': 'Hard' if phase in ('hard', 'story2_hard') else 'Normal',
-                 'story_schedule': new_story_schedule(event_id, base['event_type'])}
+        event = {
+            'event_id': event_id,
+            'event_name': event_name.strip(),
+            'event_type': base['event_type'],
+            'mini_game': False,
+            'mini_game_play': True,
+            'extend': False,
+            'story_part': 'Story_2' if phase.startswith('story2') else 'Story_1',
+            'story_difficulty': 'Hard' if phase in ('hard', 'story2_hard') else 'Normal',
+            'story_schedule': new_story_schedule(event_id, base['event_type']),
+        }
         lines = source.splitlines(keepends=True)
         insertion = node.elts[position - 1].lineno - 1 if len(node.elts) >= position else node.end_lineno - 1
         event_lines = ['    {\n']
@@ -123,8 +142,15 @@ def create_event_session(event_id, event_name, base_event_id, position, phase, r
         with tempfile.TemporaryDirectory(prefix='create-', dir=SESSION_ROOT) as staging:
             staged_assets = os.path.join(staging, 'assets')
             # 困难锁定已由区域 OCR 判断，不能从历史存档重新引入废弃模板。
-            shutil.copytree(base_dir, staged_assets, ignore=shutil.ignore_patterns(
-                'STORY_1_HARD_LOCKED.png', 'STORY_2_HARD_LOCKED.png'))
+            shutil.copytree(
+                base_dir,
+                staged_assets,
+                ignore=shutil.ignore_patterns('STORY_1_HARD_LOCKED.png', 'STORY_2_HARD_LOCKED.png'),
+            )
+            # 老存档缺少通用返回按钮时补入 UI 通用图，避免生成的 assets.py 缺少 GOTO_BACK。
+            goto_back = os.path.join(staged_assets, 'GOTO_BACK.png')
+            if not os.path.isfile(goto_back):
+                shutil.copy2(os.path.join(REPO_ROOT, 'assets', 'zh-CN', 'ui', 'GOTO_BACK.png'), goto_back)
             try:
                 os.makedirs(EVENT_ASSETS_ROOT, exist_ok=True)
                 os.rename(staged_assets, targets[0])
@@ -140,8 +166,9 @@ def create_event_session(event_id, event_name, base_event_id, position, phase, r
                 with open(EVENTS_FILE, encoding='utf-8') as f:
                     if f.read() != source:
                         raise ValueError('EVENTS 已被其它操作更新，请重新创建')
-                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
-                                                 dir=os.path.dirname(EVENTS_FILE), delete=False) as f:
+                with tempfile.NamedTemporaryFile(
+                    mode='w', encoding='utf-8', dir=os.path.dirname(EVENTS_FILE), delete=False
+                ) as f:
                     temporary = f.name
                     f.write(updated_source)
                 try:
@@ -153,8 +180,10 @@ def create_event_session(event_id, event_name, base_event_id, position, phase, r
                 logger.exception(f'创建活动 {event_id} 失败，回滚本次资源、会话和资产定义')
                 for path in reversed(created):
                     if path not in targets or os.path.dirname(os.path.realpath(path)) not in (
-                            os.path.realpath(EVENT_ASSETS_ROOT), os.path.realpath(SESSION_ROOT),
-                            os.path.realpath(EVENT_MODULE_ROOT)):
+                        os.path.realpath(EVENT_ASSETS_ROOT),
+                        os.path.realpath(SESSION_ROOT),
+                        os.path.realpath(EVENT_MODULE_ROOT),
+                    ):
                         raise ValueError(f'拒绝回滚范围外目录: {path}')
                     shutil.rmtree(path)
                 raise
@@ -175,8 +204,9 @@ def open_event_session(event_id, phase, rules):
         if event is None:
             raise ValueError('活动不在 EVENTS 中，请刷新列表或创建全新活动')
         session = new_session(event_id, event['event_type'], phase, rules)
-        session.update(event_name=event['event_name'], base_event_id=event_id,
-                       base_assets_dir=event_assets_source(event_id))
+        session.update(
+            event_name=event['event_name'], base_event_id=event_id, base_assets_dir=event_assets_source(event_id)
+        )
         save_session(session)
         logger.info(f'已为已有活动创建模板会话: {event_id}, phase={phase}')
         return session, True
@@ -189,13 +219,20 @@ def load_rules():
 
 def _merge_extras(scenes, extras):
     for extra in extras:
-        scene = scenes.setdefault(extra['scene'], {'label': extra['scene'], 'templates': []})
+        scene = scenes.setdefault(
+            extra['scene'],
+            {'label': extra.get('label', extra['scene']), 'state_hint': extra.get('state_hint', ''), 'templates': []},
+        )
+        if 'label' in extra:
+            scene['label'] = extra['label']
+        if 'state_hint' in extra:
+            scene['state_hint'] = extra['state_hint']
         scene['templates'].extend(extra.get('templates', []))
 
 
 def get_scenes(rules, event_type, phase):
     """
-    解析某活动类型在某阶段的场景表（处理 inherit + extras）。
+    解析某活动类型在某阶段的场景表（处理 inherit + exclude_scenes/exclude_templates + extras）。
 
     Returns:
         dict: scene_key -> {label, state_hint, templates}
@@ -204,11 +241,15 @@ def get_scenes(rules, event_type, phase):
     entry = types[event_type]
     if 'inherit' in entry:
         base = get_scenes(rules, entry['inherit'], phase)
-        scenes = {k: {'label': v['label'], 'state_hint': v.get('state_hint', ''),
-                      'templates': list(v['templates'])} for k, v in base.items()}
-        for extra in entry.get('extras', []):
-            if extra['phase'] == phase:
-                _merge_extras(scenes, [extra])
+        exclude_scenes = set(entry.get('exclude_scenes', []))
+        exclude_templates = set(entry.get('exclude_templates', []))
+        scenes = {}
+        for key, v in base.items():
+            if key in exclude_scenes:
+                continue
+            templates = [t for t in v['templates'] if t['name'] not in exclude_templates]
+            scenes[key] = {'label': v['label'], 'state_hint': v.get('state_hint', ''), 'templates': templates}
+        _merge_extras(scenes, [extra for extra in entry.get('extras', []) if extra['phase'] == phase])
         return scenes
     phases = entry['phases']
     if phase not in phases:
@@ -234,13 +275,14 @@ def checklist(rules, event_type, phase):
     展开某阶段的所需模板清单。
 
     Returns:
-        list[dict]: name, mode, scene, desc, requires, optional
+        list[dict]: name, reference_name, mode, scene, desc, requires, optional
     """
     items = []
     for scene_key, scene in get_scenes(rules, event_type, phase).items():
         for t in scene['templates']:
             item = {
                 'name': t['name'],
+                'reference_name': t.get('reference_name', t['name']),
                 'mode': t.get('mode', 'button'),
                 'phase': phase,
                 'scene': scene_key,
@@ -254,6 +296,7 @@ def checklist(rules, event_type, phase):
 
 # ---------- 会话 ----------
 
+
 def session_path(event_id):
     if not isinstance(event_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', event_id):
         raise ValueError('活动 ID 只能包含英文字母、数字、下划线和短横线')
@@ -264,27 +307,17 @@ def new_session(event_id, event_type, phase, rules):
     session_path(event_id)
     if event_type not in rules['types'] or phase not in get_phases(rules, event_type):
         raise ValueError('无效的活动类型或更新阶段')
-    templates = []
-    for item in checklist(rules, event_type, phase):
-        templates.append({
-            'name': item['name'],
-            'mode': item['mode'],
-            'phase': phase,
-            'scene': item['scene'],
-            'source': None,
-            'box': None,
-            'status': 'missing',
-            'proposer': None,
-            'optional': item['optional'],
-        })
-    return {
+    phases = list(get_phases(rules, event_type)) if rules['types'][event_type].get('all_phases') else [phase]
+    session = {
         'event_id': event_id,
         'event_type': event_type,
         'phase': phase,
-        'phases': [phase],
+        'phases': phases,
         'screenshots': [],
-        'templates': templates,
+        'templates': [],
     }
+    sync_session_rules(session, rules)
+    return session
 
 
 def session_scenes(session, rules):
@@ -292,8 +325,13 @@ def session_scenes(session, rules):
     labels = get_phases(rules, session['event_type'])
     for phase in session.get('phases', [session['phase']]):
         for key, scene in get_scenes(rules, session['event_type'], phase).items():
-            scenes[f'{phase}:{key}'] = {'phase': phase, 'scene': key, 'label': f'{labels[phase]} · {scene["label"]}',
-                                       'state_hint': scene.get('state_hint', ''), 'templates': list(scene['templates'])}
+            scenes[f'{phase}:{key}'] = {
+                'phase': phase,
+                'scene': key,
+                'label': f'{labels[phase]} · {scene["label"]}',
+                'state_hint': scene.get('state_hint', ''),
+                'templates': list(scene['templates']),
+            }
     return scenes
 
 
@@ -306,20 +344,52 @@ def session_checklist(session, rules):
 
 
 def sync_session_rules(session, rules):
-    """保留有效裁剪数据，模板范围及属性始终以当前 YAML 为准。"""
+    """保留有效裁剪数据，模板范围及属性始终以当前 YAML 为准；all_phases 类型补齐全部阶段。"""
     if session['event_type'] not in rules['types']:
         raise ValueError(f'当前 YAML 不包含活动类型 {session["event_type"]}')
-    existing = {t['name']: t for t in session['templates']}
+    original_phases = list(session.get('phases', [session['phase']]))
+    if rules['types'][session['event_type']].get('all_phases'):
+        phases = session.setdefault('phases', [])
+        for key in get_phases(rules, session['event_type']):
+            if key not in phases:
+                phases.append(key)
+    checklist_items = session_checklist(session, rules)
+    valid_names = {item['name'] for item in checklist_items}
+    phase_prefixes = rules['types'][session['event_type']].get('phase_prefixes', {})
+    existing = {}
+    for old in session['templates']:
+        key = old['name']
+        if key not in valid_names:
+            asset_name = old.get('asset_name')
+            candidates = []
+            if asset_name and old.get('phase') in phase_prefixes:
+                candidates.append(f"{phase_prefixes[old['phase']]}__{asset_name}")
+            if key.startswith('STORY2_'):
+                candidates.append(f"STORY2__{key[len('STORY2_'):]}")
+            key = next((c for c in candidates if c in valid_names), key)
+        migrated = dict(old)
+        migrated.pop('asset_name', None)
+        migrated['name'] = key
+        existing[key] = migrated
     templates = []
-    for item in session_checklist(session, rules):
-        template = dict(existing.get(item['name'], {
-            'name': item['name'], 'source': None, 'box': None, 'status': 'missing', 'proposer': None,
-        }))
+    for item in checklist_items:
+        template = dict(
+            existing.get(
+                item['name'],
+                {
+                    'name': item['name'],
+                    'source': None,
+                    'box': None,
+                    'status': 'missing',
+                    'proposer': None,
+                },
+            )
+        )
         if template.get('mode', item['mode']) != item['mode']:
             template['status'] = 'draft' if template.get('source') and template.get('box') else 'missing'
-        template.update({key: item[key] for key in ('mode', 'phase', 'scene', 'optional')})
+        template.update({key: item[key] for key in ('mode', 'phase', 'scene', 'optional', 'reference_name')})
         templates.append(template)
-    changed = session['templates'] != templates
+    changed = session['templates'] != templates or session.get('phases', [session['phase']]) != original_phases
     session['templates'] = templates
     return changed
 
@@ -416,11 +486,15 @@ def add_screenshot(session, file, scene=None, state=None, note=None, phase=None)
     phase = phase or session['phase']
     for s in session['screenshots']:
         if os.path.abspath(s['file']) == file and s.get('phase', session['phase']) == phase:
-            s.update({k: v for k, v in {'scene': scene, 'state': state, 'note': note,
-                                      'phase': phase}.items() if v is not None})
+            s.update(
+                {
+                    k: v
+                    for k, v in {'scene': scene, 'state': state, 'note': note, 'phase': phase}.items()
+                    if v is not None
+                }
+            )
             return s
-    entry = {'file': file, 'scene': scene or '', 'state': state or '', 'note': note or '',
-             'phase': phase}
+    entry = {'file': file, 'scene': scene or '', 'state': state or '', 'note': note or '', 'phase': phase}
     session['screenshots'].append(entry)
     return entry
 
@@ -458,20 +532,25 @@ def propose(session, name, source, box, mode=None, proposer='agent'):
     if t is not None and proposer == 'agent':
         if t['status'] == 'confirmed':
             raise ValueError(f'{name}: 已确认模板不能被 agent 覆盖')
-        if t.get('scene') and not any(s['file'] == os.path.abspath(source) and s.get('scene') == t['scene']
-                                      and s.get('phase', session['phase']) == t['phase']
-                                      for s in session['screenshots']):
+        if t.get('scene') and not any(
+            s['file'] == os.path.abspath(source)
+            and s.get('scene') == t['scene']
+            and s.get('phase', session['phase']) == t['phase']
+            for s in session['screenshots']
+        ):
             raise ValueError(f'{name}: 来源截图尚未关联到该阶段和场景')
     if t is None:
         raise ValueError(f'{name}: 模板不在 YAML 任务清单中')
     if mode is not None and mode != t['mode']:
         raise ValueError(f'{name}: 输出模式与规则不一致')
-    t.update({
-        'source': os.path.abspath(source),
-        'box': [x0, y0, x1, y1],
-        'status': 'draft',
-        'proposer': proposer,
-    })
+    t.update(
+        {
+            'source': os.path.abspath(source),
+            'box': [x0, y0, x1, y1],
+            'status': 'draft',
+            'proposer': proposer,
+        }
+    )
     if mode:
         t['mode'] = mode
     t['agent_note'] = ''
@@ -504,15 +583,32 @@ def screenshot_coverage(session, rules):
     result = []
     for key, scene in scenes.items():
         phase, scene_id = scene['phase'], scene['scene']
-        pending = [t for t in session['templates'] if t.get('scene') == scene_id and t.get('phase') == phase
-                   and t['status'] != 'confirmed' and not t.get('optional')]
-        shots = [s for s in session['screenshots'] if s.get('scene') == scene_id
-                 and s.get('phase', session['phase']) == phase]
-        result.append({'key': key, 'phase': phase, 'scene': scene_id,
-                       'label': scene['label'], 'state_hint': scene.get('state_hint', ''),
-                       'screenshots': len(shots), 'pending': len(pending),
-                       'needs_screenshot': bool(pending and not shots),
-                       'templates': [t for t in items if t['scene'] == scene_id and t['phase'] == phase]})
+        pending = [
+            t
+            for t in session['templates']
+            if t.get('scene') == scene_id
+            and t.get('phase') == phase
+            and t['status'] != 'confirmed'
+            and not t.get('optional')
+        ]
+        shots = [
+            s
+            for s in session['screenshots']
+            if s.get('scene') == scene_id and s.get('phase', session['phase']) == phase
+        ]
+        result.append(
+            {
+                'key': key,
+                'phase': phase,
+                'scene': scene_id,
+                'label': scene['label'],
+                'state_hint': scene.get('state_hint', ''),
+                'screenshots': len(shots),
+                'pending': len(pending),
+                'needs_screenshot': bool(pending and not shots),
+                'templates': [t for t in items if t['scene'] == scene_id and t['phase'] == phase],
+            }
+        )
     return result
 
 
@@ -540,8 +636,11 @@ def write_agent_request(session, rules):
         if template['status'] == 'confirmed' or template['name'] not in items:
             continue
         item = dict(template, **items[template['name']])
-        item['candidates'] = [s for s in shots if s['scene'] == template.get('scene')
-                              and s.get('phase', session['phase']) == template['phase']]
+        item['candidates'] = [
+            s
+            for s in shots
+            if s['scene'] == template.get('scene') and s.get('phase', session['phase']) == template['phase']
+        ]
         item['reference'] = session_reference(session, template['name'])
         targets.append(item)
     if not targets:
@@ -551,25 +650,43 @@ def write_agent_request(session, rules):
     directory = os.path.dirname(session_path(session['event_id']))
     request_path = os.path.join(directory, 'agent_request.json')
     result_path = os.path.join(directory, 'agent_result.json')
-    request = {'version': 1, 'event_id': session['event_id'], 'event_type': session['event_type'],
-               'phase': session['phase'], 'phases': session.get('phases', [session['phase']]),
-               'fingerprint': request_fingerprint(session), 'session_file': session_path(session['event_id']),
-               'rules_file': RULES_FILE, 'result_file': result_path, 'screenshots': shots,
-               'templates': targets, 'warnings': warnings, 'base_event_id': session.get('base_event_id')}
+    request = {
+        'version': 1,
+        'event_id': session['event_id'],
+        'event_type': session['event_type'],
+        'phase': session['phase'],
+        'phases': session.get('phases', [session['phase']]),
+        'fingerprint': request_fingerprint(session),
+        'session_file': session_path(session['event_id']),
+        'rules_file': RULES_FILE,
+        'result_file': result_path,
+        'screenshots': shots,
+        'templates': targets,
+        'warnings': warnings,
+        'base_event_id': session.get('base_event_id'),
+    }
     with open(request_path, 'w', encoding='utf-8') as f:
         json.dump(request, f, ensure_ascii=False, indent=2)
-    prompt = (f'请读取 {request_path}，按照 dev_tools/template_studio/README.md 的 agent 协议，'
-              '截图阶段和场景以用户手动关联为准，只从对应阶段及场景的截图定位 YAML 模板，不判断或校验画面状态。'
-              'state_hint 和 requires 是给用户准备截图的说明，不作为筛选或否定已关联截图的条件。'
-              '检查历史参考及通用逻辑；所有待处理模板都必须从新截图裁剪，旧模板仅供参考。'
-              '仅在对应场景没有截图或无法定位裁剪目标时，列出具体缺项及原因。'
-              '将裁剪结果以草稿写回此会话，保留已确认模板，不处理 YAML 之外的资源。'
-              '完成后告知我刷新工作台进行校对，不要确认或导出资产。')
+    prompt = (
+        f'请读取 {request_path}，按照 dev_tools/template_studio/README.md 的 agent 协议，'
+        '截图阶段和场景以用户手动关联为准，只从对应阶段及场景的截图定位 YAML 模板，不判断或校验画面状态。'
+        'state_hint 和 requires 是给用户准备截图的说明，不作为筛选或否定已关联截图的条件。'
+        '检查历史参考及通用逻辑；所有待处理模板都必须从新截图裁剪，旧模板仅供参考。'
+        '仅在对应场景没有截图或无法定位裁剪目标时，列出具体缺项及原因。'
+        '将裁剪结果以草稿写回此会话，保留已确认模板，不处理 YAML 之外的资源。'
+        '完成后告知我刷新工作台进行校对，不要确认或导出资产。'
+    )
     prompt_path = os.path.join(directory, 'agent_prompt.txt')
     with open(prompt_path, 'w', encoding='utf-8') as f:
         f.write(prompt)
-    return {'request_file': request_path, 'prompt_file': prompt_path, 'result_file': result_path,
-            'prompt': prompt, 'warnings': warnings, 'targets': len(targets)}
+    return {
+        'request_file': request_path,
+        'prompt_file': prompt_path,
+        'result_file': result_path,
+        'prompt': prompt,
+        'warnings': warnings,
+        'targets': len(targets),
+    }
 
 
 def apply_agent_result(session, result_file):
@@ -596,8 +713,12 @@ def apply_agent_result(session, result_file):
         if entry.get('reuse'):
             raise ValueError(f'{entry["name"]}: YAML 中的模板必须重新裁剪，不能沿用旧模板')
         source = os.path.abspath(entry['source'])
-        if not any(s['file'] == source and s['scene'] == template['scene']
-                   and s.get('phase', session['phase']) == template['phase'] for s in session['screenshots']):
+        if not any(
+            s['file'] == source
+            and s['scene'] == template['scene']
+            and s.get('phase', session['phase']) == template['phase']
+            for s in session['screenshots']
+        ):
             raise ValueError(f'{entry["name"]}: 来源未关联到该模板阶段和场景')
         if entry.get('mode', template['mode']) != template['mode']:
             raise ValueError(f'{entry["name"]}: 输出模式与规则不一致')
@@ -611,11 +732,15 @@ def apply_agent_result(session, result_file):
 
 def missing(session, include_optional=False):
     """清单中尚未 confirmed 的模板名。"""
-    return [t['name'] for t in session['templates']
-            if t['status'] != 'confirmed' and (include_optional or not t.get('optional'))]
+    return [
+        t['name']
+        for t in session['templates']
+        if t['status'] != 'confirmed' and (include_optional or not t.get('optional'))
+    ]
 
 
 # ---------- 导出 ----------
+
 
 def _load_image(file):
     # cv2.imread 不支持中文路径，用 np.fromfile + imdecode
@@ -671,10 +796,13 @@ def _find_reference_source(name, event_id, event_type=None):
 
 
 def session_reference(session, name):
+    """参考图只取当前会话基础活动目录中的同名文件；条目可用 reference_name 指定参考文件名。"""
+    t = find_template(session, name)
+    ref_name = (t or {}).get('reference_name') or name
     if session.get('base_assets_dir'):
-        candidate = os.path.join(session['base_assets_dir'], f'{name}.png')
+        candidate = os.path.join(session['base_assets_dir'], f'{ref_name}.png')
         return candidate if os.path.isfile(candidate) else None
-    return reference_template(name, session['event_id'], session['event_type'])
+    return reference_template(ref_name, session['event_id'], session['event_type'])
 
 
 def extract_event_assets(event_id):
@@ -717,7 +845,8 @@ def export_session(session, rules, out_root=None, run_extract=None, allow_partia
         run_extract = out_root is None
 
     rule_names = {t['name'] for t in session_checklist(session, rules)}
-    exported = []
+    planned = []
+    used_names = set()
     for t in session['templates']:
         if t['status'] != 'confirmed' or t['name'] not in rule_names:
             continue
@@ -725,12 +854,19 @@ def export_session(session, rules, out_root=None, run_extract=None, allow_partia
         mode = t['mode']
         if mode == 'template' and not name.startswith('TEMPLATE_'):
             name = f'TEMPLATE_{name}'
+        if name in used_names:
+            raise ValueError(f'导出文件名冲突: {name}')
+        used_names.add(name)
+        planned.append((t, name))
+
+    exported = []
+    for t, name in planned:
         image = _load_image(t['source'])
         x0, y0, x1, y1 = t['box']
         h, w = image.shape[:2]
         if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
             raise ValueError(f'{name}: box {(x0, y0, x1, y1)} out of image {w}x{h}')
-        output = render_output(image, t['box'], mode)
+        output = render_output(image, t['box'], mode=t['mode'])
         ok, encoded = cv2.imencode('.png', output[:, :, ::-1])
         if not ok:
             raise ValueError(f'{name}: PNG 编码失败')

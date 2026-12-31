@@ -779,10 +779,10 @@
       "name": "優先購入",
       "help": "未入力の場合、無料アイテムのみ購入します。リスト内のアイテムは無料またはクレジットで優先度順に購入します。",
       "GRATIS": "GRATIS",
-      "CORE_DUST": "コアダスト",
       "CORE_DUST_CASE": "CORE_DUST_CASE",
-      "BATTLE_DATA_SET": "バトルデータセット",
+      "CORE_DUST": "コアダスト",
       "BATTLE_DATA_SET_CASE": "バトルデータセット",
+      "BATTLE_DATA_SET": "バトルデータセット",
       "ORNAMENT": "ORNAMENT"
     },
     "gemPriority": {
@@ -1144,8 +1144,8 @@
     "Event": {
       "name": "開催中のイベント",
       "help": "",
-      "event_20261203": "A.C.P.U.! HO HO HOLD IT!",
-      "event_20261119": "SKY ON THE ROCK"
+      "event_20261231": "FAIRY TALES END",
+      "event_20261203": "A.C.P.U.! HO HO HOLD IT!"
     },
     "ManualStage": {
       "name": "ステージを手動設定",
