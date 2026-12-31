@@ -82,9 +82,9 @@ dev_tools/
 
 类型 3 开启 `all_phases: true`：创建或打开会话时默认包含全部阶段（`day1`、`story2`、`story2_hard`），一次性准备全部模板，无需按周追加阶段。运行时代码仍只使用原模板名 `self.event_assets.X`，由 `module/event/base.py` 的 `EventAssetsProxy` 按当前 `story_part`（与 `resolve_event_stage` 阶段一致）把原名映射到 `STORY1__X` 或 `STORY2__X` 常量。导出规则：
 
-- YAML 条目默认 `asset_name = name`；同一逻辑模板要在不同阶段分别裁剪时，给另一阶段的清单项一个唯一的 `name`（如 `STORY2_EVENT_CHECK`）并设相同的 `asset_name`（`EVENT_CHECK`）。
-- `asset_name` 在会话清单中出现多次时，各阶段导出为 `<phase_prefixes 前缀>__<asset_name>.png`（类型 3 为 `STORY1__*` / `STORY2__*`，其中 `day1` 对应 `STORY1`，`story2` 和 `story2_hard` 对应 `STORY2`）；只出现一次的 `asset_name` 及非清单共享模板（`GOTO_BACK`、`STORY_2_HARD_UNLOCK` 等）保持原文件名。
-- 导出前校验全部输出文件名无冲突；`button_extract` 生成单个 `assets.py` 同时包含两类常量，代理找不到当前阶段前缀变体时回退原名常量。
+- 清单项 `name` 即导出 PNG 文件名和 `assets.py` 常量名。跨两套主页布局的同名按钮直接在 `name` 中用 `STORY1__`（`day1`）和 `STORY2__`（`story2`）前缀区分（如 `STORY1__EVENT_CHECK`、`STORY2__EVENT_CHECK`），其余模板保持原名（如 `STORY_2_NORMAL`），与非清单共享模板（`GOTO_BACK` 等）一起生成到同一个 `assets.py`。
+- 带前缀条目的 `reference_name` 指向基础目录内的参考图文件名（如第一套布局参考 `EVENT_CHECK_OLD.png`，第二套参考 `EVENT_CHECK.png`）；会话中旧格式的清单名在 `sync_session_rules` 时自动迁移为新名称，保留原有裁剪和确认状态。
+- 代理找不到当前阶段前缀变体时回退原名常量。
 
 1. 新建活动会话，填写活动日期（不校验日期或位数，自动添加 `event_` 前缀）和名称，选择要复制的历史活动、本次阶段及 EVENTS 第 1 或第 2 位。类型随历史活动继承。创建时复制整套中文剧情资源、生成资产定义，并插入活动记录，原有记录依次后移。后续更新使用“追加阶段”，保留旧截图和已确认模板。
 2. 图片列表仅显示 720×1280 的原始 PNG/JPG 截图，每页 30 张。导入后逐张选择所属阶段与场景；无需在图片上标注，也不必填写画面状态。相同阶段与场景可放多张截图，导入时默认使用会话当前阶段，也可以在场景下拉框中更正。

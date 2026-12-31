@@ -7,7 +7,6 @@
 
 import ast
 import hashlib
-from collections import Counter
 import json
 import os
 import re
@@ -276,15 +275,14 @@ def checklist(rules, event_type, phase):
     展开某阶段的所需模板清单。
 
     Returns:
-        list[dict]: name, asset_name, reference_name, mode, scene, desc, requires, optional
+        list[dict]: name, reference_name, mode, scene, desc, requires, optional
     """
     items = []
     for scene_key, scene in get_scenes(rules, event_type, phase).items():
         for t in scene['templates']:
             item = {
                 'name': t['name'],
-                'asset_name': t.get('asset_name', t['name']),
-                'reference_name': t.get('reference_name', t.get('asset_name', t['name'])),
+                'reference_name': t.get('reference_name', t['name']),
                 'mode': t.get('mode', 'button'),
                 'phase': phase,
                 'scene': scene_key,
@@ -355,9 +353,26 @@ def sync_session_rules(session, rules):
         for key in get_phases(rules, session['event_type']):
             if key not in phases:
                 phases.append(key)
-    existing = {t['name']: t for t in session['templates']}
+    checklist_items = session_checklist(session, rules)
+    valid_names = {item['name'] for item in checklist_items}
+    phase_prefixes = rules['types'][session['event_type']].get('phase_prefixes', {})
+    existing = {}
+    for old in session['templates']:
+        key = old['name']
+        if key not in valid_names:
+            asset_name = old.get('asset_name')
+            candidates = []
+            if asset_name and old.get('phase') in phase_prefixes:
+                candidates.append(f"{phase_prefixes[old['phase']]}__{asset_name}")
+            if key.startswith('STORY2_'):
+                candidates.append(f"STORY2__{key[len('STORY2_'):]}")
+            key = next((c for c in candidates if c in valid_names), key)
+        migrated = dict(old)
+        migrated.pop('asset_name', None)
+        migrated['name'] = key
+        existing[key] = migrated
     templates = []
-    for item in session_checklist(session, rules):
+    for item in checklist_items:
         template = dict(
             existing.get(
                 item['name'],
@@ -372,7 +387,7 @@ def sync_session_rules(session, rules):
         )
         if template.get('mode', item['mode']) != item['mode']:
             template['status'] = 'draft' if template.get('source') and template.get('box') else 'missing'
-        template.update({key: item[key] for key in ('mode', 'phase', 'scene', 'optional', 'asset_name', 'reference_name')})
+        template.update({key: item[key] for key in ('mode', 'phase', 'scene', 'optional', 'reference_name')})
         templates.append(template)
     changed = session['templates'] != templates or session.get('phases', [session['phase']]) != original_phases
     session['templates'] = templates
@@ -830,22 +845,17 @@ def export_session(session, rules, out_root=None, run_extract=None, allow_partia
         run_extract = out_root is None
 
     rule_names = {t['name'] for t in session_checklist(session, rules)}
-    phase_prefixes = rules['types'].get(session['event_type'], {}).get('phase_prefixes', {})
-    asset_counts = Counter(t.get('asset_name', t['name']) for t in session_checklist(session, rules))
     planned = []
     used_names = set()
     for t in session['templates']:
         if t['status'] != 'confirmed' or t['name'] not in rule_names:
             continue
-        asset_name = t.get('asset_name', t['name'])
-        name = asset_name.upper()
+        name = t['name'].upper()
         mode = t['mode']
         if mode == 'template' and not name.startswith('TEMPLATE_'):
             name = f'TEMPLATE_{name}'
-        if asset_counts.get(asset_name, 0) > 1 and t['phase'] in phase_prefixes:
-            name = f'{phase_prefixes[t["phase"]]}__{name}'
         if name in used_names:
-            raise ValueError(f'导出文件名冲突: {name}，请检查 phase_prefixes 配置')
+            raise ValueError(f'导出文件名冲突: {name}')
         used_names.add(name)
         planned.append((t, name))
 

@@ -19,9 +19,9 @@
 #
 # inherit 继承类型可用 exclude_scenes / exclude_templates 去掉差异场景或模板, 再用 extras 按阶段追加场景和模板。
 # type 3 (中型) 与 type 1 共用推图流程, 但跳过签到、奖励页走简化领取逻辑 (代码 @Config.when(EVENT_TYPE=(2, 3)))。
-# type 3 开启 all_phases 一次维护全部阶段, phase_prefixes 将 story_part 对应的前缀映射到各阶段;
-# asset_name 指定运行时逻辑模板原名 (默认同 name), 同一 asset_name 跨阶段出现多次时导出为 <前缀>__<asset_name>.png,
-# 单阶段独有的 asset_name 仍导出原名 PNG; reference_name 指定基础目录中参考图文件名 (默认同 asset_name)。
+# type 3 开启 all_phases 一次维护全部阶段, 清单项 name 即导出 PNG 文件名和 assets.py 常量名;
+# 跨两套主页布局的同名按钮直接在 name 中用 STORY1__ / STORY2__ 前缀区分, 其余模板保持原名;
+# phase_prefixes 供旧会话清单名迁移使用, reference_name 指定基础目录中参考图文件名 (默认同 name)。
 #
 # 注意: 小游戏模板(event_minigame/<event_id>)不在本工具范围内, 仍用 template_capture 手工截取。
 types:
@@ -212,20 +212,20 @@ types:
     extras:
       - phase: day1
         scene: event_home
-        state_hint: Story1 阶段的活动主页（第一套主页布局，位置参考 event_20260723 的 *_OLD 参考图）；同名入口按钮导出为 STORY1 前缀
+        state_hint: Story1 阶段的活动主页（第一套主页布局，位置参考 event_20260723 的 *_OLD 参考图）；按钮以 STORY1__ 前缀命名
         templates:
-          - { name: CHALLENGE, mode: button, reference_name: CHALLENGE_OLD, desc: 从活动前往挑战按钮（Story1 主页布局）；截取挑战按钮对应的图标，不要把红点也截进去 }
-          - { name: REWARD, mode: button, reference_name: REWARD_OLD, desc: 从活动前往奖励按钮（Story1 主页布局）；截取任务按钮对应的图标，不要把红点也截进去 }
-          - { name: SHOP, mode: button, reference_name: SHOP_OLD, desc: 从活动前往商店按钮（Story1 主页布局）；截取商店按钮对应的图标，不要把红点也截进去 }
-          - { name: EVENT_CHECK, mode: button, reference_name: EVENT_CHECK_OLD, desc: 活动主页检查（进入活动、返回主页、关闭奖励页共用，Story1 主页布局）；参考 event_20260723 的 EVENT_CHECK_OLD 位置裁主页固定横条图案，不要截红点 }
+          - { name: STORY1__CHALLENGE, mode: button, reference_name: CHALLENGE_OLD, desc: 从活动前往挑战按钮（Story1 主页布局，逻辑模板 CHALLENGE）；截取挑战按钮对应的图标，不要把红点也截进去 }
+          - { name: STORY1__REWARD, mode: button, reference_name: REWARD_OLD, desc: 从活动前往奖励按钮（Story1 主页布局，逻辑模板 REWARD）；截取任务按钮对应的图标，不要把红点也截进去 }
+          - { name: STORY1__SHOP, mode: button, reference_name: SHOP_OLD, desc: 从活动前往商店按钮（Story1 主页布局，逻辑模板 SHOP）；截取商店按钮对应的图标，不要把红点也截进去 }
+          - { name: STORY1__EVENT_CHECK, mode: button, reference_name: EVENT_CHECK_OLD, desc: 活动主页检查（逻辑模板 EVENT_CHECK，Story1 主页布局）；参考 event_20260723 的 EVENT_CHECK_OLD 位置裁主页固定横条图案，不要截红点 }
       - phase: story2
         scene: event_home
-        state_hint: Story2 已开放后的活动主页（切换后的主页布局，位置参考 event_20260723 的非 _OLD 参考图）；同名入口按钮导出为 STORY2 前缀
+        state_hint: Story2 已开放后的活动主页（切换后的主页布局，位置参考 event_20260723 的非 _OLD 参考图）；按钮以 STORY2__ 前缀命名
         templates:
-          - { name: STORY2_EVENT_CHECK, asset_name: EVENT_CHECK, mode: button, desc: 活动主页检查（Story2 更新后的主页布局，运行时逻辑模板为 EVENT_CHECK）；截取新布局主页 Story2 入口卡片上的横条图案，不要截红点 }
-          - { name: STORY2_CHALLENGE, asset_name: CHALLENGE, mode: button, desc: 从活动前往挑战按钮（Story2 更新后的主页布局，运行时逻辑模板为 CHALLENGE）；截取新布局的挑战图标，不要把红点也截进去 }
-          - { name: STORY2_REWARD, asset_name: REWARD, mode: button, desc: 从活动前往奖励按钮（Story2 更新后的主页布局，运行时逻辑模板为 REWARD）；截取新布局的任务图标，不要把红点也截进去 }
-          - { name: STORY2_SHOP, asset_name: SHOP, mode: button, desc: 从活动前往商店按钮（Story2 更新后的主页布局，运行时逻辑模板为 SHOP）；截取新布局的商店图标，不要把红点也截进去 }
+          - { name: STORY2__EVENT_CHECK, mode: button, reference_name: EVENT_CHECK, desc: 活动主页检查（逻辑模板 EVENT_CHECK，Story2 更新后的主页布局）；截取新布局主页 Story2 入口卡片上的横条图案，不要截红点 }
+          - { name: STORY2__CHALLENGE, mode: button, reference_name: CHALLENGE, desc: 从活动前往挑战按钮（逻辑模板 CHALLENGE，Story2 更新后的主页布局）；截取新布局的挑战图标，不要把红点也截进去 }
+          - { name: STORY2__REWARD, mode: button, reference_name: REWARD, desc: 从活动前往奖励按钮（逻辑模板 REWARD，Story2 更新后的主页布局）；截取新布局的任务图标，不要把红点也截进去 }
+          - { name: STORY2__SHOP, mode: button, reference_name: SHOP, desc: 从活动前往商店按钮（逻辑模板 SHOP，Story2 更新后的主页布局）；截取新布局的商店图标，不要把红点也截进去 }
       - phase: day1
         scene: reward
         label: 奖励页面
