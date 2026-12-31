@@ -327,7 +327,7 @@ class Overclock(UI):
             if (
                 click_timer.reached()
                 and self.appear(SIMULATION_ROOM_CHECK, offset=(30, 30))
-                and self.appear_then_click(OVERCLOCK, offset=10, interval=3)
+                and self.appear_then_click(OVERCLOCK, offset=(30, 100), interval=3)
             ):
                 click_timer.reset()
                 continue
