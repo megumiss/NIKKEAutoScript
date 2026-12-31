@@ -59,6 +59,10 @@
             ".sh"
           ]
         }
+      },
+      "SaveDebugScreenshot": {
+        "type": "checkbox",
+        "value": false
       }
     },
     "Log": {

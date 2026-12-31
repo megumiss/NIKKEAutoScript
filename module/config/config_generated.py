@@ -85,6 +85,7 @@ class GeneratedConfig:
     Optimization_ClickRandomOffset = 5
     Optimization_WhenTaskQueueEmpty = 'goto_main'  # stay_there, goto_main, close_game, run_script
     Optimization_ScriptPath = None
+    Optimization_SaveDebugScreenshot = False
 
     # Group `Log`
     Log_RetentionDays = 30

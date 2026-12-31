@@ -9,7 +9,8 @@
       "OcrModelType": "mobile",
       "ClickRandomOffset": 5,
       "WhenTaskQueueEmpty": "goto_main",
-      "ScriptPath": null
+      "ScriptPath": null,
+      "SaveDebugScreenshot": false
     },
     "Log": {
       "RetentionDays": 30
@@ -46,7 +47,7 @@
       "Enable": false,
       "AutoRestoreResolution": true,
       "VirtualDisplay": false,
-      "VirtualDisplayId": null,
+      "VirtualDisplayId": "vwjrl9zmtsi3",
       "AutoUnlock": false,
       "Password": null
     },
@@ -676,10 +677,10 @@
       "MonthlyTime": "04:00"
     },
     "EventInfo": {
-      "Event": "",
+      "Event": "event_20261203",
       "ManualStage": false,
-      "StoryPart": "Story_1",
-      "StoryDifficulty": "Normal"
+      "StoryPart": "Story_2",
+      "StoryDifficulty": "Hard"
     },
     "StoryStage": {
       "AutoPush": false,
@@ -715,10 +716,10 @@
       "MonthlyTime": "04:00"
     },
     "EventInfo": {
-      "Event": "",
+      "Event": "event_20261119",
       "ManualStage": false,
       "StoryPart": "Story_1",
-      "StoryDifficulty": "Normal"
+      "StoryDifficulty": "Hard"
     },
     "StoryStage": {
       "AutoPush": false,

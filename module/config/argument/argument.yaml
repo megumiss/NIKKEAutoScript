@@ -187,6 +187,7 @@ Optimization:
       enabled: true
       mode: file
       accept: [ .bat, .ps1, .exe, .sh ]
+  SaveDebugScreenshot: false
 Log:
   # 已迁移到部署页（deploy.yaml LogRetentionDays），此处保留定义以兼容旧实例配置的回退读取
   RetentionDays:

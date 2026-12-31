@@ -621,6 +621,10 @@
     "ScriptPath": {
       "name": "Script to run after queue clears",
       "help": "Relative path of the script file. Windows supports .bat/.ps1/.exe; Linux supports .sh. Relative paths are based on the script's root directory. Preset scripts are located in scripts\\windows.For example, if you want to lock the screen after execution, you can enter: scripts\\windows\\lock.bat."
+    },
+    "SaveDebugScreenshot": {
+      "name": "Save debug screenshots",
+      "help": "Asynchronously saves all game screenshots as PNG files to log/debug_screenshot/<instance>/ for troubleshooting recognition and flow issues. Produces many files and uses significant disk space; enable only when investigating issues. Takes effect on the next task."
     }
   },
   "Log": {

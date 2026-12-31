@@ -6,7 +6,7 @@ from collections import deque
 
 from module.base.button import Button
 from module.base.timer import Timer
-from module.base.utils import publish_preview_frame
+from module.base.utils import publish_preview_frame, save_debug_screenshot
 from module.device.adb.app_control import AppControl
 from module.device.adb.control import Control
 from module.device.adb.env import IS_WINDOWS
@@ -274,6 +274,8 @@ class Device(Screenshot, Control, AppControl, ScreenUnlock):
                     'width': self._virtual_display_width,
                     'height': self._virtual_display_height,
                 }
+            if getattr(self.config, 'Optimization_SaveDebugScreenshot', False):
+                save_debug_screenshot(self.image, self.config.config_name)
             publish_preview_frame(self.image, source=source)
             if not self.stuck_record_check():
                 return self.image
