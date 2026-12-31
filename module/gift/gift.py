@@ -139,12 +139,17 @@ class GiftBase(UI):
         logger.info('Open cash shop limited')
         confirm_timer = Timer(2, count=3)
         click_timer = Timer(0.3)
+        timeout_timer = Timer(30).start()
 
         while 1:
             if skip_first_screenshot:
                 skip_first_screenshot = False
             else:
                 self.device.screenshot()
+
+            if timeout_timer.reached():
+                logger.warning('Open cash shop limited timed out, skip StepUpGift')
+                raise GiftNotFound
 
             # STEPUP礼包检查
             if self.appear(LIMITED_GIFT_CHECK, offset=(100, 30)):
