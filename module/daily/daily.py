@@ -212,7 +212,7 @@ class Daily(UI):
             if (
                 send_done
                 and self.appear(GIFT_SEND_DONE, threshold=10)
-                and self.appear_then_click(GIFT_SEND_CLOSE, offset=5, interval=1)
+                and self.appear_then_click(GIFT_SEND_CLOSE, offset=(20, 20), interval=1)
             ):
                 click_timer.reset()
                 continue
