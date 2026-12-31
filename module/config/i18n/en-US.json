@@ -779,10 +779,10 @@
       "name": "Purchase Priority",
       "help": "If empty, only free items will be bought. Selected items are bought for free or with credits in priority order.",
       "GRATIS": "GRATIS",
-      "CORE_DUST": "Core Dust",
       "CORE_DUST_CASE": "CORE_DUST_CASE",
-      "BATTLE_DATA_SET": "Battle Data Set",
+      "CORE_DUST": "Core Dust",
       "BATTLE_DATA_SET_CASE": "BATTLE_DATA_SET_CASE",
+      "BATTLE_DATA_SET": "Battle Data Set",
       "ORNAMENT": "ORNAMENT"
     },
     "gemPriority": {
@@ -1144,8 +1144,8 @@
     "Event": {
       "name": "Current Event",
       "help": "",
-      "event_20261203": "A.C.P.U.! HO HO HOLD IT!",
-      "event_20261119": "SKY ON THE ROCK"
+      "event_20261231": "FAIRY TALES END",
+      "event_20261203": "A.C.P.U.! HO HO HOLD IT!"
     },
     "ManualStage": {
       "name": "Manual stage selection",

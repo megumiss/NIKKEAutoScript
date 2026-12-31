@@ -3058,8 +3058,8 @@
         "type": "select",
         "value": "",
         "option": [
-          "event_20261203",
-          "event_20261119"
+          "event_20261231",
+          "event_20261203"
         ],
         "display": "disabled"
       },
@@ -3222,8 +3222,8 @@
         "type": "select",
         "value": "",
         "option": [
-          "event_20261203",
-          "event_20261119"
+          "event_20261231",
+          "event_20261203"
         ],
         "display": "disabled"
       },

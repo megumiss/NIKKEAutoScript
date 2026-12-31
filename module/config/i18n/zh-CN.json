@@ -779,10 +779,10 @@
       "name": "优先购买",
       "help": "不填写默认只购买免费物品，列表内商品按优先级使用免费或信用点购买",
       "GRATIS": "免费物品",
-      "CORE_DUST": "芯尘",
       "CORE_DUST_CASE": "芯尘盒",
-      "BATTLE_DATA_SET": "战斗数据辑",
+      "CORE_DUST": "芯尘",
       "BATTLE_DATA_SET_CASE": "战斗数据辑盒",
+      "BATTLE_DATA_SET": "战斗数据辑",
       "ORNAMENT": "简介装饰品"
     },
     "gemPriority": {
@@ -1144,8 +1144,8 @@
     "Event": {
       "name": "当前活动",
       "help": "",
-      "event_20261203": "A.C.P.U.! HO HO HOLD IT!",
-      "event_20261119": "SKY ON THE ROCK"
+      "event_20261231": "FAIRY TALES END",
+      "event_20261203": "A.C.P.U.! HO HO HOLD IT!"
     },
     "ManualStage": {
       "name": "手动设置阶段",
