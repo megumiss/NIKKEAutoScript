@@ -1136,6 +1136,10 @@
       }
     },
     "Conversation": {
+      "OnlyFavourite": {
+        "type": "checkbox",
+        "value": false
+      },
       "OnlyLogsNotMax": {
         "type": "checkbox",
         "value": false

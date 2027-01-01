@@ -170,6 +170,7 @@ class GeneratedConfig:
     OpponentSelection_SelectionStrategy = 'Min'  # Max, Middle, Min
 
     # Group `Conversation`
+    Conversation_OnlyFavourite = False
     Conversation_OnlyLogsNotMax = False
 
     # Group `BlaAuth`

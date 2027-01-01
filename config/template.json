@@ -257,6 +257,7 @@
       "MonthlyTime": "04:00"
     },
     "Conversation": {
+      "OnlyFavourite": false,
       "OnlyLogsNotMax": false
     },
     "Storage": {

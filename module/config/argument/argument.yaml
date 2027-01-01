@@ -311,6 +311,7 @@ OpponentSelection:
     value: 'Min'
     option: [ 'Max','Middle','Min' ]
 Conversation:
+  OnlyFavourite: false
   OnlyLogsNotMax: false
 BlaAuth:
   UserAgent:

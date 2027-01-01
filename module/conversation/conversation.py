@@ -27,6 +27,10 @@ class ConversationQueueIsEmpty(Exception):
     pass
 
 
+class ConversationFavouriteDone(Exception):
+    pass
+
+
 class Conversation(UI):
     @property
     def opportunity_remain(self):
@@ -76,17 +80,17 @@ class Conversation(UI):
 
         return ANSWER.ocr(self.device.image)['text']
 
-    def should_consult(self, clear_opportunities=False) -> bool:
+    def should_consult(self, extra_consultation=False) -> bool:
         """根据当前妮姬的实机状态判断是否咨询。
 
         调用前必须处于包含送礼按钮的角色详情页，当天已咨询的角色始终跳过。
         常规阶段在补日志模式只检查日志，默认模式在好感或日志任一未满时咨询；
-        清次数阶段不再检查培养目标。日志 OCR 失败时抛出 ValueError，由调用方重新截图。
+        额外咨询不再检查培养目标。日志 OCR 失败时抛出 ValueError，由调用方重新截图。
         """
         if self.appear(COMMUNICATE_DONE, offset=5, threshold=0.95):
             return False
         self._has_unconsulted_nikke = True
-        if clear_opportunities:
+        if extra_consultation:
             return True
 
         logs_not_max = self.logs_quantity < 20
@@ -126,10 +130,11 @@ class Conversation(UI):
         raise ChooseNextNIKKETooLong('Failed to switch to the next NIKKE')
 
     def get_next_target(self):
-        """按列表顺序寻找符合当前配置的妮姬，全程不根据收藏状态筛选。
+        """按列表顺序寻找符合当前配置的妮姬。
 
-        首次进入详情时记录起始头像。第一轮按培养目标筛选，有未咨询角色时回到起点进入清次数阶段；
-        全部已咨询或第二轮仍无可咨询对象时结束。次数为零也会结束，日志 OCR 最多重试 3 次。
+        首次进入详情时记录起始头像。第一轮按培养目标筛选，仅当尚未消耗咨询次数时，
+        才回到起点进行至多一次额外咨询，完成后结束。只收藏模式遇到首个未收藏角色时，
+        已消耗次数则结束，未消耗次数则进入额外咨询。日志 OCR 最多重试 3 次。
         """
         ocr_retry = 0
         while 1:
@@ -140,6 +145,16 @@ class Conversation(UI):
                 if OPPORTUNITY_B.match(self.device.image, offset=5, threshold=0.96, static=False):
                     logger.info('There are no remaining opportunities')
                     raise NoOpportunitiesRemain
+
+                if self.config.Conversation_OnlyFavourite and not self.appear(
+                    FAVOURITE, offset=10, threshold=0.9, static=False
+                ):
+                    if self._consulted_count:
+                        logger.info('All favorite nikke consultations done')
+                        raise ConversationFavouriteDone
+                    if not self._extra_consultation:
+                        logger.info('No consultation opportunities used, start one extra consultation')
+                        self._extra_consultation = True
 
                 if self._initial_avatar is None:
                     self._initial_avatar = crop(self.device.image, COMMUNICATE_NIKKE_AVATAR.area)
@@ -152,18 +167,21 @@ class Conversation(UI):
                     avatar._match_init = True
                     avatar.image = self._initial_avatar
                     if self.appear(avatar, offset=5, threshold=0.95):
-                        if not self._clearing_opportunities and not self._has_unconsulted_nikke:
+                        if not self._extra_consultation and not self._has_unconsulted_nikke:
                             logger.info('All NIKKE already consulted')
                             raise ConversationQueueIsEmpty
-                        if not self._clearing_opportunities:
-                            logger.info('No NIKKE matching the training filters, clear remaining opportunities')
-                            self._clearing_opportunities = True
+                        if not self._extra_consultation:
+                            if self._consulted_count:
+                                logger.info('Consultation opportunities already used, skip extra consultation')
+                                raise ConversationQueueIsEmpty
+                            logger.info('No consultation opportunities used, start one extra consultation')
+                            self._extra_consultation = True
                         else:
-                            logger.warning('No NIKKE available to clear remaining opportunities')
+                            logger.warning('No NIKKE available for extra consultation')
                             raise ConversationQueueIsEmpty
 
                 try:
-                    consult = self.should_consult(clear_opportunities=self._clearing_opportunities)
+                    consult = self.should_consult(extra_consultation=self._extra_consultation)
                 except ValueError:
                     ocr_retry += 1
                     if ocr_retry >= 3:
@@ -198,7 +216,7 @@ class Conversation(UI):
         if not skip_first_screenshot:
             self.device.screenshot()
             skip_first_screenshot = True
-        rank_max = self._clearing_opportunities and self.appear(RANK_MAX_CHECK, offset=5, threshold=0.95)
+        rank_max = self._extra_consultation and self.appear(RANK_MAX_CHECK, offset=5, threshold=0.95)
         communicate_button = COMMUNICATE_QUICKLY if rank_max else COMMUNICATE
         color_threshold = 6 if rank_max else 10
         if rank_max:
@@ -236,6 +254,10 @@ class Conversation(UI):
                 and GIFT.match_appear_on(self.device.image, threshold=20)
                 and confirm_timer.reached()
             ):
+                self._consulted_count += 1
+                if self._extra_consultation:
+                    logger.info('Extra consultation completed')
+                    return
                 self._switch_to_next_nikke()
                 return self.communicate()
             # 点击对话
@@ -355,13 +377,14 @@ class Conversation(UI):
         self.ui_ensure(page_conversation, confirm_wait=2)
         if self.ensure_opportunity_remain():
             self._initial_avatar = None
-            self._clearing_opportunities = False
+            self._extra_consultation = False
             self._has_unconsulted_nikke = False
+            self._consulted_count = 0
             try:
                 self.communicate()
             except ChooseNextNIKKETooLong as e:
                 logger.error(e)
-            except (NoOpportunitiesRemain, ConversationQueueIsEmpty):
+            except (NoOpportunitiesRemain, ConversationQueueIsEmpty, ConversationFavouriteDone):
                 pass
         else:
             logger.info('There are no opportunities remaining')
