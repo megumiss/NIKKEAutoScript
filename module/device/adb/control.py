@@ -120,7 +120,11 @@ class Control(Minitouch, MaaTouch):
         # 控制方案在这里统一分发（业务层的滑动都走 device.swipe）
         control = self.effective_control_method
         if control == 'uiautomator2':
-            self.swipe_uiautomator2(p1, p2, duration=1.0 if method == 'scroll' else 0.1)
+            if method == 'scroll':
+                # u2.swipe 每步在部分设备上约 17ms，duration=1.0 换算成 200 步会拖到约 3.4s；60 步约 1s 且无惯性
+                self.swipe_uiautomator2(p1, p2, steps=60)
+            else:
+                self.swipe_uiautomator2(p1, p2, duration=0.1)
         elif control == 'ADB':
             self.swipe_adb(p1, p2, duration=1.0 if method == 'scroll' else 0.1)
         elif control == 'MaaTouch':

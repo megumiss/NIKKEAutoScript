@@ -143,8 +143,12 @@ class Uiautomator2(Connection):
         self.u2.long_click(x, y, duration=duration)
 
     @retry
-    def swipe_uiautomator2(self, p1, p2, duration=0.1):
-        self.u2.swipe(*p1, *p2, duration=duration)
+    def swipe_uiautomator2(self, p1, p2, duration=0.1, steps=None):
+        """使用 uiautomator2 注入滑动轨迹。
+
+        steps 非空时优先生效并忽略 duration；默认 None 保持原有 duration 换算行为。
+        """
+        self.u2.swipe(*p1, *p2, duration=duration, steps=steps)
 
     @retry
     def _drag_along(self, path):
