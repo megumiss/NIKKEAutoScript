@@ -48,7 +48,7 @@ class Destruction(UI):
                 continue
 
             # 歼灭结算完奖励后回到歼灭页，视为免费歼灭完成
-            if (reward and self.appear(DESTROY_CHECK, offset=10)) or self.appear(DESTROY_GEM_CHECK, offset=10):
+            if (reward and self.appear(DESTROY_CHECK, offset=10)) or self.appear(DESTROY_GEM_CHECK, offset=(20, 10)):
                 if not confirm_timer.started():
                     confirm_timer.start()
                 if confirm_timer.reached():
@@ -88,7 +88,7 @@ class Destruction(UI):
                 if self.appear(DESTROY_GEM_DONE, threshold=10):
                     logger.info(f'Gem destruction finished, times 10/{target}')
                     break
-                if self.appear(DESTROY_GEM_CHECK, offset=10):
+                if self.appear(DESTROY_GEM_CHECK, offset=(20, 10)):
                     # 下一次的钻石消耗
                     cost = self.GEM_USE_NEXT
                     # 完成的歼灭次数
@@ -100,7 +100,7 @@ class Destruction(UI):
                         logger.info(f'Gem destruction finished, times {times}/{target}')
                         finished = True
                     else:
-                        self.appear_then_click(DESTROY_GEM_CHECK, offset=10, interval=3)
+                        self.appear_then_click(DESTROY_GEM_CHECK, offset=(20, 10), interval=3)
                         continue
 
                 if finished:
